@@ -36,6 +36,7 @@ class AdapterInfo(BaseModel):
 class Submission(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
     adapter_session_id: str = Field(min_length=1, max_length=128)
+    conversation_id: str | None = Field(default=None, min_length=1, max_length=128)
     prompt: str = Field(min_length=1, max_length=32000)
 
 
@@ -151,16 +152,34 @@ def create_app():
         session = sessions.get(request.adapter_session_id)
         if session is None:
             raise HTTPException(404, "Unknown adapter session")
+        if request.conversation_id and not await app.state.store.has_conversation(request.conversation_id):
+            raise HTTPException(404, "Unknown conversation")
         if session.socket is None or session.snapshot is None:
             raise HTTPException(409, "Adapter disconnected")
-        run = await app.state.store.reserve(session.id, session.snapshot.active_document_id, request.prompt)
+        run = await app.state.store.reserve(session.id, session.snapshot.active_document_id,
+                                            request.prompt, request.conversation_id)
         if run is None:
-            raise HTTPException(409, "Adapter busy")
+            raise HTTPException(409, "Conversation or adapter busy" if request.conversation_id else "Adapter busy")
         task = asyncio.create_task(run_agent(app.state.store, app.state.provider, app.state.model,
                                              session, run, request.prompt))
         tasks[run] = task
         task.add_done_callback(lambda _: tasks.pop(run, None))
-        return {"run_id": run}
+        return {"run_id": run, "conversation_id": request.conversation_id or run}
+
+    @app.get("/conversations")
+    async def conversations():
+        if app.state.store is None:
+            raise HTTPException(503, "Conversation history requires DATABASE_URL")
+        return [dict(row) for row in await app.state.store.conversations()]
+
+    @app.get("/conversations/{conversation_id}")
+    async def conversation(conversation_id: str):
+        if app.state.store is None:
+            raise HTTPException(503, "Conversation history requires DATABASE_URL")
+        turns = await app.state.store.conversation(conversation_id)
+        if not turns:
+            raise HTTPException(404, "Unknown conversation")
+        return turns
 
     @app.post("/runs/{run_id}/cancel")
     async def cancel_run(run_id: str):

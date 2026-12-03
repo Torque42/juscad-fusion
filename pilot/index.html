@@ -1,22 +1,50 @@
 <!doctype html>
 <html lang="en">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Fusion Pilot · JusCAD</title></head>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#f4f3ee">
+  <title>JusCAD Pilot</title>
+</head>
 <body>
-<header><div class="brand">JusCAD <span>/</span> Fusion Pilot</div><a id="fresh" href="/" target="_blank" rel="noopener">New Pilot ↗</a></header>
-<main>
-<section id="compose">
-<h1>Ask Fusion</h1>
-<form id="form">
-<label for="adapter">Fusion adapter</label><select id="adapter"><option value="">Select an adapter</option></select>
-<p id="connection" role="status"></p>
-<aside id="busy" hidden>This adapter is busy. <a id="active" target="_blank" rel="noopener">Open active run in a new tab ↗</a></aside>
-<label for="prompt">Prompt</label><textarea id="prompt" rows="5" maxlength="32000" placeholder="What design do I have open?"></textarea>
-<div class="actions"><small>Enter to send · Shift+Enter for a new line</small><button id="send" disabled>Send prompt</button></div>
-</form>
-</section>
-<section id="run" hidden><h1>Run</h1><p id="phase" role="status"></p><button type="button" id="cancel" hidden>Cancel run</button><h2>Prompt</h2><p id="question" class="content"></p>
-<section id="trace" hidden><h2>Tool activity</h2><ol id="calls"></ol></section>
-<section id="output" hidden><h2>Answer</h2><p id="answer" class="content"></p></section></section>
-<p id="error" role="alert"></p>
-</main><script type="module" src="/src/main.ts"></script>
+<svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+  <symbol id="mark" viewBox="0 0 238 304.66"><path fill="currentColor" stroke="none" d="M112 0V304.66L0 240V175.34L56 207.67V32.33ZM126 0L238 64.66V129.33L182 96.99V207.67L238 175.34V240L126 304.66Z"/></symbol>
+  <symbol id="plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="up" viewBox="0 0 24 24"><path d="M12 19V5m-6 6 6-6 6 6"/></symbol>
+  <symbol id="panel" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></symbol>
+  <symbol id="sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></symbol>
+</svg>
+<div id="layout">
+  <aside id="sidebar" aria-label="Conversations">
+    <div class="brand"><svg aria-hidden="true"><use href="#mark"/></svg>JusCAD</div>
+    <a class="new" href="/"><svg aria-hidden="true"><use href="#plus"/></svg>New chat</a>
+    <h2>Recent chats</h2>
+    <nav id="chats" aria-label="Recent chats"></nav>
+    <div class="sidebar-footer">Fusion Pilot</div>
+  </aside>
+  <button id="scrim" aria-label="Close sidebar"></button>
+  <main>
+    <header>
+      <button class="icon" id="menu" aria-label="Toggle sidebar" aria-controls="sidebar"><svg><use href="#panel"/></svg></button>
+      <h1 id="title">New chat</h1>
+      <div class="instance"><span id="dot"></span><select id="adapter" aria-label="Fusion instance"><option value="">Select Fusion instance</option></select></div>
+      <button class="icon" id="theme" aria-label="Change theme"><svg><use href="#sun"/></svg></button>
+    </header>
+    <div id="busy" class="banner" hidden>This Fusion instance is working in another chat. <a id="active" target="_blank" rel="noopener">Open active run ↗</a></div>
+    <section id="feed" aria-label="Conversation">
+      <div id="empty"><svg class="hero-mark" aria-hidden="true"><use href="#mark"/></svg><h2>What would you like to ask Fusion?</h2></div>
+      <div id="turns"></div>
+    </section>
+    <footer>
+      <div id="connection" role="status"></div>
+      <div id="error" role="alert"></div>
+      <form id="form">
+        <textarea id="prompt" rows="1" maxlength="32000" aria-label="Message JusCAD" placeholder="Message JusCAD…"></textarea>
+        <button id="send" type="submit" aria-label="Send message" title="Send message" disabled><svg><use href="#up"/></svg></button>
+        <button id="stop" type="button" aria-label="Stop response" title="Stop response" hidden><span></span></button>
+      </form>
+    </footer>
+  </main>
+</div>
+<script type="module" src="/src/main.ts"></script>
 </body></html>

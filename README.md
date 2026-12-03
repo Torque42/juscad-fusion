@@ -53,7 +53,9 @@ npm --prefix pilot run dev
 
 **Fusion — connect the add-in.** Open a design in Fusion's Design workspace. Under **Utilities → Add-Ins → Scripts and Add-Ins**, use the **+** menu to add an existing add-in from your device. Select the checkout's **adapter/JusCADAdapter** folder, which contains the manifest. Turn on **Run**. Select **Run on Startup** if you want the adapter to start with Fusion. You only need to register the folder once.
 
-**Browser — verify the connection.** Open <http://127.0.0.1:5173>, choose your Fusion adapter, and ask **What is the name of the design I currently have open in Fusion?** The run page shows the `get_active_document_name` tool result and the answer. Switch to a differently named design and submit again to verify the new name. Enter sends a prompt and Shift+Enter inserts a line break.
+**Browser — verify the connection.** Open <http://127.0.0.1:5173>, choose your Fusion adapter, and ask **What is the name of the design I currently have open in Fusion?** The answer appears in the chat. Expand the tool call to inspect what Fusion returned. Switch to a differently named design and ask again in the same chat to verify the new name. Enter sends a prompt and Shift+Enter inserts a line break.
+
+Each chat has a shareable URL. Recent chats and their transcripts persist in PostgreSQL and are visible to Pilots using the same test backend. Follow-ups use recent completed exchanges from that chat (up to 32 exchanges and 64,000 characters). Start **New chat** for an independent conversation. You can draft a follow-up while a response is running.
 
 ## Stop and restart
 
@@ -89,7 +91,7 @@ Choose a session ID from `GET /adapters` and substitute it below. Discovery also
 curl -i --json '{"adapter_session_id":"SESSION_ID","prompt":"What is the name of the design I currently have open in Fusion?"}' http://127.0.0.1:47831/runs
 ```
 
-HTTP 202 returns a `run_id`. Poll the following URL with that ID. The response includes the status, final answer or error, and each recorded tool call and result.
+HTTP 202 returns a `run_id` and a `conversation_id`. Include that `conversation_id` in the next submission to continue the conversation. Poll the following URL with that ID. The response includes the status, final answer or error, and each recorded tool call and result.
 
 ```sh
 curl http://127.0.0.1:47831/runs/RUN_ID
@@ -99,7 +101,7 @@ A busy or disconnected adapter returns HTTP 409 on submission. An accepted run k
 
 ## Cancel a run
 
-Click **Cancel run** in any tab viewing the run, or send `POST /runs/{run_id}/cancel`. The response contains the current status. Repeating the request is safe. Before dispatch, cancellation releases the reservation immediately. Once the backend commits to dispatching a Fusion call, the run stays **Canceling** and keeps the adapter reserved until the call settles, including across a network disconnect. The trace retains the confirmed result. Every tab viewing the run receives the terminal **Canceled** state.
+Click **Stop response** in the composer of any tab viewing the chat, or send `POST /runs/{run_id}/cancel`. The response contains the current status. Repeating the request is safe. Before dispatch, cancellation releases the reservation immediately. Once the backend commits to dispatching a Fusion call, the run stays **Canceling** and keeps the adapter reserved until the call settles, including across a network disconnect. The trace retains the confirmed result. Every tab viewing the run receives the terminal **Canceled** state.
 
 ## Backend integration tests
 

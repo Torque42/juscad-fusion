@@ -22,6 +22,12 @@ CREATE TABLE IF NOT EXISTS runs (
     created_at timestamptz NOT NULL DEFAULT now(),
     updated_at timestamptz NOT NULL DEFAULT now()
 );
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS conversation_id text;
+UPDATE runs SET conversation_id=run_id WHERE conversation_id IS NULL;
+ALTER TABLE runs ALTER COLUMN conversation_id SET NOT NULL;
+CREATE INDEX IF NOT EXISTS conversation_turns ON runs(conversation_id, created_at, run_id);
+CREATE UNIQUE INDEX IF NOT EXISTS active_run_per_conversation ON runs(conversation_id)
+    WHERE status IN ('running','waiting_for_fusion');
 CREATE UNIQUE INDEX IF NOT EXISTS active_run_per_adapter ON runs(adapter_session_id)
     WHERE status IN ('running','waiting_for_fusion');
 CREATE TABLE IF NOT EXISTS tool_calls (
@@ -102,11 +108,12 @@ class RunStore:
                     """)
                 yield cls(pool)
 
-    async def reserve(self, adapter_id, document_id, prompt):
+    async def reserve(self, adapter_id, document_id, prompt, conversation_id=None):
+        run = uuid4().hex
         return await self.pool.fetchval("""
-            INSERT INTO runs(run_id, adapter_session_id, starting_document_id, prompt, status)
-            VALUES ($1,$2,$3,$4,'running') ON CONFLICT DO NOTHING RETURNING run_id
-        """, uuid4().hex, adapter_id, document_id, prompt)
+            INSERT INTO runs(run_id, adapter_session_id, starting_document_id, prompt, conversation_id, status)
+            VALUES ($1,$2,$3,$4,$5,'running') ON CONFLICT DO NOTHING RETURNING run_id
+        """, run, adapter_id, document_id, prompt, conversation_id or run)
 
     async def cancel(self, run):
         async with self.pool.acquire() as conn, conn.transaction():
@@ -176,19 +183,64 @@ class RunStore:
         """, call, status, result, error)
         self.notify(run)
 
+    async def conversations(self):
+        return await self.pool.fetch("""
+            SELECT latest.conversation_id, left(first_turn.prompt, 80) AS title,
+                   latest.run_id AS last_run_id, latest.updated_at
+            FROM (SELECT DISTINCT ON (conversation_id) conversation_id, run_id, updated_at
+                  FROM runs ORDER BY conversation_id, created_at DESC, run_id DESC) latest
+            JOIN runs first_turn ON first_turn.run_id=latest.conversation_id
+            ORDER BY latest.updated_at DESC, latest.run_id DESC LIMIT 100
+        """)
+
+    async def has_conversation(self, conversation):
+        return await self.pool.fetchval("""
+            SELECT EXISTS (SELECT FROM runs WHERE run_id=$1 AND conversation_id=$1)
+        """, conversation)
+
+    async def history(self, run):
+        rows = await self.pool.fetch("""
+            SELECT prompt, answer FROM runs WHERE conversation_id=(
+                SELECT conversation_id FROM runs WHERE run_id=$1)
+            AND status='completed' AND run_id<>$1 ORDER BY created_at DESC,run_id DESC LIMIT 32
+        """, run)
+        recent = []
+        remaining = 64000
+        for row in rows:
+            size = len(row["prompt"]) + len(row["answer"])
+            if size > remaining:
+                break
+            recent.append(row)
+            remaining -= size
+        messages = []
+        for row in reversed(recent):
+            messages.extend([{"role": "user", "content": row["prompt"]},
+                             {"role": "assistant", "content": row["answer"]}])
+        return messages
+
     async def get(self, run):
+        rows = await self._turns(run, whole_chat=False)
+        return rows[0] if rows else None
+
+    async def conversation(self, conversation):
+        return await self._turns(conversation, whole_chat=True)
+
+    async def _turns(self, key, *, whole_chat):
+        column = "conversation_id" if whole_chat else "run_id"
         async with self.pool.acquire() as conn, conn.transaction(isolation="repeatable_read", readonly=True):
-            row = await conn.fetchrow("""
-                SELECT run_id, adapter_session_id, prompt,
+            rows = await conn.fetch(f"""
+                SELECT run_id, conversation_id, adapter_session_id, prompt,
                     CASE WHEN cancel_requested AND status IN ('running','waiting_for_fusion')
                          THEN 'canceling' ELSE status END AS status,
                     answer, error, created_at, updated_at
-                FROM runs WHERE run_id=$1
-            """, run)
-            if row is None:
-                return None
+                FROM runs WHERE {column}=$1 ORDER BY created_at, run_id
+            """, key)
+            turns = {row["run_id"]: {**row, "tool_calls": []} for row in rows}
             calls = await conn.fetch("""
-                SELECT tool_call_id,name,arguments,status,result,error,created_at,updated_at
-                FROM tool_calls WHERE run_id=$1 ORDER BY created_at,tool_call_id
-            """, run)
-            return {**row, "tool_calls": [dict(call) for call in calls]}
+                SELECT run_id,tool_call_id,name,arguments,status,result,error,created_at,updated_at
+                FROM tool_calls WHERE run_id=ANY($1::text[]) ORDER BY created_at,tool_call_id
+            """, list(turns))
+            for call in calls:
+                record = dict(call)
+                turns[record.pop("run_id")]["tool_calls"].append(record)
+            return list(turns.values())

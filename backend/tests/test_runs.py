@@ -46,9 +46,9 @@ class RunTests(BackendServerCase):
         self.addCleanup(env.stop)
         await super().asyncSetUp()
 
-    async def submit(self, adapter, prompt="What design is active?"):
+    async def submit(self, adapter, prompt="What design is active?", conversation=None):
         def send():
-            body = json.dumps({"adapter_session_id": adapter, "prompt": prompt}).encode()
+            body = json.dumps({"adapter_session_id": adapter, "prompt": prompt, "conversation_id": conversation}).encode()
             req = Request("http://" + self.address + "/runs", data=body,
                           headers={"Content-Type": "application/json"})
             try:
@@ -111,6 +111,38 @@ class RunTests(BackendServerCase):
         self.assertEqual(record["tool_calls"][0]["result"], {"name": "Gear"})
         self.assertEqual(await self.app.state.store.pool.fetchval(
             "SELECT starting_document_id FROM runs WHERE run_id=$1", run), "a")
+
+    async def test_conversation_memory_and_isolation(self):
+        ws, _, adapter = await self.connect_design()
+        _, first = await self.submit(adapter)
+        chat = first["conversation_id"]
+        async with asyncio.timeout(5):
+            cmd = json.loads(await ws.recv())
+        await self.send(ws, "tool_result", run_id=first["run_id"], tool_call_id=cmd["tool_call_id"],
+                        result={"name": "Housing"})
+        await self.state(first["run_id"], "completed")
+        _, second = await self.submit(adapter, "repeat previous response", chat)
+        memory = await self.state(second["run_id"], "completed")
+        self.assertEqual(memory["answer"], "The active design is Housing.")
+        self.assertEqual(memory["tool_calls"], [])
+        self.assertEqual(second["conversation_id"], chat)
+        _, separate = await self.submit(adapter, "repeat previous response")
+        isolated = await self.state(separate["run_id"], "completed")
+        self.assertEqual(isolated["answer"], "No previous answer.")
+        turns = await self.get("/conversations/" + chat)
+        self.assertEqual([r["run_id"] for r in turns], [first["run_id"], second["run_id"]])
+        self.assertEqual(turns[0]["tool_calls"][0]["result"], {"name": "Housing"})
+        self.assertEqual([c["last_run_id"] for c in await self.get("/conversations")],
+                         [separate["run_id"], second["run_id"]])
+        self.assertEqual((await self.submit(adapter, "bad target", "absent"))[0], 404)
+
+    async def test_conversation_reservations_across_adapters(self):
+        store = self.app.state.store
+        first = await store.reserve("one", None, "first")
+        self.assertIsNone(await store.reserve("two", None, "overlap", first))
+        await store.run_state(first, "completed", answer="first answer")
+        next_run = await store.reserve("two", None, "next", first)
+        self.assertEqual((await store.get(next_run))["conversation_id"], first)
 
     async def test_validation_then_empty_design(self):
         ws, _, adapter = await self.connect_design()
@@ -188,6 +220,25 @@ class RunTests(BackendServerCase):
         self.assertEqual(record["status"], "canceled")
         self.assertIsNone(record["answer"])
         self.assertEqual(record["tool_calls"][0]["error"], "canceled_before_dispatch")
+
+    async def test_legacy_runs_become_independent_chats(self):
+        store = self.app.state.store
+        run = await store.reserve("adapter", None, "Old question")
+        await store.run_state(run, "completed", answer="Old answer")
+        await self.stop_server()
+        conn = await asyncpg.connect(self.url)
+        try:
+            # Recreate the schema that shipped before chat support.
+            await conn.execute("ALTER TABLE runs DROP COLUMN conversation_id")
+        finally:
+            await conn.close()
+        async with RunStore.open(self.url) as upgraded:
+            self.assertEqual((await upgraded.get(run))["conversation_id"], run)
+            followup = await upgraded.reserve("adapter", None, "Follow-up", run)
+            self.assertEqual(await upgraded.history(followup), [
+                {"role": "user", "content": "Old question"},
+                {"role": "assistant", "content": "Old answer"},
+            ])
 
     async def test_restart_preserves_confirmed_results(self):
         store = self.app.state.store
