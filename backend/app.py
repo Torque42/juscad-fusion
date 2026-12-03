@@ -1,0 +1,274 @@
+"""Single-process Fusion adapter and run API."""
+
+import asyncio
+import json
+import logging
+import os
+import secrets
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
+from dataclasses import dataclass
+from typing import Literal
+from uuid import uuid4
+
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi.encoders import jsonable_encoder
+from fastapi.responses import StreamingResponse
+from openai import AsyncOpenAI
+from pydantic import BaseModel, ConfigDict, Field
+
+from .agent import PendingCall, run_agent
+from .store import RunStore
+
+log = logging.getLogger("uvicorn.error.juscad")
+
+
+class ProtocolError(ValueError):
+    pass
+
+
+class AdapterInfo(BaseModel):
+    adapter_session_id: str
+    label: str
+    active_run_id: str | None = None
+    status: Literal["connected", "disconnected"]
+
+
+class Submission(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    adapter_session_id: str = Field(min_length=1, max_length=128)
+    prompt: str = Field(min_length=1, max_length=32000)
+
+
+class Document(BaseModel):
+    model_config = ConfigDict(strict=True)
+    id: str
+    name: str
+
+
+class Snapshot(BaseModel):
+    model_config = ConfigDict(strict=True)
+    active_document_id: str | None
+    documents: list[Document]
+
+    @classmethod
+    def from_message(cls, message):
+        if message["type"] != "documents":
+            raise ProtocolError("Expected documents")
+        snapshot = cls.model_validate(message)
+        ids = {doc.id for doc in snapshot.documents}
+        if "" in ids or len(ids) != len(snapshot.documents):
+            raise ProtocolError("Invalid document IDs")
+        if snapshot.active_document_id is not None and snapshot.active_document_id not in ids:
+            raise ProtocolError("Active document missing from list")
+        return snapshot
+
+
+@dataclass
+class Session:
+    id: str
+    label: str
+    credential: str
+    socket: WebSocket | None = None
+    snapshot: Snapshot | None = None
+
+    pending: PendingCall | None = None
+
+    def connection_changed(self):
+        if self.pending is not None:
+            self.pending.events.put_nowait(None)
+
+    def info(self, active_run_id=None):
+        ready = self.socket is not None and self.snapshot is not None
+        return AdapterInfo(adapter_session_id=self.id, label=self.label, active_run_id=active_run_id,
+                           status="connected" if ready else "disconnected")
+
+
+async def receive(socket):
+    frame = await socket.receive()
+    if frame["type"] == "websocket.disconnect":
+        raise WebSocketDisconnect(frame["code"])
+    if frame.get("text") is None:
+        raise ProtocolError("Expected a JSON text frame")
+    message = json.loads(frame["text"])
+    if not isinstance(message, dict) or type(message.get("v")) is not int or message["v"] != 1:
+        raise ProtocolError("Unsupported protocol version")
+    if not isinstance(message.get("type"), str):
+        raise ProtocolError("Missing message type")
+    return message
+
+
+def field(message, name):
+    value = message.get(name)
+    if not isinstance(value, str) or not value.strip():
+        raise ProtocolError(f"Invalid {name}")
+    return value
+
+
+def create_app():
+    tasks: dict[str, asyncio.Task] = {}
+
+    @asynccontextmanager
+    async def lifespan(app):
+        async with AsyncExitStack() as resources:
+            url = os.getenv("DATABASE_URL")
+            app.state.store = await resources.enter_async_context(RunStore.open(url)) if url else None
+            app.state.model = os.getenv("OPENAI_MODEL", "gpt-6.2-sol")
+            app.state.provider = None
+            if os.getenv("OPENAI_API_KEY"):
+                app.state.provider = await resources.enter_async_context(
+                    AsyncOpenAI(timeout=60.0, max_retries=2))
+            try:
+                yield
+            finally:
+                for task in tasks.values():
+                    task.cancel()
+                await asyncio.gather(*tasks.values(), return_exceptions=True)
+
+    app = FastAPI(title="JusCAD Fusion", lifespan=lifespan)
+    # Handlers share one event loop. Ownership checks and mutations contain no awaits.
+    sessions: dict[str, Session] = {}
+    app.state.adapter_sessions = sessions
+
+    @app.get("/adapters", response_model_exclude_none=True)
+    async def list_adapters() -> list[AdapterInfo]:
+        active = await app.state.store.reservations() if app.state.store else {}
+        return [s.info(active.get(s.id)) for s in sessions.values() if s.socket and s.snapshot is not None]
+
+    @app.get("/adapters/{session_id}", response_model_exclude_none=True)
+    async def get_adapter(session_id: str) -> AdapterInfo:
+        session = sessions.get(session_id)
+        if session is None:
+            raise HTTPException(status_code=404, detail="Unknown adapter session")
+        active = await app.state.store.reservations() if app.state.store else {}
+        return session.info(active.get(session.id))
+
+    @app.post("/runs", status_code=202)
+    async def submit(request: Submission):
+        if not request.prompt.strip():
+            raise HTTPException(422, "Prompt is blank")
+        if app.state.store is None or app.state.provider is None:
+            raise HTTPException(503, "Run submission requires DATABASE_URL and OPENAI_API_KEY")
+        session = sessions.get(request.adapter_session_id)
+        if session is None:
+            raise HTTPException(404, "Unknown adapter session")
+        if session.socket is None or session.snapshot is None:
+            raise HTTPException(409, "Adapter disconnected")
+        run = await app.state.store.reserve(session.id, session.snapshot.active_document_id, request.prompt)
+        if run is None:
+            raise HTTPException(409, "Adapter busy")
+        task = asyncio.create_task(run_agent(app.state.store, app.state.provider, app.state.model,
+                                             session, run, request.prompt))
+        tasks[run] = task
+        task.add_done_callback(lambda _: tasks.pop(run, None))
+        return {"run_id": run}
+
+    @app.post("/runs/{run_id}/cancel")
+    async def cancel_run(run_id: str):
+        if app.state.store is None:
+            raise HTTPException(503, "Run cancellation requires DATABASE_URL")
+        status = await app.state.store.cancel(run_id)
+        if status is None:
+            raise HTTPException(404, "Unknown run")
+        if status == "canceled" and (task := tasks.get(run_id)):
+            task.cancel()
+        return {"run_id": run_id, "status": status}
+
+    @app.get("/runs/{run_id}")
+    async def get_run(run_id: str):
+        if app.state.store is None:
+            raise HTTPException(503, "Run retrieval requires DATABASE_URL")
+        row = await app.state.store.get(run_id)
+        if row is None:
+            raise HTTPException(404, "Unknown run")
+        return row
+
+    @app.get("/runs/{run_id}/events")
+    async def run_events(run_id: str):
+        await get_run(run_id)  # Return an HTTP error before starting the stream.
+        store = app.state.store
+
+        async def snapshots():
+            with store.watch(run_id) as changed:
+                while True:
+                    changed.clear()
+                    state = await store.get(run_id)
+                    yield "data: " + json.dumps(jsonable_encoder(state)) + "\n\n"
+                    if state["status"] in {"completed", "failed", "interrupted", "canceled"}:
+                        return
+                    while not changed.is_set():
+                        try:
+                            await asyncio.wait_for(changed.wait(), 15)
+                        except TimeoutError:
+                            yield ": keepalive\n\n"
+
+        return StreamingResponse(snapshots(), media_type="text/event-stream",
+                                 headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
+
+    @app.websocket("/")
+
+    async def connect(socket: WebSocket):
+        await socket.accept()
+        session = None
+        try:
+            hello = await asyncio.wait_for(receive(socket), timeout=10)
+            if hello["type"] == "register":
+                label = field(hello, "label")
+                session = Session(uuid4().hex, label, secrets.token_urlsafe(32))
+                sessions[session.id] = session
+                reply = {"type": "registered", "resume_credential": session.credential}
+            elif hello["type"] == "reconnect":
+                candidate = sessions.get(field(hello, "adapter_session_id"))
+                token = field(hello, "resume_credential")
+                if candidate is None or not secrets.compare_digest(candidate.credential.encode(), token.encode()):
+                    await socket.send_json({"v": 1, "type": "error", "code": "unknown_session"})
+                    await socket.close(code=1008)
+                    return
+                session = candidate
+                reply = {"type": "reconnected"}
+            else:
+                raise ProtocolError("Expected registration or reconnect")
+
+            previous = session.socket
+            session.socket = socket
+            session.snapshot = None
+            session.connection_changed()
+            if previous is not None:
+                with suppress(WebSocketDisconnect, OSError, RuntimeError):
+                    await previous.close(code=1000, reason="Session reconnected")
+            await socket.send_json({"v": 1, **reply, "adapter_session_id": session.id})
+            message = await asyncio.wait_for(receive(socket), timeout=10)
+            while session.socket is socket:
+                if session.snapshot is None or message["type"] == "documents":
+                    first_snapshot = session.snapshot is None
+                    session.snapshot = Snapshot.from_message(message)
+                    if first_snapshot:
+                        session.connection_changed()
+                    log.info("Adapter %s active document %s (%d open)", session.id,
+                             session.snapshot.active_document_id, len(session.snapshot.documents))
+                elif message["type"] in {"tool_received", "tool_result", "tool_status", "error"}:
+                    run, call = field(message, "run_id"), field(message, "tool_call_id")
+                    pending = session.pending
+                    if pending and (run, call) == (pending.run, pending.call):
+                        pending.events.put_nowait(message)
+                else:
+                    raise ProtocolError("Unexpected adapter message")
+                message = await receive(socket)
+        except (WebSocketDisconnect, OSError):
+            pass
+        except RuntimeError:
+            # A concurrent reconnect may have closed this ASGI connection.
+            if session is None or session.socket is socket:
+                raise
+        except (ValueError, RecursionError, TimeoutError):
+            if session is None or session.socket is socket:
+                with suppress(WebSocketDisconnect, OSError):
+                    await socket.close(code=1002, reason="Invalid or incomplete v1 message")
+        finally:
+            if session is not None and session.socket is socket:
+                session.socket = None
+                session.connection_changed()
+
+    return app
+
+
+app = create_app()

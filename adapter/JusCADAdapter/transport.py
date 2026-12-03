@@ -1,0 +1,231 @@
+"""WebSocket session. All mutable protocol state belongs to the network thread."""
+
+import asyncio
+import json
+import logging
+import sys
+import threading
+from collections import deque
+from pathlib import Path
+
+# The wheel is pure Python. Fusion doesn't need pip or a system Python.
+_wheel = str(Path(__file__).parent / "vendor" / "websockets-16.0-py3-none-any.whl")
+sys.path.insert(0, _wheel)
+try:
+    from websockets.asyncio.client import connect
+    from websockets.exceptions import ConnectionClosed, InvalidHandshake
+finally:
+    sys.path.remove(_wheel)
+
+LOG = logging.getLogger(__name__)
+VERSION = 1
+TOOL = "get_active_document_name"
+
+
+class ProtocolError(ValueError):
+    pass
+
+
+def decode(frame):
+    if not isinstance(frame, str):
+        raise ProtocolError("Expected a JSON text frame")
+    message = json.loads(frame)
+    if not isinstance(message, dict) or type(message.get("v")) is not int or message["v"] != VERSION:
+        raise ProtocolError("Unsupported protocol version")
+    if not isinstance(message.get("type"), str):
+        raise ProtocolError("Missing message type")
+    return message
+
+
+def required_id(message, field):
+    value = message.get(field)
+    if not isinstance(value, str) or not value.strip():
+        raise ProtocolError(f"Missing or invalid {field}")
+    return value
+
+
+def encode(message):
+    return json.dumps({"v": VERSION, **message}, allow_nan=False)
+
+
+class Adapter:
+    def __init__(self, url, label, snapshot, wake_fusion):
+        self.url = url
+        self.label = label
+        self.snapshot = snapshot
+        self.wake_fusion = wake_fusion
+        self.session = None
+        self.credential = None
+        self.calls = {}
+        self.waiting = deque()
+        self.current = None
+        self.outbox = None
+        self.ready = threading.Event()
+        self.loop = None
+        self.task = None
+        self.thread = threading.Thread(target=self._run, name="JusCAD WebSocket", daemon=True)
+
+    def start(self):
+        self.thread.start()
+        self.ready.wait()
+        if self.loop is None:
+            raise RuntimeError("Could not start the adapter network loop")
+
+    def stop(self):
+        if self.loop is not None and self.thread.is_alive():
+            try:
+                self.loop.call_soon_threadsafe(self.task.cancel)
+            except RuntimeError:
+                pass  # The network thread already closed its loop.
+            self.thread.join(timeout=5)
+            if self.thread.is_alive():
+                LOG.warning("Network thread is still shutting down")
+
+    def _run(self):
+        try:
+            asyncio.run(self._serve())
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            LOG.exception("Fusion adapter network thread stopped")
+        finally:
+            self.ready.set()
+
+    async def _serve(self):
+        self.loop = asyncio.get_running_loop()
+        self.task = asyncio.current_task()
+        self.ready.set()
+        delay = 0.5
+        while True:
+            try:
+                async with connect(self.url, open_timeout=5, close_timeout=1,
+                                   max_size=64 * 1024, compression=None, proxy=None) as socket:
+                    await self._handshake(socket)
+                    delay = 0.5
+                    await self._connected(socket)
+            except (OSError, ConnectionClosed, InvalidHandshake, ValueError, TimeoutError) as exc:
+                LOG.info("Adapter connection ended (%s)", type(exc).__name__)
+            finally:
+                self.outbox = None
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, 10)
+
+    async def _handshake(self, socket):
+        if self.session is None:
+            hello = {"type": "register", "label": self.label}
+        else:
+            hello = {"type": "reconnect", "adapter_session_id": self.session,
+                     "resume_credential": self.credential}
+        await socket.send(encode(hello))
+        reply = decode(await asyncio.wait_for(socket.recv(), 10))
+        if self.session is None and reply["type"] == "registered":
+            session = required_id(reply, "adapter_session_id")
+            self.credential = required_id(reply, "resume_credential")
+            self.session = session
+        elif (self.session and reply["type"] == "reconnected"
+              and reply.get("adapter_session_id") == self.session):
+            return
+        elif self.session and reply["type"] == "error" and reply.get("code") == "unknown_session":
+            # Calls accepted on the old connection must settle before fresh registration.
+            if self.current is None:
+                self.calls.clear()
+                self.session = self.credential = None
+            raise ProtocolError("Backend no longer recognizes session")
+        else:
+            raise ProtocolError("Unexpected handshake response")
+
+    async def _connected(self, socket):
+        self.outbox = asyncio.Queue()
+        self._publish({"type": "documents", **self.snapshot})
+
+        async def send_messages():
+            while True:
+                await socket.send(encode(await self.outbox.get()))
+
+        async def receive_messages():
+            async for frame in socket:
+                try:
+                    self._handle(decode(frame))
+                except (ValueError, RecursionError):
+                    await socket.close(1002, "Invalid v1 message")
+                    return
+
+        tasks = [asyncio.create_task(send_messages()), asyncio.create_task(receive_messages())]
+        try:
+            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                task.result()
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    def _publish(self, message):
+        if self.outbox is not None:
+            self.outbox.put_nowait(message)
+
+    def documents_changed(self, snapshot):
+        self.loop.call_soon_threadsafe(self._update_documents, snapshot)
+
+    def _update_documents(self, snapshot):
+        if snapshot != self.snapshot:
+            self.snapshot = snapshot
+            self._publish({"type": "documents", **snapshot})
+
+    def _handle(self, msg):
+        run = required_id(msg, "run_id")
+        call = required_id(msg, "tool_call_id")
+        ids = {"run_id": run, "tool_call_id": call}
+        record = self.calls.get(call)
+        kind = msg["type"]
+
+        def reject(code):
+            self._publish({"type": "error", **ids, "code": code})
+
+        if record is not None and record["run_id"] != run:
+            reject("call_id_conflict")
+        elif kind == "get_tool_status":
+            self._publish(record or {"type": "tool_status", **ids, "status": "unknown"})
+        elif kind == "resume_tool":
+            # The sole read-only tool never requests document activation.
+            reject("call_not_waiting_for_activation")
+        elif kind != "execute_tool":
+            reject("unknown_request")
+        elif msg.get("tool") != TOOL:
+            reject("unknown_tool")
+        elif msg.get("arguments") != {} or msg.get("target_document_id") is not None:
+            reject("invalid_arguments")
+        elif record is not None:
+            self._publish(record)
+        else:
+            receipt = {"type": "tool_received", **ids}
+            self.calls[call] = receipt
+            self._publish(receipt)
+            self.waiting.append(call)
+            self._dispatch_next()
+
+    def _dispatch_next(self):
+        while self.current is None and self.waiting:
+            call = self.waiting.popleft()
+            self.current = call
+            try:
+                self.wake_fusion(call)
+            except Exception:
+                LOG.exception("Could not signal Fusion")
+                self._record_result(call, {"error": "fusion_event_unavailable"})
+            else:
+                return
+
+    def finished(self, call, result):
+        self.loop.call_soon_threadsafe(self._finish, call, result)
+
+    def _finish(self, call, result):
+        if call == self.current:
+            self._record_result(call, result)
+            self._dispatch_next()
+
+    def _record_result(self, call, result):
+        message = {**self.calls[call], "type": "tool_result", **result}
+        self.calls[call] = message
+        self.current = None
+        self._publish(message)

@@ -1,0 +1,8 @@
+{
+  "name": "juscad-fusion-pilot",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {"dev": "vite", "build": "tsc --noEmit && vite build"},
+  "devDependencies": {"typescript": "^5.9.0", "vite": "^7.3.0"}
+}

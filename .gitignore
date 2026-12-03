@@ -1,0 +1,10 @@
+__pycache__/
+adapter/JusCADAdapter/config.json
+
+backend/.venv/
+pilot/node_modules/
+pilot/dist/
+
+/backend/.env
+/backend/.env.*
+!/backend/.env.example

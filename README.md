@@ -1,0 +1,125 @@
+# JusCAD Fusion
+
+JusCAD lets you ask questions about a design from a browser while Autodesk Fusion is running on your machine. The browser Pilot sends your prompt to a local Python backend. The backend calls OpenAI and sends CAD tool calls to the selected Fusion add-in. PostgreSQL stores run history and tool results. The current tool reads the active design name.
+
+## Set up a new machine
+
+Install Git, Autodesk Fusion desktop, uv, Node.js 22.12 or later with npm, and Docker with Compose v2.20 or later. Docker Desktop includes Compose. Start the Docker engine and sign in to Fusion. uv manages Python for the backend. You also need access to this private GitHub repository and an OpenAI API key with access to GPT-6.2 Sol. [Install uv](https://docs.astral.sh/uv/getting-started/installation/) · [Install Node.js](https://nodejs.org/en/download) · [Install Docker Desktop](https://docs.docker.com/desktop/)
+
+1. Clone the repository and enter it. Run the commands below from this folder.
+
+   ```sh
+   git clone https://github.com/Torque42/juscad-fusion.git
+   cd juscad-fusion
+   ```
+
+2. On a fresh checkout, copy the local settings template. If you already have a configured `backend/.env`, keep it. On macOS:
+
+   ```sh
+   cp -n backend/.env.example backend/.env
+   ```
+
+   On Windows PowerShell:
+
+   ```powershell
+   if (!(Test-Path backend/.env)) { Copy-Item backend/.env.example backend/.env }
+   ```
+
+   Open `backend/.env` in a text editor, paste your key after `OPENAI_API_KEY=`, and save. Git ignores this file. The supplied database URL matches the Compose service and its local development credentials. Each teammate gets a separate local database. Existing developers using their own PostgreSQL instance can keep their database URL and start that instance in place of the Compose service.
+
+3. Install the locked dependencies:
+
+   ```sh
+   uv sync --project backend --locked
+   npm --prefix pilot ci
+   ```
+
+## Start a session
+
+**Terminal 1 — database and backend.** From the repository root:
+
+```sh
+docker compose up -d --wait db
+uv run --project backend --locked --env-file backend/.env uvicorn backend.app:app --host 127.0.0.1 --port 47831 --workers 1 --ws websockets-sansio
+```
+
+Compose waits for PostgreSQL to accept connections. The backend creates its tables at startup. Keep the terminal open once it prints **Application startup complete**.
+
+**Terminal 2 — browser Pilot.** Open another terminal in the same repository root:
+
+```sh
+npm --prefix pilot run dev
+```
+
+**Fusion — connect the add-in.** Open a design in Fusion's Design workspace. Under **Utilities → Add-Ins → Scripts and Add-Ins**, use the **+** menu to add an existing add-in from your device. Select the checkout's **adapter/JusCADAdapter** folder, which contains the manifest. Turn on **Run**. Select **Run on Startup** if you want the adapter to start with Fusion. You only need to register the folder once.
+
+**Browser — verify the connection.** Open <http://127.0.0.1:5173>, choose your Fusion adapter, and ask **What is the name of the design I currently have open in Fusion?** The run page shows the `get_active_document_name` tool result and the answer. Switch to a differently named design and submit again to verify the new name. Enter sends a prompt and Shift+Enter inserts a line break.
+
+## Stop and restart
+
+Stop the Pilot and backend with Ctrl+C in their respective terminals. Quit Fusion or turn off the adapter. From the repository root, run `docker compose stop db`. Next time, repeat **Start a session**. The named Docker volume preserves your run history across restarts and container recreation. Removing the volume deletes that local history.
+
+## Troubleshooting
+
+| Symptom | What to check |
+| --- | --- |
+| Docker cannot connect to its daemon | Start Docker Desktop or your Docker engine, then rerun the Compose command. |
+| Backend startup fails while connecting to PostgreSQL | Run `docker compose ps` and `docker compose logs db`. With Compose, `DATABASE_URL` should match the template's host, port 55432, credentials and database. |
+| The Pilot shows no adapters | Open <http://127.0.0.1:47831/adapters>. An empty list means the backend is reachable. Check that JusCADAdapter is running in Fusion and that the standalone adapter probe is stopped. |
+| Sending a prompt reports missing configuration or a provider error | Check the key in `backend/.env`, API billing and model access, then restart the backend with the documented command. |
+| A port is already in use | Check for a previous Pilot (5173), backend or probe (47831), database (55432), or optional dashboard (8081). Stop the duplicate before retrying. |
+
+## Developer database dashboard
+
+The optional pgweb dashboard lets you browse the PostgreSQL database configured for your backend. Install pgweb with `brew install pgweb` on macOS. On Windows, download the Windows binary from the [official pgweb releases](https://github.com/sosedoff/pgweb/releases), extract it as `pgweb.exe`, and put its directory on your PATH.
+
+With PostgreSQL running, start the dashboard from the repository root in its own terminal:
+
+```sh
+uv run --project backend --locked --env-file backend/.env python tools/db_dashboard.py
+```
+
+Open <http://127.0.0.1:8081>. In the sidebar, select **runs** to see prompts, statuses and answers, or **tool_calls** to see arguments, results and errors. Match the `run_id` across the two tables to follow one request. The backend creates these tables the first time it starts. Each developer sees the database selected by their own `DATABASE_URL`. The dashboard listens on loopback in pgweb's read-only mode. Press Ctrl+C in its terminal to stop it independently.
+
+## Submit a prompt and read its trace
+
+Choose a session ID from `GET /adapters` and substitute it below. Discovery also works when the database or provider key is unconfigured. Run submission requires both.
+
+```sh
+curl -i --json '{"adapter_session_id":"SESSION_ID","prompt":"What is the name of the design I currently have open in Fusion?"}' http://127.0.0.1:47831/runs
+```
+
+HTTP 202 returns a `run_id`. Poll the following URL with that ID. The response includes the status, final answer or error, and each recorded tool call and result.
+
+```sh
+curl http://127.0.0.1:47831/runs/RUN_ID
+```
+
+A busy or disconnected adapter returns HTTP 409 on submission. An accepted run keeps its reservation while waiting for the same adapter to reconnect. If a tool call was already dispatched, the backend asks the adapter for the original outcome. Restarting the backend marks unfinished runs interrupted. Completed records remain available by run ID.
+
+## Cancel a run
+
+Click **Cancel run** in any tab viewing the run, or send `POST /runs/{run_id}/cancel`. The response contains the current status. Repeating the request is safe. Before dispatch, cancellation releases the reservation immediately. Once the backend commits to dispatching a Fusion call, the run stays **Canceling** and keeps the adapter reserved until the call settles, including across a network disconnect. The trace retains the confirmed result. Every tab viewing the run receives the terminal **Canceled** state.
+
+## Backend integration tests
+
+Start the Compose database. The settings template includes a `TEST_DATABASE_URL` for a local role with database creation privileges. The run tests create and drop a separate database per test and use a local Responses API fixture.
+
+```sh
+uv run --project backend --locked --env-file backend/.env python -m unittest discover -s backend/tests -v
+```
+
+Without `TEST_DATABASE_URL` the PostgreSQL tests are skipped.
+
+## Run the standalone adapter probe
+
+1. From the repository root, run `python3 tests/live_listener.py` on macOS or `py -3 tests/live_listener.py` on Windows with Python 3.10 or newer. This test listener accepts one Fusion instance on `ws://127.0.0.1:47831`.
+2. In Fusion, open **Utilities → Add-Ins → Scripts and Add-Ins**. Use the **+** menu to add an existing add-in from your device. Select the `adapter/JusCADAdapter` folder containing the manifest. Turn on **Run** for **JusCADAdapter**. Fusion loads the bundled Python dependency itself.
+3. Open two disposable designs with different names and switch between them. The terminal prints the document list, the tool receipt and its result. Each open design keeps the same ID across tab switches. Close the designs to see the empty list and null result.
+4. The listener drops the first connection after a result, accepts the adapter's reconnect, and requests the original call's status. Check that the replay carries the original IDs and result. Press **Ctrl+C** to stop the listener. The add-in retries until a listener becomes available or you turn off **Run**.
+
+To select another endpoint, create `config.json` alongside the manifest with a `backend_url` string, then restart the add-in. A `JUSCAD_BACKEND_URL` environment variable inherited by Fusion takes precedence. Remote connections require `wss://`. The browser Pilot, hosted backend and provider integration are separate components.
+
+## Protocol tests
+
+Run `python3 -m unittest discover -s tests -v` (Windows: `py -3 -m unittest discover -s tests -v`). These tests use real loopback WebSockets and a simulated Fusion event handler. They cover ordered execution, duplicate calls, invalid requests, document changes, reconnects and loss of backend session state. Use the live listener above to test Fusion's main-thread event delivery.

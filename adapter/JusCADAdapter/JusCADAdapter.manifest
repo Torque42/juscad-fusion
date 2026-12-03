@@ -1,0 +1,10 @@
+{
+  "autodeskProduct": "Fusion",
+  "type": "addin",
+  "id": "1ab59970-83a7-42d0-a5f2-7199f9f2457a",
+  "author": "JusCAD",
+  "description": {"": "Connects this Fusion instance to the JusCAD backend."},
+  "version": "0.1.0",
+  "runOnStartup": true,
+  "supportedOS": "windows|mac"
+}

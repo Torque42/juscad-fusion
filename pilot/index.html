@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Fusion Pilot · JusCAD</title></head>
+<body>
+<header><div class="brand">JusCAD <span>/</span> Fusion Pilot</div><a id="fresh" href="/" target="_blank" rel="noopener">New Pilot ↗</a></header>
+<main>
+<section id="compose">
+<h1>Ask Fusion</h1>
+<form id="form">
+<label for="adapter">Fusion adapter</label><select id="adapter"><option value="">Select an adapter</option></select>
+<p id="connection" role="status"></p>
+<aside id="busy" hidden>This adapter is busy. <a id="active" target="_blank" rel="noopener">Open active run in a new tab ↗</a></aside>
+<label for="prompt">Prompt</label><textarea id="prompt" rows="5" maxlength="32000" placeholder="What design do I have open?"></textarea>
+<div class="actions"><small>Enter to send · Shift+Enter for a new line</small><button id="send" disabled>Send prompt</button></div>
+</form>
+</section>
+<section id="run" hidden><h1>Run</h1><p id="phase" role="status"></p><button type="button" id="cancel" hidden>Cancel run</button><h2>Prompt</h2><p id="question" class="content"></p>
+<section id="trace" hidden><h2>Tool activity</h2><ol id="calls"></ol></section>
+<section id="output" hidden><h2>Answer</h2><p id="answer" class="content"></p></section></section>
+<p id="error" role="alert"></p>
+</main><script type="module" src="/src/main.ts"></script>
+</body></html>
