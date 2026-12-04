@@ -13,11 +13,15 @@ from .design_summary import valid_summary
 from .distance import DistanceResult
 from .documents import DocumentInventory
 from .inspection import returned_refs, valid_inspection
+from .parameters import ParameterPage
 from .selection import valid_selection
 from .tool_results import model_json
 
 log = logging.getLogger("uvicorn.error.juscad")
 TOOL_DESCRIPTIONS = {
+    "list_parameters": "Read numeric user and model parameters of one open design, including expressions, "
+                       "evaluated values in the reported units, and owning features when available. "
+                       "Start at offset 0. Pass next_offset to read more if needed. Null next_offset ends the list.",
     "measure_distance": "Measure Fusion minimum distance between two exact entity refs from the same open design. "
                         "Returns the design length unit and available closest points in design-root coordinates.",
     "inspect_entity": "Inspect one entity using an exact ref from selection, design summary, or an inspection relationship. "
@@ -35,6 +39,7 @@ REF_SCHEMA = {"type": "object", "properties": REF_PROPERTIES,
               "required": list(REF_PROPERTIES), "additionalProperties": False}
 REF_KEYS = {"inspect_entity": ("ref",), "measure_distance": ("first", "second")}
 PARAMETERS = {
+    "list_parameters": {"target_document_id": {"type": "string"}, "offset": {"type": "integer", "minimum": 0}},
     "get_design_summary": {"target_document_id": {"type": "string"}},
     **{tool: {key: REF_SCHEMA for key in keys} for tool, keys in REF_KEYS.items()},
 }
@@ -67,9 +72,10 @@ def valid_result(tool, result, target=None):
         return valid_selection(result)
     if tool == "get_design_summary":
         return valid_summary(result, target)
-    if tool == "measure_distance":
+    if tool in ("measure_distance", "list_parameters"):
         try:
-            DistanceResult.model_validate(result)
+            schema = ParameterPage if tool == "list_parameters" else DistanceResult
+            schema.model_validate(result)
             return True
         except ValidationError:
             return False
@@ -103,7 +109,7 @@ async def execute(store, session, run, name, args, target_name=None):
         arguments = {"entity_token": args["ref"]["entity_token"]}
     else:
         target = args.get("target_document_id")
-        arguments = {}
+        arguments = {"offset": args["offset"]} if name == "list_parameters" else {}
     call = await store.add_call(run, name, args)
     if call is None:
         raise RunError("run_canceled")
@@ -218,8 +224,10 @@ async def run_agent(store, client, model, session, run, prompt, starting_documen
                     if target is not None and ref["document_id"] != target:
                         raise RunError("measurement_different_documents")
                     target = ref["document_id"]
-            elif proposed.name == "get_design_summary":
-                if (not isinstance(args, dict) or set(args) != {"target_document_id"}
+            elif proposed.name in ("get_design_summary", "list_parameters"):
+                if (not isinstance(args, dict) or set(args) != set(PARAMETERS[proposed.name])
+                        or (proposed.name == "list_parameters" and
+                            (type(args["offset"]) is not int or args["offset"] < 0))
                         or not isinstance(args["target_document_id"], str)
                         or args["target_document_id"] not in known_documents):
                     raise RunError("invalid_model_tool_call")

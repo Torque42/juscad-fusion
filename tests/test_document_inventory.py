@@ -22,7 +22,8 @@ class DesignDocument:
 class FusionInventoryTests(unittest.TestCase):
     def setUp(self):
         core = SimpleNamespace(DocumentEventHandler=object, CustomEventHandler=object)
-        fusion = SimpleNamespace(FusionDocument=DesignDocument)
+        fusion = SimpleNamespace(FusionDocument=DesignDocument, ParameterValueTypes=SimpleNamespace(NumericParameterValueType=0),
+                                 ModelParameter=SimpleNamespace(cast=lambda p: p if hasattr(p, "createdBy") else None))
         adsk = SimpleNamespace(core=core, fusion=fusion)
         with patch.dict(sys.modules, {"adsk": adsk, "adsk.core": core, "adsk.fusion": fusion}):
             module = importlib.import_module("adapter.JusCADAdapter.JusCADAdapter")
@@ -73,6 +74,33 @@ class FusionInventoryTests(unittest.TestCase):
         self.assertEqual(result["active_document_id"], result["documents"][1]["document_id"])
         self.assertIs(self.app.activeDocument, second)
         self.assertIs(self.app.userInterface.activeSelections, selection)
+
+    def test_parameter_pages_skip_text_preserve_values_and_use_target_document(self):
+        first, second = DesignDocument("Same"), DesignDocument("Same")
+        rows = [SimpleNamespace(name=f"p{i}", expression="10 mm", unit="mm", value=1, valueType=0)
+                for i in range(101)]
+        rows.insert(100, SimpleNamespace(valueType=1))
+        rows.append(SimpleNamespace(valueType=1))
+        rows[-2].createdBy = SimpleNamespace(parentSketch=SimpleNamespace(name="Pitch sketch"))
+        manager = SimpleNamespace(convert=lambda value, src, dst: value * 10)
+        first.design = SimpleNamespace(unitsManager=manager, allParameters=SimpleNamespace(count=len(rows), item=rows.__getitem__))
+        self.app.documents = [first, second]
+        self.app.activeDocument = second
+        target = self.adapter.snapshot()["documents"][0]["id"]
+        def read(offset):
+            return self.adapter.read_tool("list_parameters", target, {"offset": offset})
+        page = read(0)
+        self.assertEqual(len(page["parameters"]), 100)
+        self.assertEqual(page["next_offset"], 101)
+        self.assertEqual(page["parameters"][0]["value"], 10)
+        rows[-2].value = -0.1
+        last = read(page["next_offset"])
+        self.assertIsNone(last["next_offset"])
+        self.assertEqual(last["parameters"], [{"name": "p100", "value": -1, "unit": "mm",
+                                               "expression": "10 mm", "owning_feature": "Pitch sketch"}])
+        self.assertIsNone(page["parameters"][0]["owning_feature"])
+        self.assertEqual(read(999)["parameters"], [])
+        self.assertIs(self.app.activeDocument, second)
 
     def test_selection_uses_the_design_and_picks_at_execution(self):
         empty = {"document_id": None, "document_name": None, "items": [], "total": 0, "omitted": 0}

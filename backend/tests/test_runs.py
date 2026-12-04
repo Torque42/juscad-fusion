@@ -158,6 +158,24 @@ class RunTests(BackendServerCase):
         self.assertEqual(command["arguments"], {})
         return {"run_id": run, "tool_call_id": command["tool_call_id"]}
 
+    async def test_parameter_pages_keep_the_target_across_a_tab_switch(self):
+        ws, _, adapter = await self.connect_design()
+        _, turn = await self.submit(adapter, "list the design parameters")
+        run = turn["run_id"]
+        row = {"name": "teeth", "unit": None, "value": 24, "expression": "24", "owning_feature": None}
+        for offset, continuation in [(0, 103), (103, None)]:
+            call = json.loads(await asyncio.wait_for(ws.recv(), 4))
+            self.assertEqual(call["tool"], "list_parameters")
+            self.assertEqual(call["target_document_id"], "a")
+            self.assertEqual(call["arguments"], {"offset": offset})
+            if offset == 0:
+                await self.snapshot(ws, "b")
+            await self.send(ws, "tool_result", run_id=run, tool_call_id=call["tool_call_id"],
+                            result={"document_name": "Gear", "parameters": [row], "next_offset": continuation})
+        record = await self.state(run, "completed")
+        self.assertEqual(record["answer"], "Gear: parameter list complete.")
+        self.assertEqual([c["arguments"] for c in record["tool_calls"]], [{"offset": 0}, {"offset": 103}])
+
     async def test_closed_summary_target_cancels_and_releases_adapter(self):
         ws, _, adapter = await self.connect_design()
         ids = await self.dispatch_summary(ws, adapter)

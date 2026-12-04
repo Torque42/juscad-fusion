@@ -273,6 +273,8 @@ class RunStore:
                     selection.pop("document_id")
                     for item in selection["items"]:
                         item.pop("ref")
+                if record["name"] == "list_parameters":
+                    record["arguments"].pop("target_document_id", None)
                 if record["name"] == "get_design_summary":
                     record["arguments"] = {}
                     if record["result"] is not None:

@@ -14,6 +14,7 @@ import adsk.fusion
 from .design_summary import design_summary
 from .distance import measure_distance
 from .inspection import InspectionError, inspect_entity
+from .parameters import list_parameters
 from .selection import read_selection
 from .transport import Adapter
 
@@ -122,11 +123,13 @@ class FusionAdapter:
                 return read_selection(None, None, None)
             name = next(doc["name"] for doc in snapshot["documents"] if doc["id"] == doc_id)
             return read_selection(doc_id, name, self.app.userInterface.activeSelections)
-        if tool in ("get_design_summary", "inspect_entity", "measure_distance"):
+        if tool in ("get_design_summary", "inspect_entity", "measure_distance", "list_parameters"):
             self.snapshot()
             doc = next((doc for doc, key in self.open_documents if key == target), None)
             if doc is None:
                 raise DocumentClosed()
+            if tool == "list_parameters":
+                return list_parameters(doc, arguments["offset"])
             if tool == "measure_distance":
                 return measure_distance(doc, self.app.measureManager, arguments["first_token"], arguments["second_token"])
             if tool == "inspect_entity":

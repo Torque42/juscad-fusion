@@ -31,6 +31,7 @@
 | `get_selection` | Implemented | Takes no arguments. Read the active design and its ordinary canvas or browser-tree selection together on Fusion’s main thread at execution time. Command-dialog inputs are outside its scope. |
 | `inspect_entity` | Implemented | Resolve one entity reference in its owning design. Return the design name, entity type, available label, assembly path where applicable, and the type-specific properties described below. |
 | `measure_distance` | Implemented | Resolve two supported entities in the target design and return their minimum distance with explicit units. |
+| `list_parameters` | Implemented | Read numeric user and model parameters from the target design without activating it. Return each name, Fusion expression, evaluated value in its reported unit, and owning feature or sketch name when available. Unitless parameters are included. An unavailable value is null. Read up to 100 numeric entries per page, starting at offset zero and continuing with the returned `next_offset` until null. |
 
 **Minimum distance.** Accept two entity references from the same open design. Use Fusion’s minimum-distance measurement for faces, edges, vertices, bodies, occurrences, and supported sketch or construction geometry. Preserve assembly placement and ask for a specific occurrence when placement is ambiguous. Return the minimum distance in the design’s length unit and each available closest point in design-root coordinates. Report zero as zero minimum distance.
 

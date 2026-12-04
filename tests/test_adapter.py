@@ -67,6 +67,15 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(arguments, expected_arguments or {})
         return call
 
+    async def test_parameter_page_requires_target_and_nonnegative_integer_offset(self):
+        tool = "list_parameters"
+        for args in ({}, {"offset": True}, {"offset": -1}, {"offset": 0, "extra": 1}):
+            reply = await self.call("p", tool=tool, target_document_id="a", arguments=args)
+            self.assertEqual(reply["code"], "invalid_arguments")
+        self.assertEqual((await self.call("p", tool=tool, arguments={"offset": 0}))["code"], "invalid_arguments")
+        await self.call("p", tool=tool, target_document_id="a", arguments={"offset": 100})
+        self.assertEqual(await self.dispatched_call(tool, "a", {"offset": 100}), "p")
+
     async def test_receipt_fifo_and_duplicates(self):
         receipt = await self.call("one")
         self.assertEqual(receipt["type"], "tool_received")
