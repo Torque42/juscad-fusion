@@ -21,7 +21,7 @@ def reply(answer):
 
 @app.post("/v1/responses")
 async def respond(body: dict):
-    assert {t["name"] for t in body["tools"]} == {"set_joint_limits", "check_motion", "list_joints", "check_interference", "read_chat_turn", "list_open_documents", "get_active_document_name", "get_design_summary", "get_selection", "inspect_entity", "measure_distance", "list_parameters", "get_fusion_expression_reference", "set_parameter"}
+    assert {t["name"] for t in body["tools"]} == {"replace_component", "list_folder", "search_designs", "set_joint_limits", "check_motion", "list_joints", "check_interference", "read_chat_turn", "list_open_documents", "get_active_document_name", "get_design_summary", "get_selection", "inspect_entity", "measure_distance", "list_parameters", "get_fusion_expression_reference", "set_parameter"}
     inputs = body["input"]
     prompt = next(item["content"] for item in reversed(inputs) if item.get("role") == "user")
     last = inputs[-1]
@@ -45,6 +45,14 @@ async def respond(body: dict):
             else:
                 names = [d["name"] for d in result["documents"]]
                 output = reply("Open designs: " + ", ".join(names) if names else "No open designs.")
+        elif inputs[-2]["name"] == "search_designs":
+            output = call("get_selection")
+        elif inputs[-2]["name"] == "replace_component":
+            output = reply("Replaced " + result["before"] + " with " + result["after"])
+        elif inputs[-2]["name"] == "get_selection" and prompt == "replace the selected pulley":
+            catalogue = next(json.loads(item["output"]) for item in inputs if item.get("type") == "function_call_output")
+            output = call("replace_component", occurrence_ref=result["items"][0]["ref"],
+                          replacement_version_id=catalogue["entries"][0]["version_id"])
         elif inputs[-2]["name"] == "get_selection":
             if prompt == "check selected solids":
                 output = call("check_interference", target_document_id=result["document_id"],
@@ -108,6 +116,10 @@ async def respond(body: dict):
         else:
             name = result["name"]
             output = reply(f"The active design is {name}." if name is not None else "No design is active.")
+    elif prompt == "replace the selected pulley":
+        start = json.loads(inputs[-2]["content"])
+        output = call("search_designs", query="pulley", project=None, offset=0,
+                      target_document_id=start["starting_document_id"])
     elif prompt in ("list assembly joints", "sweep my slider", "cap slider at 8 mm"):
         start = json.loads(inputs[-2]["content"])
         output = call("list_joints", target_document_id=start["starting_document_id"], offset=0)

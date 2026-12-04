@@ -11,6 +11,8 @@ from urllib.parse import urlsplit
 import adsk.core
 import adsk.fusion
 
+from .files import catalogue
+from .replacement import replace_component
 from .design_summary import design_summary
 from .distance import measure_distance
 from .interference import check_interference
@@ -67,7 +69,7 @@ class Execute(adsk.core.CustomEventHandler):
             return
         call, tool, target, arguments, *session = json.loads(args.additionalInfo)
         try:
-            if tool in ("set_parameter", "set_joint_limits", "check_motion", "resolve_parameter_warning"):
+            if tool in ("set_parameter", "set_joint_limits", "replace_component", "check_motion", "resolve_parameter_warning"):
                 value = owner.edit_tool(session[0], call, tool, target, arguments)
             else:
                 value = owner.read_tool(tool, target, arguments)
@@ -143,6 +145,8 @@ class FusionAdapter:
         if self.pending_edit:
             _, pending_target, _ = self.pending_edit
             if any(key == pending_target for _, key in self.open_documents):
+                if tool == "replace_component":
+                    raise InspectionError("Replacement did not start: a parameter edit is awaiting a decision")
                 if tool == "set_joint_limits":
                     raise InspectionError("Joint limits were not edited: a parameter edit is awaiting a decision")
                 if tool == "check_motion":
@@ -150,11 +154,15 @@ class FusionAdapter:
                 return {"status": "rejected", "reason": "edit_waiting_for_decision"}
             self.pending_edit = None
         if command != "SelectCommand":
+            if tool == "replace_component":
+                raise InspectionError(f"Replacement did not start: finish Fusion command {command}")
             if tool == "set_joint_limits":
                 raise InspectionError(f"Joint limits were not edited: finish Fusion command {command}")
             if tool == "check_motion":
                 raise InspectionError(f"Sweep did not start: finish Fusion command {command}")
             return {"status": "rejected", "reason": "fusion_command_active", "command_id": command}
+        if tool == "replace_component":
+            return replace_component(self.app.data, doc, arguments)
         if tool == "set_joint_limits":
             return set_joint_limits(doc, arguments)
         if tool == "check_motion":
@@ -165,6 +173,8 @@ class FusionAdapter:
         return result
 
     def read_tool(self, tool, target=None, arguments=None):
+        if tool in ("search_designs", "list_folder"):
+            return catalogue(self.app.data, self.target_document(target) if target else None, tool, arguments)
         if tool == "get_active_document_name":
             doc = self.active_design_document()
             return {"name": doc.name if doc else None}
@@ -220,7 +230,7 @@ class FusionAdapter:
         # On Fusion 2706.1.17 for macOS this returns False even when notify runs.
         # The handler's completion is the authoritative result.
         payload = [call, tool, target, arguments or {}]
-        if tool in ("set_parameter", "set_joint_limits", "check_motion", "resolve_parameter_warning"):
+        if tool in ("set_parameter", "set_joint_limits", "replace_component", "check_motion", "resolve_parameter_warning"):
             payload.append(self.client.session)
         self.app.fireCustomEvent(self.event_id, json.dumps(payload))
 

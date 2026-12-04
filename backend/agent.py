@@ -11,6 +11,7 @@ from pydantic import ValidationError
 from starlette.websockets import WebSocketDisconnect
 
 from .design_summary import valid_summary
+from .files import CataloguePage, Replacement
 from .distance import DistanceResult
 from .interference import InterferenceResult
 from .joint_limits import LimitEdit
@@ -23,7 +24,17 @@ from .selection import valid_selection
 from .tool_results import fits_result_budget, model_json
 
 log = logging.getLogger("uvicorn.error.juscad")
+CATALOGUE = ("search_designs", "list_folder")
 TOOL_DESCRIPTIONS = {
+    "search_designs": "Recursively search saved Fusion design names and folder paths. Use search terms, then refine or browse. "
+                      "target_document_id selects the assembly's project (null for the Data Panel project). "
+                      "project is null for that project or an exact project name/ID in its hub. Start offset at 0. "
+                      "Follow next_offset. Nonzero unreadable_collections means coverage was incomplete.",
+    "list_folder": "Browse immediate folders and saved designs. Use null folder_id for the project root or a returned folder ID. "
+                   "Use the same target_document_id and project scope as search_designs. Start at offset 0 and follow next_offset.",
+    "replace_component": "Replace one independent top-level external occurrence on explicit request. Use its exact current-turn "
+                         "occurrence_ref and a replacement_version_id returned by saved design discovery this turn. "
+                         "Resolve ambiguity with the engineer. Joints and pattern membership block replacement.",
     "set_joint_limits": "Edit travel limits only when the engineer explicitly requests a limit change. "
                         "Read list_joints this turn. For each bound provide a number in the joint's unit, "
                         "'keep' to preserve it, or 'remove' to disable it. Preserve every unspecified bound. "
@@ -69,7 +80,12 @@ REF_SCHEMA = {"type": "object", "properties": REF_PROPERTIES,
               "required": list(REF_PROPERTIES), "additionalProperties": False}
 REF_KEYS = {"inspect_entity": ("ref",), "measure_distance": ("first", "second")}
 LIMIT_ACTION = {"anyOf": [{"type": "number"}, {"type": "string", "enum": ["keep", "remove"]}]}
+CATALOGUE_SCOPE = {"target_document_id": {"type": ["string", "null"]},
+                   "project": {"type": ["string", "null"]}, "offset": {"type": "integer", "minimum": 0}}
 PARAMETERS = {
+    "search_designs": {**CATALOGUE_SCOPE, "query": {"type": "string", "minLength": 1}},
+    "list_folder": {**CATALOGUE_SCOPE, "folder_id": {"type": ["string", "null"]}},
+    "replace_component": {"occurrence_ref": REF_SCHEMA, "replacement_version_id": {"type": "string"}},
     "set_joint_limits": {"ref": REF_SCHEMA, "assembly_path": {"type": ["string", "null"]},
                          "unit": {"type": "string", "enum": ["deg", "mm"]},
                          "minimum": LIMIT_ACTION, "maximum": LIMIT_ACTION},
@@ -97,6 +113,17 @@ EXPRESSION_REFERENCE = (BACKEND_DIR / "references" / "fusion_design_expressions.
 
 
 def valid_result(tool, result, target=None, args=None):
+    if tool in CATALOGUE or tool == "replace_component":
+        try:
+            if not fits_result_budget(result):
+                return False
+            if tool == "replace_component":
+                return Replacement.model_validate(result).version_id == args["replacement_version_id"]
+            page = CataloguePage.model_validate(result)
+            return ((page.next_offset is None or (bool(page.entries) and page.next_offset == args["offset"] + len(page.entries)))
+                    and (tool == "list_folder" or all(row.kind == "design" for row in page.entries)))
+        except (ValueError, KeyError, TypeError):
+            return False
     if tool == "set_joint_limits":
         try:
             return LimitEdit.model_validate(result).matches(args)
@@ -159,7 +186,7 @@ class ToolError(Exception):
             self.output["result"] = result
 
 
-def validate_call(name, args, documents, refs, parameters, joints=None):
+def validate_call(name, args, documents, refs, parameters, joints=None, versions=None):
     def reject(reason):
         raise ToolError(reason, "rejected_before_execution")
 
@@ -173,10 +200,19 @@ def validate_call(name, args, documents, refs, parameters, joints=None):
                for k, minimum in (("turn", 1), ("offset", 0))):
             reject("Use a positive turn number and a nonnegative character offset.")
     target = args.get("target_document_id")
-    if "target_document_id" in keys and (not isinstance(target, str) or target not in documents):
+    if "target_document_id" in keys and not (name in CATALOGUE and target is None) and (not isinstance(target, str) or target not in documents):
         reject("Unknown target document. Use list_open_documents for current IDs.")
-    if name in ("list_parameters", "list_joints") and (type(args["offset"]) is not int or args["offset"] < 0):
+    if name in (*CATALOGUE, "list_parameters", "list_joints") and (type(args["offset"]) is not int or args["offset"] < 0):
         reject("Page offset must be a nonnegative integer.")
+    if name in CATALOGUE:
+        for key in ("project", "folder_id", "query"):
+            if key in args and not (args[key] is None and key != "query") and not (
+                    isinstance(args[key], str) and args[key].strip()):
+                reject(f"Invalid {key}.")
+    if name == "replace_component":
+        version = args["replacement_version_id"]
+        if not isinstance(version, str) or version not in (versions or ()):
+            reject("Use an exact replacement version ID from saved design discovery this turn.")
     if name == "set_parameter":
         if not all(isinstance(v, str) and v.strip() for v in args.values()):
             reject("The parameter name and both expressions must be nonempty strings.")
@@ -214,7 +250,7 @@ def validate_call(name, args, documents, refs, parameters, joints=None):
         # Leave room in the adapter's 64 KiB WebSocket frame for routing metadata.
         if len(model_json(token_args).encode()) > 60 * 1024:
             reject("The target list exceeds the adapter message size. Use fewer or broader placements.")
-    for key in REF_KEYS.get(name, ()):
+    for key in (("occurrence_ref",) if name == "replace_component" else REF_KEYS.get(name, ())):
         ref = args[key]
         if (not isinstance(ref, dict) or set(ref) != set(REF_PROPERTIES)
                 or not all(isinstance(v, str) for v in ref.values())
@@ -253,6 +289,10 @@ async def execute(store, session, run, name, args, target_name=None, assistant_t
         arguments["entity_token"] = args["ref"]["entity_token"]
         if name == "set_joint_limits":
             arguments["expected"] = {k: joint_read.get(k) for k in ("minimum", "maximum")}
+    elif name == "replace_component":
+        target = args["occurrence_ref"]["document_id"]
+        arguments = {"entity_token": args["occurrence_ref"]["entity_token"],
+                     "replacement_version_id": args["replacement_version_id"]}
     elif name == "check_interference":
         target = args["target_document_id"]
         arguments = {"tokens": [ref["entity_token"] for ref in args["targets"]]}
@@ -366,6 +406,15 @@ async def execute(store, session, run, name, args, target_name=None, assistant_t
             if target is not None and kind == "tool_result" and error == "document_closed":
                 await store.target_closed(run, call, target_name)
                 return None
+            if name == "replace_component":
+                if ((kind == "tool_result" and (error.startswith("Replacement did not start:") or error == "fusion_event_unavailable"))
+                        or (kind == "error" and error in ("unknown_tool", "invalid_arguments"))):
+                    await store.call_state(call, "failed", error=error)
+                    raise ToolError(error, "not_started")
+                await store.finish_edit(run, call, {"status": "inspection_required", "reason": error}, None,
+                    f"Fusion could not verify the replacement in {target_name} ({error}). Inspect the assembly before retrying.",
+                    uncertain=True)
+                return None
             if name == "set_joint_limits":
                 if ((kind == "tool_result" and (error.startswith("Joint limits were not edited:") or error == "fusion_event_unavailable"))
                         or (kind == "error" and error in ("unknown_tool", "invalid_arguments"))):
@@ -401,6 +450,7 @@ async def run_agent(store, client, model, session, run, prompt, starting_documen
     try:
         known_documents = {}
         known_refs = set()
+        known_versions = set()
         known_joints = {}
         parameter_reads = {}
         if starting_document is not None:
@@ -451,7 +501,7 @@ async def run_agent(store, client, model, session, run, prompt, starting_documen
                     args = json.loads(proposed.arguments)
                 except (ValueError, RecursionError):
                     raise ToolError("Arguments must be a valid JSON object.", "rejected_before_execution")
-                target = validate_call(proposed.name, args, known_documents, known_refs, parameter_reads, known_joints)
+                target = validate_call(proposed.name, args, known_documents, known_refs, parameter_reads, known_joints, known_versions)
                 joint_read = (known_joints[(target, args["ref"]["entity_token"], args["assembly_path"], args["unit"])]
                               if proposed.name == "set_joint_limits" else None)
                 result = await execute(store, session, run, proposed.name, args, known_documents.get(target),
@@ -475,6 +525,12 @@ async def run_agent(store, client, model, session, run, prompt, starting_documen
                 return
             if proposed.name == "set_joint_limits":
                 known_joints.clear()
+            if proposed.name in CATALOGUE:
+                known_versions.update(row["version_id"] for row in result["entries"] if row["kind"] == "design")
+            if proposed.name == "replace_component":
+                known_refs.clear()
+                known_joints.clear()
+                parameter_reads.clear()
             if proposed.name == "list_joints":
                 if args["offset"] == 0:
                     known_joints = {k: v for k, v in known_joints.items() if k[0] != target}

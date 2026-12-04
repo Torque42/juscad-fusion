@@ -609,6 +609,28 @@ class RunTests(BackendServerCase):
             self.assertEqual(state["tool_calls"][0]["result"], {"name": "Fixture"})
             self.assertEqual(state["tool_calls"][1]["status"], "unknown")
 
+    async def test_replace_uses_discovered_version_and_selected_placement(self):
+        ws, _, adapter = await self.connect_design()
+        _, turn = await self.submit(adapter, "replace the selected pulley")
+        run = turn["run_id"]
+        ref = {"document_id": "a", "entity_token": "placed"}
+        entry = {"kind": "design", "name": "Pulley", "path": "Library/Pulley",
+                 "file_id": "pulley", "version": 2, "version_id": "pulley-v2"}
+        for tool, result in [
+            ("search_designs", {"entries": [entry], "next_offset": None, "unreadable_collections": 0,
+                                "folder_id": "root", "project": "Library", "project_id": "library"}),
+            ("get_selection", {"items": [{"type": "Occurrence", "label": "Old:1", "ref": ref}],
+                               "total": 1, "omitted": 0, "document_name": "Assembly", "document_id": "a"}),
+            ("replace_component", {"before": "Old:1", "after": "Pulley:1", "version_id": "pulley-v2", "siblings_verified": 1})
+        ]:
+            cmd = json.loads(await asyncio.wait_for(ws.recv(), 5))
+            self.assertEqual(cmd["tool"], tool)
+            if tool == "replace_component":
+                self.assertEqual(cmd["target_document_id"], "a")
+                self.assertEqual(cmd["arguments"], {"entity_token": "placed", "replacement_version_id": "pulley-v2"})
+            await self.send(ws, "tool_result", run_id=run, tool_call_id=cmd["tool_call_id"], result=result)
+        self.assertEqual((await self.state(run, "completed"))["answer"], "Replaced Old:1 with Pulley:1")
+
     async def test_selected_face_and_owning_body_after_tab_switch(self):
         ws, _, adapter = await self.connect_design()
         _, turn = await self.submit(adapter, "inspect its owning body")
