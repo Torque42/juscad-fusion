@@ -62,6 +62,27 @@ class DocumentResultTests(unittest.TestCase):
             with self.subTest(fields=list(change)):
                 self.assertFalse(valid_result("get_design_summary", summary | change, target))
 
+    def test_duplicate_placements_validate_coverage_counts_and_scoped_distinct_refs(self):
+        positions = [{"path": f"齒:{i}", "ref": {"document_id": "a", "entity_token": f"token-{i}"}} for i in (1, 2)]
+        group = {"component_name": "Gear", "configuration": None, "count": 3, "placements": positions}
+        result = {"document_name": "Box", "checked_occurrences": 5, "complete": True, "groups": [group],
+                  "omitted_groups": 1, "omitted_placements": 3, "issues": [], "omitted_issues": 0}
+        self.assertTrue(valid_result("check_duplicate_placements", result, "a"))
+        self.assertFalse(valid_result("check_duplicate_placements", result, "other"))
+        saved_position = positions[1] | {"ref": {"file_id": "a", "entity_token": "token-2"}}
+        variants = ({"complete": False}, {"omitted_issues": 1}, {"omitted_groups": 2}, {"omitted_placements": 4},
+                    {"groups": [group | {"placements": positions[:1]}]}, {"groups": [group] * 2},
+                    {"groups": [group | {"placements": [positions[0]] * 2}]},
+                    {"groups": [group | {"placements": [positions[0], saved_position]}]},
+                    {"groups": [group | {"placements": [positions[0], positions[1] | {"ref": None}]}]},
+                    {"document_name": "齒" * 12000})
+        for change in variants:
+            with self.subTest(change=list(change)):
+                self.assertFalse(valid_result("check_duplicate_placements", result | change, "a"))
+        incomplete = result | {"complete": False, "issues": [{"path": positions[1]["path"], "reason": "reference_unavailable"}],
+                               "groups": [group | {"placements": [positions[0], positions[1] | {"ref": None}]}]}
+        self.assertTrue(valid_result("check_duplicate_placements", incomplete, "a"))
+
     def test_selection_validates_counts_document_and_nested_refs(self):
         item = {"type": "Face", "label": None, "ref": {"document_id": "a", "entity_token": "token"}}
         valid = {"document_id": "a", "document_name": "Gear", "items": [item], "omitted": 2, "total": 3}

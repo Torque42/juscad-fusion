@@ -83,6 +83,16 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.call("t", tool=tool, target_document_id="a", arguments=args))["type"], "tool_received")
         self.assertEqual(await self.dispatched_call(tool, "a", args), "t")
 
+    async def test_duplicate_placement_check_requires_target_and_no_options(self):
+        tool = "check_duplicate_placements"
+        for fields in ({}, {"target_document_id": " "}, {"target_document_id": "a", "arguments": {"offset": 0}},
+                       {"arguments": {"file_id": "a"}}, {"target_document_id": "a", "arguments": {"file_id": "a"}}):
+            with self.subTest(fields=fields):
+                self.assertEqual((await self.call("d", tool=tool, **fields))["code"], "invalid_arguments")
+        receipt = await self.call("d", tool=tool, target_document_id="a")
+        self.assertEqual(receipt["type"], "tool_received")
+        self.assertEqual(await self.dispatched_call(tool, "a"), "d")
+
     async def test_parameter_decision_is_bound_to_the_original_run_and_replayed(self):
         fields = {"tool": "set_parameter", "arguments": {"name": "width", "expected_expression": "8 mm",
                                                          "expression": "4 mm"}, "target_document_id": "doc"}

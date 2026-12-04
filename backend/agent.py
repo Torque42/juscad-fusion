@@ -13,6 +13,7 @@ from starlette.websockets import WebSocketDisconnect
 from .design_summary import valid_summary
 from .files import CataloguePage, Replacement
 from .distance import DistanceResult
+from .duplicate_placements import valid_duplicate_placements
 from .interference import InterferenceResult
 from .joint_limits import LimitEdit
 from .joints import JointPage
@@ -58,6 +59,9 @@ TOOL_DESCRIPTIONS = {
                           "one body/occurrence ref against the visible remainder, or multiple refs against each other. "
                           "Explicit placements include hidden solids and descendants. Returns body pairs and available "
                           "overlap volumes in mm³. Check complete, issues, and omission counts before concluding.",
+    "check_duplicate_placements": "Find two or more placements of the same part and configuration at the same "
+                                  "position and orientation in an open design. Includes nested and hidden parts. "
+                                  "Returns assembly paths and occurrence refs. Report incomplete coverage and omitted details.",
     "read_chat_turn": "Read a page of a previous turn in this chat, including tool evidence and outcome. "
                       "Turn numbers start at 1. Start offset at 0 and follow next_offset.",
     "set_parameter": "Edit one numeric Fusion parameter. First read list_parameters on this turn. "
@@ -109,6 +113,7 @@ PARAMETERS = {
                      **{key: {"type": "number"} for key in ("start", "end", "step")}},
     "select_entities": {"target_document_id": {"type": "string"}, "refs": {"type": "array", "items": REF_SCHEMA}},
     "check_interference": {"target_document_id": {"type": "string"}, "targets": {"type": "array", "items": REF_SCHEMA}},
+    "check_duplicate_placements": {"target_document_id": {"type": "string"}},
     "read_chat_turn": {"turn": {"type": "integer", "minimum": 1}, "offset": {"type": "integer", "minimum": 0}},
     "set_parameter": {key: {"type": "string", "minLength": 1}
                       for key in ("target_document_id", "name", "expected_expression", "expression")},
@@ -167,6 +172,8 @@ def valid_result(tool, result, target=None, args=None, *, file_id=None):
             return True
         except ValidationError:
             return False
+    if tool == "check_duplicate_placements":
+        return valid_duplicate_placements(result, target)
     if tool == "set_parameter":
         try:
             EditResult.model_validate(result)

@@ -408,14 +408,14 @@ class RunStore:
                         joint.pop("ref", None)
                 if record["name"] in ("list_parameters", "list_joints", "list_timeline", "set_parameter"):
                     record["arguments"].pop("target_document_id", None)
-                if record["name"] == "get_design_summary":
+                if record["name"] in ("get_design_summary", "check_duplicate_placements"):
                     record["arguments"] = {}
                     if record["result"] is not None:
                         summary = record["result"]
                         for group in summary["groups"]:
                             for placement in group["placements"]:
                                 placement.pop("ref")
-                        for body in summary["bodies"]:
+                        for body in summary.get("bodies", ()):
                             body.pop("ref")
                 turns[record.pop("run_id")]["tool_calls"].append(record)
             return list(turns.values())

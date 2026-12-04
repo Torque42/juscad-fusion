@@ -764,6 +764,45 @@ class RunTests(BackendServerCase):
         for token in tokens:
             self.assertNotIn(token, json.dumps(record))
 
+    async def test_duplicate_placements_remain_read_only_until_explicit_selection(self):
+        ws, _, adapter = await self.connect_design()
+        items = [{"type": "Occurrence", "label": f"Sub:1+Pin:{i}", "ref": {"document_id": "a", "entity_token": f"pin-{i}"}}
+                 for i in (1, 2)]
+        group = {"component_name": "Pin", "configuration": None, "count": 2,
+                 "placements": [{"path": item["label"], "ref": item["ref"]} for item in items]}
+        result = {"document_name": "Assembly", "checked_occurrences": 6, "complete": True,
+                  "groups": [group], "omitted_groups": 0, "omitted_placements": 0, "issues": [], "omitted_issues": 0}
+        for highlight in (False, True):
+            with self.subTest(highlight=highlight):
+                _, turn = await self.submit(adapter, "check and highlight duplicate placements" if highlight else
+                                            "check duplicate placements")
+                run = turn["run_id"]
+                cmd = json.loads(await asyncio.wait_for(ws.recv(), 4))
+                self.assertEqual((cmd["tool"], cmd["target_document_id"], cmd["arguments"]),
+                                 ("check_duplicate_placements", "a", {}))
+                if not highlight:
+                    await self.snapshot(ws, "b")
+                await self.send(ws, "tool_result", run_id=run, tool_call_id=cmd["tool_call_id"], result=result)
+                if highlight:
+                    select = json.loads(await asyncio.wait_for(ws.recv(), 4))
+                    self.assertEqual((select["tool"], select["target_document_id"], select["arguments"]),
+                                     ("select_entities", "a", {"tokens": ["pin-1", "pin-2"]}))
+                    await self.send(ws, "tool_result", run_id=run, tool_call_id=select["tool_call_id"],
+                                    result={"document_name": "Assembly", "document_id": "a", "status": "applied",
+                                            "items": items, "total": 2, "omitted": 0})
+                record = await self.state(run, "completed")
+                calls = record["tool_calls"]
+                self.assertEqual(len(calls), 2 if highlight else 1)
+                self.assertEqual(calls[0]["arguments"], {})
+                self.assertEqual(calls[0]["result"]["groups"][0]["placements"],
+                                 [{"path": p["path"]} for p in group["placements"]])
+                self.assertNotIn("pin-1", json.dumps(calls))
+                stored = await self.app.state.store.pool.fetchval(
+                    "SELECT result FROM tool_calls WHERE tool_call_id=$1", cmd["tool_call_id"])
+                self.assertEqual(stored, result)
+                await self.snapshot(ws, "a")
+                await self.wait_for(lambda: self.app.state.adapter_sessions[adapter].snapshot.active_document_id == "a")
+
     async def test_measure_pair_after_switch_keeps_reference_order_and_privacy(self):
         ws, _, adapter = await self.connect_design()
         _, turn = await self.submit(adapter, "measure my selected pair")

@@ -15,6 +15,7 @@ from .files import catalogue
 from .replacement import replace_component
 from .design_summary import design_summary
 from .distance import measure_distance
+from .duplicate_placements import check_duplicate_placements
 from .interference import check_interference
 from .inspection import InspectionError, inspect_entity
 from .parameter_edits import start_edit
@@ -210,8 +211,11 @@ class FusionAdapter:
                 with saved_design(self.app, file_id, self.background_documents) as doc:
                     return inspect(doc, file_id=file_id)
             return inspect(self.target_document(target))
-        if tool in ("measure_distance", "list_parameters", "list_joints", "list_timeline", "check_interference"):
+        if tool in ("measure_distance", "list_parameters", "list_joints", "list_timeline", "check_interference",
+                    "check_duplicate_placements"):
             doc = self.target_document(target)
+            if tool == "check_duplicate_placements":
+                return check_duplicate_placements(doc, target)
             if tool == "check_interference":
                 return check_interference(doc, arguments["tokens"])
             if tool == "list_timeline":

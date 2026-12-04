@@ -21,7 +21,7 @@ def reply(answer):
 
 @app.post("/v1/responses")
 async def respond(body: dict):
-    assert {t["name"] for t in body["tools"]} == {"list_timeline", "select_entities", "replace_component", "list_folder", "search_designs", "set_joint_limits", "check_motion", "list_joints", "check_interference", "read_chat_turn", "list_open_documents", "get_active_document_name", "get_design_summary", "get_selection", "inspect_entity", "measure_distance", "list_parameters", "get_fusion_expression_reference", "set_parameter"}
+    assert {t["name"] for t in body["tools"]} == {"list_timeline", "select_entities", "replace_component", "list_folder", "search_designs", "set_joint_limits", "check_motion", "list_joints", "check_interference", "check_duplicate_placements", "read_chat_turn", "list_open_documents", "get_active_document_name", "get_design_summary", "get_selection", "inspect_entity", "measure_distance", "list_parameters", "get_fusion_expression_reference", "set_parameter"}
     inputs = body["input"]
     prompt = next(item["content"] for item in reversed(inputs) if item.get("role") == "user")
     last = inputs[-1]
@@ -115,6 +115,12 @@ async def respond(body: dict):
             output = reply("The width is " + result["current"]["expression"] + ".")
         elif inputs[-2]["name"] == "check_interference":
             output = reply(f'{len(result["pairs"])} overlaps.')
+        elif inputs[-2]["name"] == "check_duplicate_placements":
+            if prompt == "check and highlight duplicate placements":
+                args = json.loads(inputs[-2]["arguments"])
+                output = call("select_entities", **args, refs=[p["ref"] for p in result["groups"][0]["placements"]])
+            else:
+                output = reply(f'{len(result["groups"])} duplicate placement groups.')
         elif inputs[-2]["name"] == "measure_distance":
             output = reply(f'Minimum distance: {result["distance"]:g} {result["unit"]}.')
         elif inputs[-2]["name"] == "inspect_entity":
@@ -145,6 +151,9 @@ async def respond(body: dict):
     elif prompt == "check timeline issues":
         start = json.loads(inputs[-2]["content"])
         output = call("list_timeline", target_document_id=start["starting_document_id"], filter="issues", offset=0)
+    elif prompt in ("check duplicate placements", "check and highlight duplicate placements"):
+        start = json.loads(inputs[-2]["content"])
+        output = call("check_duplicate_placements", target_document_id=start["starting_document_id"])
     elif prompt == "look up conditional expression syntax":
         output = call("get_fusion_expression_reference")
     elif prompt == "recall first prompt":

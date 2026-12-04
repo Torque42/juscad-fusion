@@ -66,9 +66,10 @@ def returned_refs(tool, result):
         yield from (joint.get("ref") for joint in result["joints"])
     elif tool in ("get_selection", "select_entities"):
         yield from (item["ref"] for item in result["items"])
-    elif tool == "get_design_summary":
+    elif tool in ("get_design_summary", "check_duplicate_placements"):
         yield from (p["ref"] for group in result["groups"] for p in group["placements"])
-        yield from (body["ref"] for body in result["bodies"])
+        if tool == "get_design_summary":
+            yield from (body["ref"] for body in result["bodies"])
     elif tool == "inspect_entity":
         if result.get("owning_body"):
             yield result["owning_body"]["ref"]

@@ -24,8 +24,8 @@ LOG = logging.getLogger(__name__)
 VERSION = 1
 CATALOGUE = ("search_designs", "list_folder")
 DESIGN_READS = {"get_design_summary": set(), "inspect_entity": {"entity_token"}}
-TOOLS = (*CATALOGUE, *DESIGN_READS, "replace_component", "get_active_document_name", "list_open_documents", "get_selection", "measure_distance", "list_parameters", "set_parameter", "list_joints", "list_timeline", "set_joint_limits", "check_motion", "check_interference", "select_entities")
-TARGETED_TOOLS = {"replace_component", "measure_distance", "list_parameters", "set_parameter", "list_joints", "list_timeline", "set_joint_limits", "check_motion", "check_interference", "select_entities"}
+TOOLS = (*CATALOGUE, *DESIGN_READS, "replace_component", "get_active_document_name", "list_open_documents", "get_selection", "measure_distance", "list_parameters", "set_parameter", "list_joints", "list_timeline", "set_joint_limits", "check_motion", "check_interference", "check_duplicate_placements", "select_entities")
+TARGETED_TOOLS = {"replace_component", "measure_distance", "list_parameters", "set_parameter", "list_joints", "list_timeline", "set_joint_limits", "check_motion", "check_interference", "check_duplicate_placements", "select_entities"}
 TOKEN_ARGUMENTS = {"replace_component": {"entity_token", "replacement_version_id"}, "measure_distance": {"first_token", "second_token"}}
 
 
