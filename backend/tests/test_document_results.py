@@ -76,6 +76,16 @@ class DocumentResultTests(unittest.TestCase):
         for change in ({"unit": "deg"}, {"samples": [pos] * 3}, {"requested_count": 2}):
             self.assertFalse(valid_result("check_motion", result | change, args=args))
 
+    def test_limit_readback_matches_prior_read_requested_bounds_and_pose(self):
+        before = {"minimum": None, "maximum": None}
+        after = {"minimum": None, "maximum": 8}
+        args = {"minimum": "keep", "maximum": 8, "unit": "mm", "expected": before}
+        result = {"before": before, "after": after, "unit": "mm", "position": 2,
+                  "status": "applied", "reason": None}
+        self.assertTrue(valid_result("set_joint_limits", result, args=args))
+        for change in ({"before": after}, {"position": 10}, {"after": before}):
+            self.assertFalse(valid_result("set_joint_limits", result | change, args=args))
+
     def test_joints_reject_inconsistent_units_nonfinite_motion_and_invalid_paging(self):
         motion = {"unit": "deg", "value": 45, "maximum": None}
         row = {"name": "Axis", "source": "standard", "type": "revolute", "assembly_path": None,

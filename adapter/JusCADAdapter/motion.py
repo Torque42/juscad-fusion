@@ -27,10 +27,11 @@ def positions(start, end, step):
     return samples
 
 
-def driver(doc, args):
+def driver(doc, args, *, joint=None):
     from adsk.fusion import JointTypes, RevoluteJointMotion, SliderJointMotion
 
-    joint = resolve_entity(doc.design, args["entity_token"])
+    if joint is None:
+        joint = resolve_entity(doc.design, args["entity_token"])
     kind = joint.objectType.split("::")[-1]
     if kind not in ("Joint", "AsBuiltJoint"):
         raise ValueError("Select a Fusion joint")

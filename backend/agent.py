@@ -13,6 +13,7 @@ from starlette.websockets import WebSocketDisconnect
 from .design_summary import valid_summary
 from .distance import DistanceResult
 from .interference import InterferenceResult
+from .joint_limits import LimitEdit
 from .joints import JointPage
 from .motion import MotionResult
 from .documents import DocumentInventory
@@ -23,6 +24,10 @@ from .tool_results import fits_result_budget, model_json
 
 log = logging.getLogger("uvicorn.error.juscad")
 TOOL_DESCRIPTIONS = {
+    "set_joint_limits": "Edit travel limits only when the engineer explicitly requests a limit change. "
+                        "Read list_joints this turn. For each bound provide a number in the joint's unit, "
+                        "'keep' to preserve it, or 'remove' to disable it. Preserve every unspecified bound. "
+                        "A range excluding the current position is rejected. Never move a joint to make an edit fit.",
     "check_motion": "Run one sampled interference sweep on a hinge (deg) or slider (mm). Use the exact ref and "
                     "assembly_path from a fresh list_joints row. Give start, end and a positive step. Includes "
                     "both ends, up to 101 samples. Compare visible-solid overlaps at each achieved position with "
@@ -63,7 +68,11 @@ REF_PROPERTIES = {"document_id": {"type": "string"}, "entity_token": {"type": "s
 REF_SCHEMA = {"type": "object", "properties": REF_PROPERTIES,
               "required": list(REF_PROPERTIES), "additionalProperties": False}
 REF_KEYS = {"inspect_entity": ("ref",), "measure_distance": ("first", "second")}
+LIMIT_ACTION = {"anyOf": [{"type": "number"}, {"type": "string", "enum": ["keep", "remove"]}]}
 PARAMETERS = {
+    "set_joint_limits": {"ref": REF_SCHEMA, "assembly_path": {"type": ["string", "null"]},
+                         "unit": {"type": "string", "enum": ["deg", "mm"]},
+                         "minimum": LIMIT_ACTION, "maximum": LIMIT_ACTION},
     "check_motion": {"ref": REF_SCHEMA, "assembly_path": {"type": ["string", "null"]},
                      "unit": {"type": "string", "enum": ["deg", "mm"]},
                      **{key: {"type": "number"} for key in ("start", "end", "step")}},
@@ -88,6 +97,11 @@ EXPRESSION_REFERENCE = (BACKEND_DIR / "references" / "fusion_design_expressions.
 
 
 def valid_result(tool, result, target=None, args=None):
+    if tool == "set_joint_limits":
+        try:
+            return LimitEdit.model_validate(result).matches(args)
+        except (ValueError, TypeError, KeyError):
+            return False
     if tool == "check_motion":
         try:
             if not fits_result_budget(result):
@@ -168,7 +182,7 @@ def validate_call(name, args, documents, refs, parameters, joints=None):
             reject("The parameter name and both expressions must be nonempty strings.")
         if parameters.get((target, args["name"])) != args["expected_expression"]:
             reject("Read list_parameters this turn and use the exact name and current expression.")
-    if name == "check_motion":
+    if name in ("check_motion", "set_joint_limits"):
         ref = args["ref"]
         if (not isinstance(ref, dict) or set(ref) != set(REF_PROPERTIES)
                 or not all(isinstance(v, str) for v in ref.values())
@@ -176,7 +190,15 @@ def validate_call(name, args, documents, refs, parameters, joints=None):
                 or args["unit"] not in ("deg", "mm")
                 or (ref["document_id"], ref["entity_token"], args["assembly_path"], args["unit"]) not in (joints or ())):
             reject("Use the exact hinge or slider reference, placement path and unit from list_joints this turn.")
-        if (not all(type(args[k]) in (int, float) and abs(args[k]) <= 1.7976931348623157e308
+        if name == "set_joint_limits":
+            actions = [args["minimum"], args["maximum"]]
+            if all(v == "keep" for v in actions) or not all(v in ("keep", "remove") or
+                    (type(v) in (int, float) and abs(v) <= 1.7976931348623157e308) for v in actions):
+                reject("Specify at least one finite bound or remove action. Use keep for the other bound.")
+            reading = joints[(ref["document_id"], ref["entity_token"], args["assembly_path"], args["unit"])]
+            if any(k in reading and reading[k] is None for k in ("minimum", "maximum")):
+                reject("Fusion could not read the current limits. Inspect the joint before editing.")
+        elif (not all(type(args[k]) in (int, float) and abs(args[k]) <= 1.7976931348623157e308
                     for k in ("start", "end", "step")) or args["step"] <= 0):
             reject("Use finite endpoints and a positive step.")
         target = ref["document_id"]
@@ -211,7 +233,7 @@ class PendingCall:
     events: asyncio.Queue = field(default_factory=asyncio.Queue)
 
 
-async def execute(store, session, run, name, args, target_name=None, assistant_text=None):
+async def execute(store, session, run, name, args, target_name=None, assistant_text=None, joint_read=None):
     call = await store.add_call(run, name, args, assistant_text, target_name)
     if call is None:
         raise RunError("run_canceled")
@@ -225,10 +247,12 @@ async def execute(store, session, run, name, args, target_name=None, assistant_t
             raise ToolError(result["error"], "history_read_failed")
         await store.call_state(call, "completed", result=result)
         return result
-    if name == "check_motion":
+    if name in ("check_motion", "set_joint_limits"):
         target = args["ref"]["document_id"]
         arguments = {key: value for key, value in args.items() if key != "ref"}
         arguments["entity_token"] = args["ref"]["entity_token"]
+        if name == "set_joint_limits":
+            arguments["expected"] = {k: joint_read.get(k) for k in ("minimum", "maximum")}
     elif name == "check_interference":
         target = args["target_document_id"]
         arguments = {"tokens": [ref["entity_token"] for ref in args["targets"]]}
@@ -299,7 +323,14 @@ async def execute(store, session, run, name, args, target_name=None, assistant_t
                 error = "adapter_has_no_record"
             elif kind == "tool_result" and "result" in message:
                 result = message["result"]
-                if valid_result(name, result, target, args):
+                if valid_result(name, result, target, arguments if name == "set_joint_limits" else args):
+                    if name == "set_joint_limits" and result["status"] != "applied":
+                        if result["status"] == "restored":
+                            await store.call_state(call, "failed", result=result, error=result["reason"])
+                            raise ToolError(result["reason"], "restored", result)
+                        await store.finish_edit(run, call, result, None,
+                            f"Inspect the joint limits and assembly pose in {target_name}. {result['reason']}", uncertain=True)
+                        return None
                     if name == "check_motion" and not result["restored"]:
                         await store.finish_edit(run, call, result, None,
                             f"Fusion could not verify restoration after the motion sweep in {target_name}. "
@@ -335,6 +366,15 @@ async def execute(store, session, run, name, args, target_name=None, assistant_t
             if target is not None and kind == "tool_result" and error == "document_closed":
                 await store.target_closed(run, call, target_name)
                 return None
+            if name == "set_joint_limits":
+                if ((kind == "tool_result" and (error.startswith("Joint limits were not edited:") or error == "fusion_event_unavailable"))
+                        or (kind == "error" and error in ("unknown_tool", "invalid_arguments"))):
+                    await store.call_state(call, "failed", error=error)
+                    raise ToolError(error, "not_started")
+                await store.finish_edit(run, call, {"status": "inspection_required", "reason": error}, None,
+                    f"Fusion could not confirm the joint-limit edit in {target_name} ({error}). Inspect the joint before retrying.",
+                    uncertain=True)
+                return None
             if name == "check_motion":
                 if ((kind == "tool_result" and (error.startswith("Sweep did not start:") or error == "fusion_event_unavailable"))
                         or (kind == "error" and error in ("unknown_tool", "invalid_arguments"))):
@@ -361,7 +401,7 @@ async def run_agent(store, client, model, session, run, prompt, starting_documen
     try:
         known_documents = {}
         known_refs = set()
-        known_joints = set()
+        known_joints = {}
         parameter_reads = {}
         if starting_document is not None:
             doc_id, doc_name = starting_document
@@ -412,14 +452,18 @@ async def run_agent(store, client, model, session, run, prompt, starting_documen
                 except (ValueError, RecursionError):
                     raise ToolError("Arguments must be a valid JSON object.", "rejected_before_execution")
                 target = validate_call(proposed.name, args, known_documents, known_refs, parameter_reads, known_joints)
+                joint_read = (known_joints[(target, args["ref"]["entity_token"], args["assembly_path"], args["unit"])]
+                              if proposed.name == "set_joint_limits" else None)
                 result = await execute(store, session, run, proposed.name, args, known_documents.get(target),
-                                       response.output_text or None)
+                                       response.output_text or None, joint_read)
             except ToolError as exc:
                 if exc.output["execution"] == "rejected_before_execution":
                     if not await store.reject_call(run, proposed.name, proposed.arguments, str(exc), response.output_text or None):
                         return
                 if await store.finish_cancellation(run):
                     return
+                if proposed.name == "set_joint_limits":
+                    known_joints.clear()
                 if proposed.name == "set_parameter":
                     parameter_reads.clear()
                 failures += 1
@@ -429,12 +473,14 @@ async def run_agent(store, client, model, session, run, prompt, starting_documen
                 continue
             if result is None:  # The store already finalized this run.
                 return
+            if proposed.name == "set_joint_limits":
+                known_joints.clear()
             if proposed.name == "list_joints":
                 if args["offset"] == 0:
-                    known_joints = {j for j in known_joints if j[0] != target}
+                    known_joints = {k: v for k, v in known_joints.items() if k[0] != target}
                 for joint in result["joints"]:
                     if joint.get("ref") and joint.get("motion"):
-                        known_joints.add((target, joint["ref"]["entity_token"], joint["assembly_path"], joint["motion"]["unit"]))
+                        known_joints[(target, joint["ref"]["entity_token"], joint["assembly_path"], joint["motion"]["unit"])] = joint["motion"]
             if proposed.name == "list_parameters":
                 if args["offset"] == 0:
                     parameter_reads = {k: v for k, v in parameter_reads.items() if k[0] != target}

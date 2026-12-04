@@ -1,11 +1,8 @@
 import asyncio
 import json
-import sys
 import unittest
-from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "adapter/JusCADAdapter"))
-from transport import Adapter, encode
+from adapter.JusCADAdapter.transport import Adapter, encode
 from websockets.asyncio.server import serve
 
 
@@ -98,7 +95,7 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
         def unavailable(*_):
             raise RuntimeError("test signal failure")
         self.adapter.wake_fusion = unavailable
-        with self.assertLogs("transport", level="ERROR"):
+        with self.assertLogs(Adapter.__module__, level="ERROR"):
             self.assertEqual((await decide("restore"))["type"], "tool_received")
             retry = await self.read()
         self.assertEqual(retry["result"]["status"], "warning_pending")

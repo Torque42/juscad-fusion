@@ -21,7 +21,7 @@ def reply(answer):
 
 @app.post("/v1/responses")
 async def respond(body: dict):
-    assert {t["name"] for t in body["tools"]} == {"check_motion", "list_joints", "check_interference", "read_chat_turn", "list_open_documents", "get_active_document_name", "get_design_summary", "get_selection", "inspect_entity", "measure_distance", "list_parameters", "get_fusion_expression_reference", "set_parameter"}
+    assert {t["name"] for t in body["tools"]} == {"set_joint_limits", "check_motion", "list_joints", "check_interference", "read_chat_turn", "list_open_documents", "get_active_document_name", "get_design_summary", "get_selection", "inspect_entity", "measure_distance", "list_parameters", "get_fusion_expression_reference", "set_parameter"}
     inputs = body["input"]
     prompt = next(item["content"] for item in reversed(inputs) if item.get("role") == "user")
     last = inputs[-1]
@@ -60,10 +60,16 @@ async def respond(body: dict):
         elif inputs[-2]["name"] == "get_fusion_expression_reference":
             assert "if(plate_width < 100 mm; 4; 6)" in result["reference"]
             output = reply("Use a semicolon between function arguments.")
+        elif inputs[-2]["name"] == "set_joint_limits":
+            output = reply(f'The upper limit is {result["after"]["maximum"]:g} mm.')
         elif inputs[-2]["name"] == "check_motion":
             output = reply(f'Checked {len(result["samples"])} positions; restored.')
         elif inputs[-2]["name"] == "list_joints":
-            if prompt == "sweep my slider":
+            if prompt == "cap slider at 8 mm":
+                joint = result["joints"][0]
+                output = call("set_joint_limits", ref=joint["ref"], assembly_path=joint["assembly_path"],
+                              unit="mm", minimum="keep", maximum=8)
+            elif prompt == "sweep my slider":
                 joint = result["joints"][0]
                 output = call("check_motion", ref=joint["ref"], assembly_path=joint["assembly_path"],
                               unit=joint["motion"]["unit"], start=0, end=10, step=5)
@@ -102,7 +108,7 @@ async def respond(body: dict):
         else:
             name = result["name"]
             output = reply(f"The active design is {name}." if name is not None else "No design is active.")
-    elif prompt in ("list assembly joints", "sweep my slider"):
+    elif prompt in ("list assembly joints", "sweep my slider", "cap slider at 8 mm"):
         start = json.loads(inputs[-2]["content"])
         output = call("list_joints", target_document_id=start["starting_document_id"], offset=0)
     elif prompt == "look up conditional expression syntax":

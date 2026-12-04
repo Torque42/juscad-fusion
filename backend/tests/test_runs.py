@@ -166,9 +166,9 @@ class RunTests(BackendServerCase):
         self.assertEqual((call["name"], call["status"]), ("get_fusion_expression_reference", "completed"))
         self.assertEqual(record["answer"], "Use a semicolon between function arguments.")
 
-    async def dispatch_motion(self):
+    async def dispatch_joint_action(self, prompt="sweep my slider"):
         ws, identity, adapter = await self.connect_design()
-        _, reply = await self.submit(adapter, "sweep my slider")
+        _, reply = await self.submit(adapter, prompt)
         cmd = json.loads(await asyncio.wait_for(ws.recv(), 5))
         row = {"name": "Travel", "type": "slider", "source": "as_built", "assembly_path": "Carriage:2",
                "occurrence_one": None, "occurrence_two": None, "locked": None, "suppressed": False,
@@ -178,13 +178,41 @@ class RunTests(BackendServerCase):
         await self.send(ws, "tool_result", run_id=run, tool_call_id=cmd["tool_call_id"],
                         result={"document_name": "Gear", "total": 1, "next_offset": None, "joints": [row]})
         cmd = json.loads(await asyncio.wait_for(ws.recv(), 5))
+        if prompt == "cap slider at 8 mm":
+            self.assertEqual((cmd["tool"], cmd["target_document_id"]), ("set_joint_limits", "a"))
+            self.assertEqual(cmd["arguments"], {"entity_token":"placed-joint", "assembly_path":"Carriage:2", "unit":"mm",
+                             "expected":{"minimum":None,"maximum":None}, "minimum":"keep", "maximum":8})
+            return ws, identity, {"run_id":run, "tool_call_id":cmd["tool_call_id"]}
         self.assertEqual((cmd["tool"], cmd["target_document_id"]), ("check_motion", "a"))
         self.assertEqual(cmd["arguments"], {"entity_token": "placed-joint", "assembly_path": "Carriage:2",
                                            "start": 0, "end": 10, "step": 5, "unit": "mm"})
         return ws, identity, {"run_id": run, "tool_call_id": cmd["tool_call_id"]}
 
+    async def test_limit_edit_is_reconciled_after_disconnect(self):
+        ws, identity, ids = await self.dispatch_joint_action("cap slider at 8 mm")
+        await self.send(ws, "tool_received", **ids)
+        await ws.close()
+        await self.state(ids["run_id"], "waiting_for_fusion")
+        ws = await self.websocket()
+        await self.send(ws, "reconnect", **identity)
+        await ws.recv()
+        await self.snapshot(ws, "a")
+        self.assertEqual(json.loads(await asyncio.wait_for(ws.recv(), 3)), {"v":1,"type":"get_tool_status",**ids})
+        await self.send(ws, "tool_result", **ids, result={"unit":"mm", "position":2, "status":"applied",
+                        "before":{"minimum":None,"maximum":None}, "after":{"minimum":None,"maximum":8}, "reason":None})
+        record = await self.state(ids["run_id"], "completed")
+        self.assertEqual(record["answer"], "The upper limit is 8 mm.")
+        self.assertNotIn("placed-joint", json.dumps(record))
+
+    async def test_ambiguous_limit_result_ends_run(self):
+        ws, _, ids = await self.dispatch_joint_action("cap slider at 8 mm")
+        await self.send(ws, "tool_result", **ids, result={"status":"applied"})
+        record = await self.state(ids["run_id"], "failed")
+        self.assertIn("Inspect the joint", record["error"])
+        self.assertEqual(record["tool_calls"][-1]["status"], "unknown")
+
     async def test_motion_receipt_reconnect_only_queries_status(self):
-        ws, identity, ids = await self.dispatch_motion()
+        ws, identity, ids = await self.dispatch_joint_action()
         await self.send(ws, "tool_received", **ids)
         await ws.close()
         await self.state(ids["run_id"], "waiting_for_fusion")
@@ -202,7 +230,7 @@ class RunTests(BackendServerCase):
         self.assertNotIn("placed-joint", json.dumps(record))
 
     async def test_motion_unverified_restoration_ends_run(self):
-        ws, _, ids = await self.dispatch_motion()
+        ws, _, ids = await self.dispatch_joint_action()
         position = {"position": 0, "complete": True, "pairs": [], "omitted_pairs": 0, "issues": [], "omitted_issues": 0}
         await self.send(ws, "tool_result", **ids, result={"unit":"mm", "baseline":position, "samples":[],
                         "requested_count":3, "restored":False, "error":"solver failed", "failed_position":0})

@@ -113,9 +113,10 @@ class RunStore:
                     await owner.execute("""
                         UPDATE runs r SET status='interrupted', error=COALESCE((
                             SELECT CASE WHEN name='check_motion' THEN 'Backend restarted during a motion sweep'
+                                        WHEN name='set_joint_limits' THEN 'Backend restarted during a joint-limit edit'
                                         ELSE 'Backend restarted during an edit to ' || (arguments->>'name') END ||
                                    COALESCE(' in ' || document_name, '') || '. Inspect the design before retrying.'
-                            FROM tool_calls WHERE run_id=r.run_id AND name IN ('set_parameter','check_motion') AND status='unknown'
+                            FROM tool_calls WHERE run_id=r.run_id AND name IN ('set_parameter','check_motion','set_joint_limits') AND status='unknown'
                             LIMIT 1), 'backend_restarted'), updated_at=now()
                         WHERE status IN ('running','waiting_for_fusion')
                     """)
@@ -395,7 +396,7 @@ class RunStore:
                     selection.pop("document_id")
                     for item in selection["items"]:
                         item.pop("ref")
-                if record["name"] == "check_motion":
+                if record["name"] in ("check_motion", "set_joint_limits"):
                     record["arguments"].pop("ref", None)
                 if record["name"] == "list_joints" and record["result"] is not None:
                     for joint in record["result"]["joints"]:
