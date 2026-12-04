@@ -23,6 +23,7 @@ from .motion import check_motion
 from .joints import list_joints
 from .timeline import list_timeline
 from .parameters import list_parameters
+from .saved_design import saved_design
 from .select_entities import select_entities
 from .selection import read_selection
 from .transport import Adapter
@@ -96,6 +97,7 @@ class FusionAdapter:
         self.custom_event = None
         self.handlers = []
         self.open_documents = []
+        self.background_documents = {}
         self.pending_edit = None
         self.edit_session = None
         self.client = None
@@ -197,7 +199,18 @@ class FusionAdapter:
                 return read_selection(None, None, None)
             name = next(doc["name"] for doc in snapshot["documents"] if doc["id"] == doc_id)
             return read_selection(doc_id, name, self.app.userInterface.activeSelections)
-        if tool in ("get_design_summary", "inspect_entity", "measure_distance", "list_parameters", "list_joints", "list_timeline", "check_interference"):
+        if tool in ("get_design_summary", "inspect_entity"):
+            def inspect(doc, **scope):
+                if tool == "inspect_entity":
+                    return inspect_entity(doc, target, arguments["entity_token"], **scope)
+                return design_summary(doc, target, **scope)
+
+            file_id = arguments.get("file_id") if arguments else None
+            if file_id is not None:
+                with saved_design(self.app, file_id, self.background_documents) as doc:
+                    return inspect(doc, file_id=file_id)
+            return inspect(self.target_document(target))
+        if tool in ("measure_distance", "list_parameters", "list_joints", "list_timeline", "check_interference"):
             doc = self.target_document(target)
             if tool == "check_interference":
                 return check_interference(doc, arguments["tokens"])
@@ -209,9 +222,6 @@ class FusionAdapter:
                 return list_parameters(doc, arguments["offset"])
             if tool == "measure_distance":
                 return measure_distance(doc, self.app.measureManager, arguments["first_token"], arguments["second_token"])
-            if tool == "inspect_entity":
-                return inspect_entity(doc, target, arguments["entity_token"])
-            return design_summary(doc, target)
         raise ValueError(f"Unknown Fusion tool: {tool}")
 
     def publish_documents(self):

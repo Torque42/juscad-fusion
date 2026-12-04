@@ -24,8 +24,8 @@ def xyz(point):
 
 
 class Inspector:
-    def __init__(self, doc, target, entity):
-        self.target = target
+    def __init__(self, doc, scope, entity):
+        self.scope = scope
         self.entity = entity
         self.kind = entity.objectType.split("::")[-1]
         self.properties = {}
@@ -90,7 +90,7 @@ class Inspector:
     def related_item(self, entity):
         token = optional_text(entity, "entityToken")
         return {"label": optional_text(entity, "fullPathName") or optional_text(entity, "name"),
-                "ref": {"document_id": self.target, "entity_token": token} if token else None}
+                "ref": {**self.scope, "entity_token": token} if token else None}
 
     def bounds(self):
         box = self.read("bounding_box", lambda: self.entity.preciseBoundingBox if self.kind == "BRepBody"
@@ -278,7 +278,7 @@ def resolve_entity(design, token):
     return matches[0]
 
 
-def inspect_entity(doc, target, token):
+def inspect_entity(doc, target, token, *, file_id=None):
     design = doc.design
     entity = resolve_entity(design, token)
     if entity.objectType.split("::")[-1] not in SUPPORTED:
@@ -286,4 +286,5 @@ def inspect_entity(doc, target, token):
         if json_size(result) > MAX_BYTES:
             result["document_name"] = None
         return result
-    return Inspector(doc, target, entity).build(design.rootComponent)
+    scope = {"file_id": file_id} if file_id is not None else {"document_id": target}
+    return Inspector(doc, scope, entity).build(design.rootComponent)

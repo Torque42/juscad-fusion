@@ -327,6 +327,42 @@ class RunTests(BackendServerCase):
         self.assertEqual(stored["result"], result)
         self.assertEqual(stored["arguments"], {"target_document_id": "a"})
 
+    async def test_saved_summary_and_relationship_refs_round_trip_and_stay_internal(self):
+        ws, _, adapter = await self.connect_design()
+        _, turn = await self.submit(adapter, "inspect saved pulley")
+        run = turn["run_id"]
+        entry = {"kind": "design", "name": "Pulley", "path": "Library/Pulley",
+                 "file_id": "pulley", "version": 2, "version_id": "pulley-v2"}
+        catalogue = {"entries": [entry], "next_offset": None, "unreadable_collections": 0,
+                     "folder_id": "root", "project": "Library", "project_id": "library"}
+        body = {"file_id": "pulley", "entity_token": "body"}
+        face = {"file_id": "pulley", "entity_token": "face"}
+        summary = {"name": "Pulley", "length_unit": "mm", "groups": [],
+                   "bodies": [{"name": "Hub", "kind": "solid", "parent_path": None, "ref": body}],
+                   "omitted_bodies": 0, "omitted_groups": 0, "omitted_placements": 0}
+        inspection = {"document_name": "Pulley", "type": "BRepBody", "label": "Hub", "assembly_path": None,
+                      "coordinate_frame": "design_root", "properties": {}, "unavailable": [],
+                      "relationships": {"faces": {"items": [{"label": None, "ref": face}], "total": 1, "omitted": 0}}}
+        calls = [
+            ("search_designs", {"query": "pulley", "project": None, "offset": 0}, catalogue),
+            ("get_design_summary", {"file_id": "pulley"}, summary),
+            ("inspect_entity", body, inspection),
+            ("inspect_entity", face, inspection | {"type": "BRepFace", "relationships": {}}),
+        ]
+        for tool, arguments, result in calls:
+            cmd = json.loads(await asyncio.wait_for(ws.recv(), 5))
+            self.assertEqual((cmd["tool"], cmd["arguments"]), (tool, arguments))
+            self.assertNotIn("target_document_id", cmd)
+            await self.send(ws, "tool_result", run_id=run, tool_call_id=cmd["tool_call_id"], result=result)
+        trace = await self.state(run, "completed")
+        self.assertEqual(trace["answer"], "Pulley: inspected BRepFace.")
+        self.assertNotIn("file_id", json.dumps(trace["tool_calls"][1:]))
+        self.assertNotIn("entity_token", json.dumps(trace["tool_calls"][1:]))
+        stored = await self.app.state.store.pool.fetchrow(
+            "SELECT arguments, result FROM tool_calls WHERE run_id=$1 AND name='get_design_summary'", run)
+        self.assertEqual(stored["arguments"], {"target_document_id": None, "file_id": "pulley"})
+        self.assertEqual(stored["result"], summary)
+
     async def test_selection_to_summary_across_a_tab_switch(self):
         ws, _, adapter = await self.connect_design()
         _, turn = await self.submit(adapter, "summarize the selected design")

@@ -1,9 +1,32 @@
 import unittest
 
-from backend.agent import valid_result
+from backend.agent import ToolError, valid_result, validate_call
 
 
 class DocumentResultTests(unittest.TestCase):
+    def test_saved_scopes_require_discovered_file_and_exact_issued_reference(self):
+        files = {"lineage": "Rotor"}
+        document_refs = {("lineage", "doc-token")}
+        file_refs = {("lineage", "file-token")}
+
+        def validate(name, args):
+            return validate_call(name, args, {"lineage": "Open Rotor"}, document_refs, {},
+                                 versions={"version"}, files=files, file_refs=file_refs)
+
+        self.assertEqual(validate("get_design_summary", {"target_document_id": "lineage"}), "lineage")
+        self.assertEqual(validate("get_design_summary", {"file_id": "lineage", "target_document_id": None}), "lineage")
+        for args in ({}, {"file_id": "version"}, {"file_id": "lineage", "target_document_id": "lineage"}):
+            with self.assertRaises(ToolError):
+                validate("get_design_summary", args)
+        ref = {"file_id": "lineage", "entity_token": "file-token"}
+        self.assertEqual(validate("inspect_entity", {"ref": ref}), "lineage")
+        for bad in (ref | {"file_id": "foreign"}, ref | {"entity_token": "doc-token"},
+                    ref | {"document_id": "lineage"}, {"document_id": "lineage", "entity_token": "file-token"}):
+            with self.assertRaises(ToolError):
+                validate("inspect_entity", {"ref": bad})
+        with self.assertRaises(ToolError):
+            validate("measure_distance", {"first": ref, "second": ref})
+
     def test_parameter_input_names_allow_legacy_rows_and_reject_invalid_types(self):
         row = {"name": "width", "expression": "2 * thickness", "value": 12, "unit": "mm", "owning_feature": None}
         for extra, valid in [({}, True), ({"depends_on": ["thickness"]}, True), ({"depends_on": None}, True),
@@ -60,6 +83,10 @@ class DocumentResultTests(unittest.TestCase):
                   "coordinate_frame": "design_root", "properties": {"area": {"value": 12, "unit": "mm²"}},
                   "relationships": {"edges": group}, "owning_body": item, "unavailable": []}
         self.assertTrue(valid_result("inspect_entity", result, "a"))
+        saved = {"label": "Body", "ref": {"file_id": "a", "entity_token": "opaque"}}
+        self.assertTrue(valid_result("inspect_entity", result | {"owning_body": saved, "relationships": {}}, file_id="a"))
+        self.assertFalse(valid_result("inspect_entity", result | {"owning_body": saved}, file_id="a"))
+        self.assertFalse(valid_result("inspect_entity", result | {"owning_body": saved}, "a"))
         foreign = {"label": None, "ref": {"document_id": "b", "entity_token": "unrelated"}}
         for change in ({"owning_body": foreign}, {"relationships": {"edges": group | {"items": [foreign]}}},
                        {"relationships": {"edges": group | {"total": 10}}},

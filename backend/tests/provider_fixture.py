@@ -45,6 +45,8 @@ async def respond(body: dict):
             else:
                 names = [d["name"] for d in result["documents"]]
                 output = reply("Open designs: " + ", ".join(names) if names else "No open designs.")
+        elif inputs[-2]["name"] == "search_designs" and prompt == "inspect saved pulley":
+            output = call("get_design_summary", target_document_id=None, file_id=result["entries"][0]["file_id"])
         elif inputs[-2]["name"] == "search_designs":
             output = call("get_selection")
         elif inputs[-2]["name"] == "replace_component":
@@ -116,20 +118,27 @@ async def respond(body: dict):
         elif inputs[-2]["name"] == "measure_distance":
             output = reply(f'Minimum distance: {result["distance"]:g} {result["unit"]}.')
         elif inputs[-2]["name"] == "inspect_entity":
-            if prompt == "inspect its owning body" and "owning_body" in result:
+            if prompt == "inspect saved pulley":
+                if result["type"].endswith("BRepBody"):
+                    output = call("inspect_entity", ref=result["relationships"]["faces"]["items"][0]["ref"])
+                else:
+                    output = reply(f'{result["document_name"]}: inspected {result["type"]}.')
+            elif prompt == "inspect its owning body" and "owning_body" in result:
                 output = call("inspect_entity", ref=result["owning_body"]["ref"])
             else:
                 area = result["properties"]["area"]
                 output = reply(f'{result["document_name"]}: {area["value"]:g} {area["unit"]}.')
+        elif inputs[-2]["name"] == "get_design_summary" and prompt == "inspect saved pulley":
+            output = call("inspect_entity", ref=result["bodies"][0]["ref"])
         elif inputs[-2]["name"] == "get_design_summary":
             output = reply(f'{result["name"]}: {len(result["groups"])} groups, {len(result["bodies"])} bodies, {result["length_unit"]}.')
         else:
             name = result["name"]
             output = reply(f"The active design is {name}." if name is not None else "No design is active.")
-    elif prompt == "replace the selected pulley":
+    elif prompt in ("replace the selected pulley", "inspect saved pulley"):
         start = json.loads(inputs[-2]["content"])
         output = call("search_designs", query="pulley", project=None, offset=0,
-                      target_document_id=start["starting_document_id"])
+                      target_document_id=None if prompt == "inspect saved pulley" else start["starting_document_id"])
     elif prompt in ("list assembly joints", "sweep my slider", "cap slider at 8 mm"):
         start = json.loads(inputs[-2]["content"])
         output = call("list_joints", target_document_id=start["starting_document_id"], offset=0)

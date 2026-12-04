@@ -4,12 +4,12 @@ from typing import Literal
 
 from pydantic import Field
 
-from .tool_results import EntityRef, ToolResultField, fits_result_budget
+from .tool_results import EntityRef, FileEntityRef, ToolResultField, fits_result_budget, ref_scope_matches
 
 
 class Placement(ToolResultField):
     path: str
-    ref: EntityRef
+    ref: EntityRef | FileEntityRef
 
 
 class ComponentGroup(ToolResultField):
@@ -23,7 +23,7 @@ class Body(ToolResultField):
     parent_path: str | None
     name: str
     kind: Literal["solid", "surface"]
-    ref: EntityRef
+    ref: EntityRef | FileEntityRef
 
 
 class DesignSummary(ToolResultField):
@@ -36,7 +36,7 @@ class DesignSummary(ToolResultField):
     omitted_bodies: int = Field(ge=0)
 
 
-def valid_summary(result, target):
+def valid_summary(result, target, file_id=None):
     try:
         if not fits_result_budget(result):
             return False
@@ -45,10 +45,11 @@ def valid_summary(result, target):
         return False
     missing = 0
     for group in summary.groups:
-        if len(group.placements) > group.count or any(p.ref.document_id != target for p in group.placements):
+        if (len(group.placements) > group.count
+                or any(not ref_scope_matches(p.ref, target, file_id) for p in group.placements)):
             return False
         missing += group.count - len(group.placements)
     hidden = summary.omitted_placements - missing
     if hidden < summary.omitted_groups or (not summary.omitted_groups and hidden != 0):
         return False
-    return all(b.ref.document_id == target for b in summary.bodies)
+    return all(ref_scope_matches(b.ref, target, file_id) for b in summary.bodies)

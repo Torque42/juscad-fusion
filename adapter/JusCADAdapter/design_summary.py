@@ -27,7 +27,7 @@ def occurrences(root):
             stack.append((occ.fullPathName, iter(children), {}))
 
 
-def design_summary(doc, document_id):
+def design_summary(doc, document_id, *, file_id=None):
     design = doc.design
     root = design.rootComponent
     groups = []
@@ -52,8 +52,10 @@ def design_summary(doc, document_id):
         if budget.append(result["groups"], group, "omitted_groups"):
             included.add(id(group))
 
+    scope = {"file_id": file_id} if file_id is not None else {"document_id": document_id}
+
     def reference(entity):
-        return {"document_id": document_id, "entity_token": entity.entityToken}
+        return {**scope, "entity_token": entity.entityToken}
 
     for group, occ in placements:
         if id(group) in included:

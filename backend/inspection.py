@@ -4,7 +4,7 @@ from typing import Literal
 
 from pydantic import Field, FiniteFloat
 
-from .tool_results import EntityRef, ToolResultField, fits_result_budget
+from .tool_results import EntityRef, FileEntityRef, ToolResultField, fits_result_budget, ref_scope_matches
 
 
 class Measurement(ToolResultField):
@@ -14,7 +14,7 @@ class Measurement(ToolResultField):
 
 class RelatedItem(ToolResultField):
     label: str | None
-    ref: EntityRef | None
+    ref: EntityRef | FileEntityRef | None
 
 
 class RelatedList(ToolResultField):
@@ -41,7 +41,7 @@ class Unsupported(ToolResultField):
     type: str = Field(min_length=1)
 
 
-def valid_inspection(result, target):
+def valid_inspection(result, target, file_id=None):
     try:
         if not isinstance(result, dict) or not fits_result_budget(result):
             return False
@@ -54,10 +54,10 @@ def valid_inspection(result, target):
     for group in parsed.relationships.values():
         if group.total != group.omitted + len(group.items):
             return False
-        if any(item.ref and item.ref.document_id != target for item in group.items):
+        if any(item.ref and not ref_scope_matches(item.ref, target, file_id) for item in group.items):
             return False
     body = parsed.owning_body
-    return not body or not body.ref or body.ref.document_id == target
+    return not body or not body.ref or ref_scope_matches(body.ref, target, file_id)
 
 
 def returned_refs(tool, result):

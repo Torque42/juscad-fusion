@@ -1,6 +1,6 @@
 # JusCAD Fusion
 
-JusCAD lets you ask questions about a design from a browser while Autodesk Fusion is running on your machine. The browser Pilot sends your prompt to a local Python backend. The backend calls OpenAI and sends CAD tool calls to the selected Fusion add-in. PostgreSQL stores run history and tool results. You can ask which design is active, list open designs, measure the minimum distance between two selected entities, inspect a selected face’s area or a body’s physical properties, ask what you currently have selected, or summarize the components and bodies in a specific open design.
+JusCAD lets you ask questions about a design from a browser while Autodesk Fusion is running on your machine. The browser Pilot sends your prompt to a local Python backend. The backend calls OpenAI and sends CAD tool calls to the selected Fusion add-in. PostgreSQL stores run history and tool results. You can ask which design is active, list open designs, measure the minimum distance between two selected entities, inspect a selected face’s area or a body’s physical properties, ask what you currently have selected, or summarize the components and bodies in a specific open or saved design.
 
 ## Set up a new machine
 

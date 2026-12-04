@@ -71,14 +71,18 @@ TOOL_DESCRIPTIONS = {
                        "Start at offset 0. Pass next_offset to read more if needed. Null next_offset ends the list.",
     "measure_distance": "Measure Fusion minimum distance between two exact entity refs from the same open design. "
                         "Returns the design length unit and available closest points in design-root coordinates.",
-    "inspect_entity": "Inspect one entity using an exact ref from selection, design summary, or an inspection relationship. "
-                      "Returns geometry, measurements with units, physical properties, and related entities.",
+    "inspect_entity": "Inspect one entity using an exact current-turn ref from selection, design summary, or an inspection "
+                      "relationship. Accepts document_id or file_id refs as returned. Saved-file reads use the live design "
+                      "if open, including unsaved edits, or the latest saved design in the background. Returns geometry, "
+                      "measurements with units, physical properties, and related entities.",
     "select_entities": "Show or highlight entities by replacing the selection in the specified active design. "
                        "Use exact current-turn refs in selection order; [] clears. On failure report the observed state.",
     "get_selection": "Read the current ordinary canvas/browser selection in the active Fusion design. Returns "
                      "document, exact total, ordered objects and omitted count. Command dialog inputs are separate.",
-    "get_design_summary": "Read one open design by target_document_id: name, length unit, component groups, "
-                          "occurrence placements and B-Rep bodies. Omission counts report bounded detail.",
+    "get_design_summary": "Read one design's name, length unit, component groups, occurrence placements and B-Rep bodies. "
+                          "Set exactly one of target_document_id (open design) and file_id (lineage ID from saved design "
+                          "discovery this turn), with null for the other. A file lookup uses live unsaved edits if open or "
+                          "the latest saved design in the background. Omission counts report bounded detail.",
     "get_active_document_name": "Read the currently active Fusion design name, or null if no design is active.",
     "list_open_documents": "List all open, visible Fusion designs with their document IDs and names, "
                            "and the active design ID (null if none is active). Names can repeat.",
@@ -86,6 +90,9 @@ TOOL_DESCRIPTIONS = {
 REF_PROPERTIES = {"document_id": {"type": "string"}, "entity_token": {"type": "string"}}
 REF_SCHEMA = {"type": "object", "properties": REF_PROPERTIES,
               "required": list(REF_PROPERTIES), "additionalProperties": False}
+FILE_REF_PROPERTIES = {"file_id": {"type": "string"}, "entity_token": {"type": "string"}}
+FILE_REF_SCHEMA = {"type": "object", "properties": FILE_REF_PROPERTIES,
+                   "required": list(FILE_REF_PROPERTIES), "additionalProperties": False}
 REF_KEYS = {"inspect_entity": ("ref",), "measure_distance": ("first", "second")}
 LIMIT_ACTION = {"anyOf": [{"type": "number"}, {"type": "string", "enum": ["keep", "remove"]}]}
 CATALOGUE_SCOPE = {"target_document_id": {"type": ["string", "null"]},
@@ -109,8 +116,9 @@ PARAMETERS = {
                       "offset": {"type": "integer", "minimum": 0}},
     "list_joints": {"target_document_id": {"type": "string"}, "offset": {"type": "integer", "minimum": 0}},
     "list_parameters": {"target_document_id": {"type": "string"}, "offset": {"type": "integer", "minimum": 0}},
-    "get_design_summary": {"target_document_id": {"type": "string"}},
+    "get_design_summary": {key: {"type": ["string", "null"]} for key in ("target_document_id", "file_id")},
     **{tool: {key: REF_SCHEMA for key in keys} for tool, keys in REF_KEYS.items()},
+    "inspect_entity": {"ref": {"anyOf": [REF_SCHEMA, FILE_REF_SCHEMA]}},
 }
 TOOLS = [
     {"type": "function", "name": name, "description": description, "strict": True,
@@ -123,7 +131,7 @@ INSTRUCTIONS = (BACKEND_DIR / "prompts" / "system.md").read_text(encoding="utf-8
 EXPRESSION_REFERENCE = (BACKEND_DIR / "references" / "fusion_design_expressions.md").read_text(encoding="utf-8")
 
 
-def valid_result(tool, result, target=None, args=None):
+def valid_result(tool, result, target=None, args=None, *, file_id=None):
     if tool == "list_timeline":
         try:
             return (fits_result_budget(result) and TimelinePage.model_validate(result).matches(args["filter"], args["offset"]))
@@ -166,7 +174,7 @@ def valid_result(tool, result, target=None, args=None):
         except ValidationError:
             return False
     if tool == "inspect_entity":
-        return valid_inspection(result, target)
+        return valid_inspection(result, target, file_id)
     if tool == "select_entities":
         if not isinstance(result, dict) or not fits_result_budget(result) or result.get("document_id") != target:
             return False
@@ -177,7 +185,7 @@ def valid_result(tool, result, target=None, args=None):
     if tool == "get_selection":
         return valid_selection(result)
     if tool == "get_design_summary":
-        return valid_summary(result, target)
+        return valid_summary(result, target, file_id)
     if tool in ("measure_distance", "list_parameters", "list_joints"):
         try:
             schema = {"measure_distance": DistanceResult, "list_parameters": ParameterPage, "list_joints": JointPage}[tool]
@@ -209,13 +217,26 @@ class ToolError(Exception):
             self.output["result"] = result
 
 
-def validate_call(name, args, documents, refs, parameters, joints=None, versions=None):
+def validate_call(name, args, documents, refs, parameters, joints=None, versions=None, files=None, file_refs=None):
     def reject(reason):
         raise ToolError(reason, "rejected_before_execution")
 
     if name not in TOOL_DESCRIPTIONS:
         reject(f"Unknown tool {name}. Use one of the provided tool definitions.")
     keys = PARAMETERS.get(name, {})
+    if name == "get_design_summary":
+        if not isinstance(args, dict) or set(args) - set(keys):
+            reject("Supply either target_document_id or file_id.")
+        target, file_id = args.get("target_document_id"), args.get("file_id")
+        if (target is None) == (file_id is None):
+            reject("Supply either target_document_id or file_id.")
+        if file_id is not None:
+            if not isinstance(file_id, str) or file_id not in (files or ()):
+                reject("Use a saved design's file_id from discovery this turn.")
+            return file_id
+        if not isinstance(target, str) or target not in documents:
+            reject("Unknown target document. Use list_open_documents for current IDs.")
+        return target
     if not isinstance(args, dict) or set(args) != set(keys):
         reject(f"{name} requires exactly these arguments: {', '.join(keys) or '(none)'}.")
     if name == "read_chat_turn":
@@ -278,6 +299,12 @@ def validate_call(name, args, documents, refs, parameters, joints=None, versions
             reject("The target list exceeds the adapter message size. Use fewer or broader placements.")
     for key in (("occurrence_ref",) if name == "replace_component" else REF_KEYS.get(name, ())):
         ref = args[key]
+        if name == "inspect_entity" and isinstance(ref, dict) and "file_id" in ref:
+            if (set(ref) != set(FILE_REF_PROPERTIES)
+                    or not all(isinstance(value, str) for value in ref.values())
+                    or (ref["file_id"], ref["entity_token"]) not in (file_refs or ())):
+                reject("Use an exact saved-file entity reference returned by a Fusion tool this turn.")
+            return ref["file_id"]
         if (not isinstance(ref, dict) or set(ref) != set(REF_PROPERTIES)
                 or not all(isinstance(v, str) for v in ref.values())
                 or (ref["document_id"], ref["entity_token"]) not in refs):
@@ -295,6 +322,14 @@ class PendingCall:
     events: asyncio.Queue = field(default_factory=asyncio.Queue)
 
 
+def inspection_file_id(name, args):
+    if name == "get_design_summary":
+        return args.get("file_id")
+    if name == "inspect_entity":
+        return args["ref"].get("file_id")
+    return None
+
+
 async def execute(store, session, run, name, args, target_name=None, assistant_text=None, joint_read=None):
     call = await store.add_call(run, name, args, assistant_text, target_name)
     if call is None:
@@ -309,6 +344,7 @@ async def execute(store, session, run, name, args, target_name=None, assistant_t
             raise ToolError(result["error"], "history_read_failed")
         await store.call_state(call, "completed", result=result)
         return result
+    file_id = inspection_file_id(name, args)
     if name in ("check_motion", "set_joint_limits"):
         target = args["ref"]["document_id"]
         arguments = {key: value for key, value in args.items() if key != "ref"}
@@ -327,11 +363,16 @@ async def execute(store, session, run, name, args, target_name=None, assistant_t
         target = args["first"]["document_id"]
         arguments = {"first_token": args["first"]["entity_token"], "second_token": args["second"]["entity_token"]}
     elif name == "inspect_entity":
-        target = args["ref"]["document_id"]
+        target = args["ref"].get("document_id")
         arguments = {"entity_token": args["ref"]["entity_token"]}
+    elif name == "get_design_summary":
+        target = args.get("target_document_id")
+        arguments = {}
     else:
         target = args.get("target_document_id")
         arguments = {key: value for key, value in args.items() if key != "target_document_id"}
+    if file_id is not None:
+        arguments["file_id"] = file_id
     pending = PendingCall(run, call)
     session.pending = pending
     ids = {"v": 1, "run_id": run, "tool_call_id": call}
@@ -390,7 +431,7 @@ async def execute(store, session, run, name, args, target_name=None, assistant_t
                 error = "adapter_has_no_record"
             elif kind == "tool_result" and "result" in message:
                 result = message["result"]
-                if valid_result(name, result, target, arguments if name == "set_joint_limits" else args):
+                if valid_result(name, result, target, arguments if name == "set_joint_limits" else args, file_id=file_id):
                     if name == "select_entities" and result["status"] != "applied":
                         reason = ("Fusion refused the selection and restored the previous selection."
                                   if result["status"] == "restored" else
@@ -488,6 +529,8 @@ async def run_agent(store, client, model, session, run, prompt, starting_documen
     try:
         known_documents = {}
         known_refs = set()
+        known_files = {}
+        known_file_refs = set()
         known_versions = set()
         known_joints = {}
         parameter_reads = {}
@@ -539,10 +582,12 @@ async def run_agent(store, client, model, session, run, prompt, starting_documen
                     args = json.loads(proposed.arguments)
                 except (ValueError, RecursionError):
                     raise ToolError("Arguments must be a valid JSON object.", "rejected_before_execution")
-                target = validate_call(proposed.name, args, known_documents, known_refs, parameter_reads, known_joints, known_versions)
+                target = validate_call(proposed.name, args, known_documents, known_refs, parameter_reads,
+                                       known_joints, known_versions, known_files, known_file_refs)
                 joint_read = (known_joints[(target, args["ref"]["entity_token"], args["assembly_path"], args["unit"])]
                               if proposed.name == "set_joint_limits" else None)
-                result = await execute(store, session, run, proposed.name, args, known_documents.get(target),
+                target_names = known_files if inspection_file_id(proposed.name, args) is not None else known_documents
+                result = await execute(store, session, run, proposed.name, args, target_names.get(target),
                                        response.output_text or None, joint_read)
             except ToolError as exc:
                 if exc.output["execution"] == "rejected_before_execution":
@@ -564,9 +609,13 @@ async def run_agent(store, client, model, session, run, prompt, starting_documen
             if proposed.name == "set_joint_limits":
                 known_joints.clear()
             if proposed.name in CATALOGUE:
-                known_versions.update(row["version_id"] for row in result["entries"] if row["kind"] == "design")
+                for row in result["entries"]:
+                    if row["kind"] == "design":
+                        known_versions.add(row["version_id"])
+                        known_files[row["file_id"]] = row["name"]
             if proposed.name == "replace_component":
                 known_refs.clear()
+                known_file_refs.clear()
                 known_joints.clear()
                 parameter_reads.clear()
             if proposed.name == "list_joints":
@@ -588,9 +637,11 @@ async def run_agent(store, client, model, session, run, prompt, starting_documen
             elif target is not None:
                 name = result.get("document_name") or result.get("name")
                 if name:
-                    known_documents[target] = name
+                    target_names[target] = name
             for ref in returned_refs(proposed.name, result):
-                if ref:
+                if ref and "file_id" in ref:
+                    known_file_refs.add((ref["file_id"], ref["entity_token"]))
+                elif ref:
                     known_refs.add((ref["document_id"], ref["entity_token"]))
             if await store.finish_cancellation(run):
                 return

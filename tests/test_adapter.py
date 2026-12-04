@@ -231,6 +231,7 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
         for invalid in ({"arguments": {}}, {"arguments": {"entity_token": ""}}, {"target_document_id": None}):
             self.assertEqual((await self.call("one", **(fields | invalid)))["code"], "invalid_arguments")
         self.assertTrue(self.dispatched.empty())
+
         receipt = await self.call("one", **fields)
         self.assertEqual(await self.dispatched_call("inspect_entity", "a", fields["arguments"]), "one")
         self.assertEqual(await self.call("one", **fields), receipt)
@@ -241,6 +242,23 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
         await self.socket.close()
         await self.connect("reconnect")
         self.assertEqual(await self.call("one", "get_tool_status"), outcome)
+        self.assertTrue(self.dispatched.empty())
+
+    async def test_saved_inspection_routes_one_file_and_replays_its_outcome(self):
+        args = {"file_id": "lineage", "entity_token": "face"}
+        fields = {"tool": "inspect_entity", "arguments": args}
+        for invalid in ({"target_document_id": "a"}, {"arguments": args | {"file_id": ""}},
+                        {"tool": "measure_distance", "arguments": {"first_token": "a", "second_token": "b", **args}}):
+            self.assertEqual((await self.call("saved", **(fields | invalid)))["code"], "invalid_arguments")
+        self.assertEqual((await self.call("saved", **fields))["type"], "tool_received")
+        self.assertEqual(await self.dispatched_call("inspect_entity", None, args), "saved")
+        self.assertEqual((await self.call("saved", **(fields | {"arguments": args | {"file_id": "other"}})))["code"],
+                         "call_id_conflict")
+        self.adapter.finished("saved", {"error": "entity_stale"})
+        result = await self.read()
+        await self.socket.close()
+        await self.connect("reconnect")
+        self.assertEqual(await self.call("saved", **fields), result)
         self.assertTrue(self.dispatched.empty())
 
     async def test_measurement_replay_preserves_input_order(self):

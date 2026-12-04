@@ -5,7 +5,7 @@ import json
 import sys
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 
 class DesignDocument:
@@ -13,6 +13,7 @@ class DesignDocument:
         self.name = name
         self.isValid = True
         self.isVisible = visible
+        self.dataFile = None
 
     @staticmethod
     def cast(item):
@@ -74,6 +75,142 @@ class FusionInventoryTests(unittest.TestCase):
         self.assertEqual(result["active_document_id"], result["documents"][1]["document_id"])
         self.assertIs(self.app.activeDocument, second)
         self.assertIs(self.app.userInterface.activeSelections, selection)
+
+    def test_saved_read_uses_live_edits_and_releases_only_its_background_document(self):
+        class Documents(list):
+            open = Mock()
+
+        class Collection(list):
+            count = property(len)
+
+        file_id = "saved-file"
+        latest = SimpleNamespace(id=file_id, versionId="v2")
+        older = SimpleNamespace(id=file_id, fileExtension="f3d", versionId="v1", latestVersion=latest)
+        foreground = DesignDocument("Foreground")
+        target = DesignDocument("Target")
+        target.dataFile = older
+        body = SimpleNamespace(name="Unsaved body name", isSolid=True, entityToken="body-token")
+        target.design = SimpleNamespace(unitsManager=SimpleNamespace(defaultLengthUnits="mm"),
+                                       rootComponent=SimpleNamespace(occurrences=[], bRepBodies=Collection([body])),
+                                       findEntityByToken=lambda token: [])
+        def close_target(save):
+            target.isValid = False
+            return True
+
+        target.close = Mock(side_effect=close_target)
+        self.app.documents = Documents([foreground, target])
+        self.app.activeDocument = foreground
+        self.app.data = SimpleNamespace(findFileById=Mock(return_value=older))
+
+        def execute(tool, **args):
+            self.handler.notify(SimpleNamespace(additionalInfo=json.dumps(["call", tool, None, args])))
+            return self.adapter.client.finished.call_args.args[1]
+
+        result = execute("get_design_summary", file_id=file_id)["result"]
+        self.assertEqual(result["bodies"][0]["name"], body.name)
+        self.assertEqual(result["bodies"][0]["ref"], {"file_id": file_id, "entity_token": "body-token"})
+        self.app.data.findFileById.assert_not_called()
+        self.app.documents.open.assert_not_called()
+        target.close.assert_not_called()
+        self.assertEqual(execute("inspect_entity", file_id=file_id, entity_token="stale"), {"error": "entity_stale"})
+        target.close.assert_not_called()
+        self.assertIs(self.app.activeDocument, foreground)
+
+        self.app.documents.remove(target)
+        target.dataFile = latest
+        target.isVisible = False
+        self.app.documents.open.return_value = target
+        self.assertEqual(execute("inspect_entity", file_id=file_id, entity_token="stale"), {"error": "entity_stale"})
+        self.app.documents.open.assert_called_once_with(latest, False)
+        target.close.assert_called_once_with(False)
+        target.isValid = True
+        target.close.side_effect = None
+        target.close.return_value = False
+        self.assertEqual(execute("get_design_summary", file_id=file_id),
+                         {"error": "Fusion could not close the background design"})
+        self.assertIs(self.app.activeDocument, foreground)
+
+    def test_saved_read_retries_owned_cleanup_before_opening_a_newer_version(self):
+        class Documents(list):
+            pass
+
+        documents = Documents()
+        file_id = "saved-file"
+        older = SimpleNamespace(id=file_id, fileExtension="f3d", versionId="v1")
+        latest = SimpleNamespace(id=file_id, fileExtension="f3d", versionId="v2")
+        older.latestVersion = older
+        latest.latestVersion = latest
+        activate_hidden_on_open = False
+
+        def open_version(file, visible):
+            doc = DesignDocument(file.versionId, visible=visible)
+            doc.dataFile = file
+            doc.design = SimpleNamespace(unitsManager=SimpleNamespace(defaultLengthUnits="mm"),
+                                         rootComponent=SimpleNamespace(occurrences=[], bRepBodies=MagicMock(count=0)))
+            documents.append(doc)
+            if activate_hidden_on_open:
+                self.app.activeDocument = doc
+
+            def close(save):
+                documents.remove(doc)
+                if self.app.activeDocument == doc:
+                    self.app.activeDocument = None
+                doc.isValid = False
+                return True
+
+            doc.close = Mock(side_effect=close if file is latest else None, return_value=False)
+            doc.finish_close = close
+            return doc
+
+        documents.open = Mock(side_effect=open_version)
+        self.app.documents = documents
+        self.app.data = SimpleNamespace(findFileById=Mock(return_value=older))
+
+        def read():
+            self.handler.notify(SimpleNamespace(additionalInfo=json.dumps(
+                ["call", "get_design_summary", None, {"file_id": file_id}])))
+            return self.adapter.client.finished.call_args.args[1]
+
+        expected_error = {"error": "Fusion could not close the background design"}
+        self.assertEqual(read(), expected_error)
+        old, = documents
+        older.latestVersion = latest
+        old.close.return_value = True
+        self.assertEqual(read(), expected_error)
+        self.assertEqual(old.close.call_count, 2)
+        self.assertEqual(documents, [old])
+        documents.open.assert_called_once_with(older, False)
+
+        old.close.side_effect = old.finish_close
+        self.assertEqual(read()["result"]["name"], "v2")
+        documents.open.assert_called_with(latest, False)
+        self.assertFalse(documents)
+
+        for make_active in (False, True):
+            with self.subTest(make_active=make_active):
+                older.latestVersion = older
+                self.assertEqual(read(), expected_error)
+                live, = documents
+                live.isVisible = not make_active
+                if make_active:
+                    self.app.activeDocument = live
+                older.latestVersion = latest
+                self.assertEqual(read()["result"]["name"], "v1")
+                live.close.assert_called_once_with(False)
+                self.assertEqual(documents, [live])
+                live.finish_close(False)
+                self.app.activeDocument = None
+
+        activate_hidden_on_open = True
+        older.latestVersion = older
+        self.assertEqual(read(), expected_error)
+        implicit, = documents
+        self.assertIs(self.app.activeDocument, implicit)
+        implicit.close.side_effect = implicit.finish_close
+        older.latestVersion = latest
+        self.assertEqual(read()["result"]["name"], "v2")
+        self.assertIsNone(self.app.activeDocument)
+        self.assertFalse(documents)
 
     def test_parameter_pages_skip_text_preserve_values_and_use_target_document(self):
         first, second = DesignDocument("Same"), DesignDocument("Same")
