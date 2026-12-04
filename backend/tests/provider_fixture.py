@@ -21,7 +21,7 @@ def reply(answer):
 
 @app.post("/v1/responses")
 async def respond(body: dict):
-    assert {t["name"] for t in body["tools"]} == {"replace_component", "list_folder", "search_designs", "set_joint_limits", "check_motion", "list_joints", "check_interference", "read_chat_turn", "list_open_documents", "get_active_document_name", "get_design_summary", "get_selection", "inspect_entity", "measure_distance", "list_parameters", "get_fusion_expression_reference", "set_parameter"}
+    assert {t["name"] for t in body["tools"]} == {"select_entities", "replace_component", "list_folder", "search_designs", "set_joint_limits", "check_motion", "list_joints", "check_interference", "read_chat_turn", "list_open_documents", "get_active_document_name", "get_design_summary", "get_selection", "inspect_entity", "measure_distance", "list_parameters", "get_fusion_expression_reference", "set_parameter"}
     inputs = body["input"]
     prompt = next(item["content"] for item in reversed(inputs) if item.get("role") == "user")
     last = inputs[-1]
@@ -57,6 +57,8 @@ async def respond(body: dict):
             if prompt == "check selected solids":
                 output = call("check_interference", target_document_id=result["document_id"],
                               targets=[item["ref"] for item in result["items"]])
+            elif prompt == "highlight the second selected entity":
+                output = call("select_entities", target_document_id=result["document_id"], refs=[result["items"][1]["ref"]])
             elif prompt == "measure my selected pair":
                 output = call("measure_distance", first=result["items"][0]["ref"], second=result["items"][1]["ref"])
             elif prompt in ("inspect my selected face", "inspect its owning body"):
@@ -65,6 +67,8 @@ async def respond(body: dict):
                 output = call("get_design_summary", target_document_id=result["document_id"])
             else:
                 output = reply(f'{result["document_name"]}: {result["total"]} selected.')
+        elif inputs[-2]["name"] == "select_entities":
+            output = reply(f'{result["total"]} selected.')
         elif inputs[-2]["name"] == "get_fusion_expression_reference":
             assert "if(plate_width < 100 mm; 4; 6)" in result["reference"]
             output = reply("Use a semicolon between function arguments.")
@@ -143,7 +147,7 @@ async def respond(body: dict):
     elif prompt == "provider failure":
         raise HTTPException(403, "fixture provider rejection")
     else:
-        requested = {"check selected solids": "get_selection", "repeated invalid call": "unknown_tool", "request unknown tool": "unknown_tool", "list then read active": "list_open_documents",
+        requested = {"highlight the second selected entity": "get_selection", "check selected solids": "get_selection", "repeated invalid call": "unknown_tool", "request unknown tool": "unknown_tool", "list then read active": "list_open_documents",
                      "list open designs": "list_open_documents", "what is selected?": "get_selection",
                      "summarize the selected design": "get_selection", "inspect my selected face": "get_selection",
                      "inspect its owning body": "get_selection", "measure my selected pair": "get_selection"}

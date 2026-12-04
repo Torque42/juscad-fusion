@@ -64,7 +64,7 @@ def returned_refs(tool, result):
     """Only references actually issued this run can become inspection arguments."""
     if tool == "list_joints":
         yield from (joint.get("ref") for joint in result["joints"])
-    elif tool == "get_selection":
+    elif tool in ("get_selection", "select_entities"):
         yield from (item["ref"] for item in result["items"])
     elif tool == "get_design_summary":
         yield from (p["ref"] for group in result["groups"] for p in group["placements"])

@@ -663,6 +663,25 @@ class RunTests(BackendServerCase):
         self.assertEqual(raw["arguments"]["ref"], face)
         self.assertEqual(raw["result"]["owning_body"]["ref"], body)
 
+    async def test_select_entities_uses_scoped_refs_and_returns_observation(self):
+        ws, _, adapter = await self.connect_design()
+        _, turn = await self.submit(adapter, "highlight the second selected entity")
+        run = turn["run_id"]
+        cmd = json.loads(await asyncio.wait_for(ws.recv(), 4))
+        items = [{"type": "Occurrence", "label": f"Pin:{i}", "ref": {"document_id": "a", "entity_token": f"pin-{i}"}}
+                 for i in (1, 2)]
+        result = {"document_id": "a", "document_name": "Assembly", "items": items, "total": 2, "omitted": 0}
+        await self.send(ws, "tool_result", run_id=run, tool_call_id=cmd["tool_call_id"], result=result)
+        cmd = json.loads(await asyncio.wait_for(ws.recv(), 4))
+        self.assertEqual((cmd["tool"], cmd["target_document_id"], cmd["arguments"]),
+                         ("select_entities", "a", {"tokens": ["pin-2"]}))
+        await self.send(ws, "tool_result", run_id=run, tool_call_id=cmd["tool_call_id"],
+                        result={**result, "status": "applied", "items": items[1:], "total": 1})
+        record = await self.state(run, "completed")
+        self.assertEqual(record["answer"], "1 selected.")
+        self.assertEqual(record["tool_calls"][-1]["result"]["items"], [{"type": "Occurrence", "label": "Pin:2"}])
+        self.assertNotIn("pin-2", json.dumps(record))
+
     async def test_interference_selection_dispatch_and_result(self):
         ws, _, adapter = await self.connect_design()
         _, turn = await self.submit(adapter, "check selected solids")

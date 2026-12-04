@@ -67,6 +67,8 @@ TOOL_DESCRIPTIONS = {
                         "Returns the design length unit and available closest points in design-root coordinates.",
     "inspect_entity": "Inspect one entity using an exact ref from selection, design summary, or an inspection relationship. "
                       "Returns geometry, measurements with units, physical properties, and related entities.",
+    "select_entities": "Show or highlight entities by replacing the selection in the specified active design. "
+                       "Use exact current-turn refs in selection order; [] clears. On failure report the observed state.",
     "get_selection": "Read the current ordinary canvas/browser selection in the active Fusion design. Returns "
                      "document, exact total, ordered objects and omitted count. Command dialog inputs are separate.",
     "get_design_summary": "Read one open design by target_document_id: name, length unit, component groups, "
@@ -92,6 +94,7 @@ PARAMETERS = {
     "check_motion": {"ref": REF_SCHEMA, "assembly_path": {"type": ["string", "null"]},
                      "unit": {"type": "string", "enum": ["deg", "mm"]},
                      **{key: {"type": "number"} for key in ("start", "end", "step")}},
+    "select_entities": {"target_document_id": {"type": "string"}, "refs": {"type": "array", "items": REF_SCHEMA}},
     "check_interference": {"target_document_id": {"type": "string"}, "targets": {"type": "array", "items": REF_SCHEMA}},
     "read_chat_turn": {"turn": {"type": "integer", "minimum": 1}, "offset": {"type": "integer", "minimum": 0}},
     "set_parameter": {key: {"type": "string", "minLength": 1}
@@ -151,6 +154,13 @@ def valid_result(tool, result, target=None, args=None):
             return False
     if tool == "inspect_entity":
         return valid_inspection(result, target)
+    if tool == "select_entities":
+        if not isinstance(result, dict) or not fits_result_budget(result) or result.get("document_id") != target:
+            return False
+        snapshot = result.copy()
+        status = snapshot.pop("status", None)
+        return (valid_selection(snapshot) and (status in ("restored", "partially_restored")
+                or (status == "applied" and args is not None and snapshot["total"] == len(args["refs"]))))
     if tool == "get_selection":
         return valid_selection(result)
     if tool == "get_design_summary":
@@ -238,15 +248,16 @@ def validate_call(name, args, documents, refs, parameters, joints=None, versions
                     for k in ("start", "end", "step")) or args["step"] <= 0):
             reject("Use finite endpoints and a positive step.")
         target = ref["document_id"]
-    if name == "check_interference":
-        if not isinstance(args["targets"], list):
-            reject("targets must be an array of current-turn body or occurrence references.")
-        for ref in args["targets"]:
+    if name in ("check_interference", "select_entities"):
+        key = "refs" if name == "select_entities" else "targets"
+        if not isinstance(args[key], list):
+            reject(f"{key} must be an array of current-turn entity references.")
+        for ref in args[key]:
             if (not isinstance(ref, dict) or set(ref) != set(REF_PROPERTIES)
                     or ref["document_id"] != target or not isinstance(ref["entity_token"], str)
                     or (target, ref["entity_token"]) not in refs):
                 reject("Use exact references from this turn in the target design.")
-        token_args = {"tokens": [ref["entity_token"] for ref in args["targets"]]}
+        token_args = {"tokens": [ref["entity_token"] for ref in args[key]]}
         # Leave room in the adapter's 64 KiB WebSocket frame for routing metadata.
         if len(model_json(token_args).encode()) > 60 * 1024:
             reject("The target list exceeds the adapter message size. Use fewer or broader placements.")
@@ -293,9 +304,10 @@ async def execute(store, session, run, name, args, target_name=None, assistant_t
         target = args["occurrence_ref"]["document_id"]
         arguments = {"entity_token": args["occurrence_ref"]["entity_token"],
                      "replacement_version_id": args["replacement_version_id"]}
-    elif name == "check_interference":
+    elif name in ("check_interference", "select_entities"):
+        key = "refs" if name == "select_entities" else "targets"
         target = args["target_document_id"]
-        arguments = {"tokens": [ref["entity_token"] for ref in args["targets"]]}
+        arguments = {"tokens": [ref["entity_token"] for ref in args[key]]}
     elif name == "measure_distance":
         target = args["first"]["document_id"]
         arguments = {"first_token": args["first"]["entity_token"], "second_token": args["second"]["entity_token"]}
@@ -364,6 +376,12 @@ async def execute(store, session, run, name, args, target_name=None, assistant_t
             elif kind == "tool_result" and "result" in message:
                 result = message["result"]
                 if valid_result(name, result, target, arguments if name == "set_joint_limits" else args):
+                    if name == "select_entities" and result["status"] != "applied":
+                        reason = ("Fusion refused the selection and restored the previous selection."
+                                  if result["status"] == "restored" else
+                                  "Fusion refused the selection and could not fully restore it. Report the observed selection.")
+                        await store.call_state(call, "failed", result=result, error=reason)
+                        raise ToolError(reason, result["status"], result)
                     if name == "set_joint_limits" and result["status"] != "applied":
                         if result["status"] == "restored":
                             await store.call_state(call, "failed", result=result, error=result["reason"])
@@ -406,6 +424,11 @@ async def execute(store, session, run, name, args, target_name=None, assistant_t
             if target is not None and kind == "tool_result" and error == "document_closed":
                 await store.target_closed(run, call, target_name)
                 return None
+            if name == "select_entities":
+                not_started = ((kind == "tool_result" and (error.startswith("Selection did not start:") or error == "fusion_event_unavailable"))
+                               or (kind == "error" and error in ("unknown_tool", "invalid_arguments")))
+                await store.call_state(call, "failed" if not_started else "unknown", error=error)
+                raise ToolError(error, "not_started" if not_started else "selection_unverified")
             if name == "replace_component":
                 if ((kind == "tool_result" and (error.startswith("Replacement did not start:") or error == "fusion_event_unavailable"))
                         or (kind == "error" and error in ("unknown_tool", "invalid_arguments"))):

@@ -388,11 +388,11 @@ class RunStore:
                         {"name": doc["name"], "active": doc["document_id"] == inventory["active_document_id"]}
                         for doc in inventory["documents"]
                     ]}
-                if record["name"] in ("inspect_entity", "measure_distance", "check_interference"):
+                if record["name"] in ("inspect_entity", "measure_distance", "check_interference", "select_entities"):
                     record["arguments"] = {}
                     if record["name"] == "inspect_entity" and record["result"] is not None:
                         record["result"] = pilot_inspection(record["result"])
-                if record["name"] == "get_selection" and record["result"] is not None:
+                if record["name"] in ("get_selection", "select_entities") and record["result"] is not None:
                     selection = record["result"]
                     selection.pop("document_id")
                     for item in selection["items"]:

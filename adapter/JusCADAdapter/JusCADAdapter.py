@@ -22,6 +22,7 @@ from .joint_limits import set_joint_limits
 from .motion import check_motion
 from .joints import list_joints
 from .parameters import list_parameters
+from .select_entities import select_entities
 from .selection import read_selection
 from .transport import Adapter
 
@@ -71,6 +72,9 @@ class Execute(adsk.core.CustomEventHandler):
         try:
             if tool in ("set_parameter", "set_joint_limits", "replace_component", "check_motion", "resolve_parameter_warning"):
                 value = owner.edit_tool(session[0], call, tool, target, arguments)
+            elif tool == "select_entities":
+                doc = owner.target_document(target)
+                value = select_entities(doc, target, owner.app.userInterface, arguments["tokens"])
             else:
                 value = owner.read_tool(tool, target, arguments)
             result = {"result": value}
@@ -80,7 +84,7 @@ class Execute(adsk.core.CustomEventHandler):
             result = {"error": "document_closed"}
         except Exception:
             owner.app.log(traceback.format_exc())
-            result = {"error": "fusion_edit_unverified" if session else "fusion_read_failed"}
+            result = {"error": "fusion_edit_unverified" if session or tool == "select_entities" else "fusion_read_failed"}
         owner.client.finished(call, result)
 
 

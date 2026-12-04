@@ -12,10 +12,12 @@ def optional_text(entity, attribute):
     return value if isinstance(value, str) and value else None
 
 
-def read_selection(document_id, document_name, selections):
+def read_selection(document_id, document_name, selections, *, status=None):
     count = selections.count if selections is not None else 0
     result = {"document_id": document_id, "document_name": document_name, "total": count,
               "items": [], "omitted": count}
+    if status is not None:
+        result["status"] = status
     budget = ResultBudget(result)
     for index in range(count):
         entity = selections.item(index).entity
