@@ -76,6 +76,45 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
         await self.call("p", tool=tool, target_document_id="a", arguments={"offset": 100})
         self.assertEqual(await self.dispatched_call(tool, "a", {"offset": 100}), "p")
 
+    async def test_parameter_decision_is_bound_to_the_original_run_and_replayed(self):
+        fields = {"tool": "set_parameter", "arguments": {"name": "width", "expected_expression": "8 mm",
+                                                         "expression": "4 mm"}, "target_document_id": "doc"}
+        for bad in ({"arguments": {}}, {"target_document_id": None}):
+            self.assertEqual((await self.call("edit", **(fields | bad)))["code"], "invalid_arguments")
+        receipt = await self.call("edit", **fields)
+        self.assertEqual(receipt["type"], "tool_received")
+        await self.dispatched_call("set_parameter", "doc", fields["arguments"])
+        self.adapter.finished("edit", {"result": {"status": "warning_pending"}})
+        pending = await self.read()
+        await self.socket.close()
+        await self.connect("reconnect")
+        self.assertEqual(await self.call("edit", "get_tool_status"), pending)
+        self.assertEqual(await self.call("edit", **fields), pending)
+        async def decide(action, **extra):
+            return await self.call("edit", "resolve_parameter_warning", decision=action, **extra)
+        self.assertEqual((await decide("keep", run_id="other"))["code"], "call_id_conflict")
+        self.assertEqual((await decide("unknown"))["code"], "invalid_arguments")
+        wake = self.adapter.wake_fusion
+        def unavailable(*_):
+            raise RuntimeError("test signal failure")
+        self.adapter.wake_fusion = unavailable
+        with self.assertLogs("transport", level="ERROR"):
+            self.assertEqual((await decide("restore"))["type"], "tool_received")
+            retry = await self.read()
+        self.assertEqual(retry["result"]["status"], "warning_pending")
+        self.assertEqual(retry["result"]["reason"], "fusion_event_unavailable")
+        self.adapter.wake_fusion = wake
+        ack = await decide("cancel")
+        self.assertEqual(ack["type"], "tool_received")
+        await self.dispatched_call("resolve_parameter_warning", "doc", {"decision": "cancel"})
+        self.assertEqual(await decide("cancel"), ack)
+        self.assertEqual((await decide("keep"))["code"], "decision_conflict")
+        self.adapter.finished("edit", {"result": {"status": "restored"}})
+        final = await self.read()
+        self.assertEqual(await decide("cancel"), final)
+        self.assertEqual(await self.call("edit", **fields), final)
+        self.assertTrue(self.dispatched.empty())
+
     async def test_receipt_fifo_and_duplicates(self):
         receipt = await self.call("one")
         self.assertEqual(receipt["type"], "tool_received")

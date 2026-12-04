@@ -160,6 +160,21 @@ def create_app():
             raise HTTPException(404, "Unknown conversation")
         return turns
 
+    def wake_run(run_id):
+        for session in sessions.values():
+            if session.pending and session.pending.run == run_id:
+                session.pending.events.put_nowait(None)
+                break
+
+    @app.post("/runs/{run_id}/calls/{call_id}/decisions/{decision}")
+    async def decide_warning(run_id: str, call_id: str, decision: Literal["keep", "restore"]):
+        if app.state.store is None:
+            raise HTTPException(503, "Parameter decisions require DATABASE_URL")
+        if not await app.state.store.choose_warning(run_id, call_id, decision):
+            raise HTTPException(409, "This warning is no longer waiting for that decision.")
+        wake_run(run_id)
+        return {"decision": decision}
+
     @app.post("/runs/{run_id}/cancel")
     async def cancel_run(run_id: str):
         if app.state.store is None:
@@ -167,6 +182,7 @@ def create_app():
         status = await app.state.store.cancel(run_id)
         if status is None:
             raise HTTPException(404, "Unknown run")
+        wake_run(run_id)
         if status == "canceled" and (task := tasks.get(run_id)):
             task.cancel()
         return {"run_id": run_id, "status": status}

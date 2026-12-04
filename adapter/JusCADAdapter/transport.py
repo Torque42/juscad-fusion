@@ -20,8 +20,8 @@ finally:
 
 LOG = logging.getLogger(__name__)
 VERSION = 1
-TOOLS = ("get_active_document_name", "list_open_documents", "get_design_summary", "get_selection", "inspect_entity", "measure_distance", "list_parameters")
-TARGETED_TOOLS = {"get_design_summary", "inspect_entity", "measure_distance", "list_parameters"}
+TOOLS = ("get_active_document_name", "list_open_documents", "get_design_summary", "get_selection", "inspect_entity", "measure_distance", "list_parameters", "set_parameter")
+TARGETED_TOOLS = {"get_design_summary", "inspect_entity", "measure_distance", "list_parameters", "set_parameter"}
 TOKEN_ARGUMENTS = {"inspect_entity": {"entity_token"}, "measure_distance": {"first_token", "second_token"}}
 
 
@@ -31,6 +31,8 @@ class CallRecord:
     target: str | None
     arguments: dict
     reply: dict
+    decision: str | None = None
+    pending_warning: dict | None = None
 
 
 class ProtocolError(ValueError):
@@ -200,6 +202,25 @@ class Adapter:
             reject("call_id_conflict")
         elif kind == "get_tool_status":
             self._publish(record.reply if record else {"type": "tool_status", **ids, "status": "unknown"})
+        elif kind == "resolve_parameter_warning":
+            decision = msg.get("decision")
+            if decision not in ("keep", "restore", "cancel"):
+                reject("invalid_arguments")
+            elif record is None or record.tool != "set_parameter":
+                reject("no_pending_edit")
+            elif record.decision is not None:
+                if decision == record.decision:
+                    self._publish(record.reply)
+                else:
+                    reject("decision_conflict")
+            elif record.reply.get("result", {}).get("status") != "warning_pending":
+                reject("no_pending_edit")
+            else:
+                record.decision = decision
+                record.reply = {"type": "tool_received", **ids}
+                self._publish(record.reply)
+                self.waiting.append(call)
+                self._dispatch_next()
         elif kind == "resume_tool":
             # These session queries never request document activation.
             reject("call_not_waiting_for_activation")
@@ -215,7 +236,11 @@ class Adapter:
                 isinstance(arguments, dict) and set(arguments) == {"offset"}
                 and type(arguments["offset"]) is int and arguments["offset"] >= 0):
             reject("invalid_arguments")
-        elif tool != "list_parameters" and tool not in TOKEN_ARGUMENTS and arguments != {}:
+        elif tool == "set_parameter" and not (
+                isinstance(arguments, dict) and set(arguments) == {"name", "expected_expression", "expression"}
+                and all(isinstance(value, str) and value.strip() for value in arguments.values())):
+            reject("invalid_arguments")
+        elif tool not in ("list_parameters", "set_parameter") and tool not in TOKEN_ARGUMENTS and arguments != {}:
             reject("invalid_arguments")
         elif tool in TARGETED_TOOLS and not (isinstance(target, str) and target.strip()):
             reject("invalid_arguments")
@@ -238,10 +263,18 @@ class Adapter:
             self.current = call
             try:
                 record = self.calls[call]
-                self.wake_fusion(call, record.tool, record.target, record.arguments)
+                if record.decision is not None:
+                    self.wake_fusion(call, "resolve_parameter_warning", record.target, {"decision": record.decision})
+                else:
+                    self.wake_fusion(call, record.tool, record.target, record.arguments)
             except Exception:
                 LOG.exception("Could not signal Fusion")
-                self._record_result(call, {"error": "fusion_event_unavailable"})
+                if record.pending_warning is not None:
+                    # Dispatch never reached Fusion. Keep the proposed edit resolvable.
+                    warning = {**record.pending_warning, "reason": "fusion_event_unavailable"}
+                    self._record_result(call, {"result": warning})
+                else:
+                    self._record_result(call, {"error": "fusion_event_unavailable"})
             else:
                 return
 
@@ -256,6 +289,11 @@ class Adapter:
     def _record_result(self, call, result):
         record = self.calls[call]
         message = {**record.reply, "type": "tool_result", **result}
+        if result.get("result", {}).get("status") == "warning_pending":
+            record.pending_warning = result["result"]
+            record.decision = None
+        else:
+            record.pending_warning = None
         record.reply = message
         self.current = None
         self._publish(message)

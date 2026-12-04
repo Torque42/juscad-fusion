@@ -14,6 +14,7 @@ import adsk.fusion
 from .design_summary import design_summary
 from .distance import measure_distance
 from .inspection import InspectionError, inspect_entity
+from .parameter_edits import start_edit
 from .parameters import list_parameters
 from .selection import read_selection
 from .transport import Adapter
@@ -60,16 +61,20 @@ class Execute(adsk.core.CustomEventHandler):
         owner = self.owner
         if owner.client is None:
             return
-        call, tool, target, arguments = json.loads(args.additionalInfo)
+        call, tool, target, arguments, *session = json.loads(args.additionalInfo)
         try:
-            result = {"result": owner.read_tool(tool, target, arguments)}
+            if tool in ("set_parameter", "resolve_parameter_warning"):
+                value = owner.edit_tool(session[0], call, tool, target, arguments)
+            else:
+                value = owner.read_tool(tool, target, arguments)
+            result = {"result": value}
         except InspectionError as exc:
             result = {"error": str(exc)}
         except DocumentClosed:
             result = {"error": "document_closed"}
         except Exception:
             owner.app.log(traceback.format_exc())
-            result = {"error": "fusion_read_failed"}
+            result = {"error": "fusion_edit_unverified" if session else "fusion_read_failed"}
         owner.client.finished(call, result)
 
 
@@ -80,6 +85,8 @@ class FusionAdapter:
         self.custom_event = None
         self.handlers = []
         self.open_documents = []
+        self.pending_edit = None
+        self.edit_session = None
         self.client = None
 
     def active_design_document(self):
@@ -105,6 +112,42 @@ class FusionAdapter:
         self.open_documents = current
         return {"active_document_id": active_id, "documents": documents}
 
+    def target_document(self, target):
+        self.snapshot()
+        for doc, key in self.open_documents:
+            if key == target:
+                return doc
+        raise DocumentClosed()
+
+    def edit_tool(self, session, call, tool, target, arguments):
+        if self.edit_session != session:
+            self.pending_edit = None
+            self.edit_session = session
+        doc = self.target_document(target)
+        command = self.app.userInterface.activeCommand
+        if tool == "resolve_parameter_warning":
+            if not self.pending_edit or self.pending_edit[:2] != (call, target):
+                return {"status": "rejected", "reason": "no_pending_edit"}
+            try:
+                result = self.pending_edit[2].resolve(arguments["decision"], command)
+            except Exception as exc:
+                # The decision outcome could not be verified. Surface it for inspection.
+                result = {"status": "inspection_required", "reason": str(exc)}
+            if result["status"] != "warning_pending":
+                self.pending_edit = None
+            return result
+        if self.pending_edit:
+            _, pending_target, _ = self.pending_edit
+            if any(key == pending_target for _, key in self.open_documents):
+                return {"status": "rejected", "reason": "edit_waiting_for_decision"}
+            self.pending_edit = None
+        if command != "SelectCommand":
+            return {"status": "rejected", "reason": "fusion_command_active", "command_id": command}
+        result, edit = start_edit(doc, arguments)
+        if edit is not None:
+            self.pending_edit = (call, target, edit)
+        return result
+
     def read_tool(self, tool, target=None, arguments=None):
         if tool == "get_active_document_name":
             doc = self.active_design_document()
@@ -124,10 +167,7 @@ class FusionAdapter:
             name = next(doc["name"] for doc in snapshot["documents"] if doc["id"] == doc_id)
             return read_selection(doc_id, name, self.app.userInterface.activeSelections)
         if tool in ("get_design_summary", "inspect_entity", "measure_distance", "list_parameters"):
-            self.snapshot()
-            doc = next((doc for doc, key in self.open_documents if key == target), None)
-            if doc is None:
-                raise DocumentClosed()
+            doc = self.target_document(target)
             if tool == "list_parameters":
                 return list_parameters(doc, arguments["offset"])
             if tool == "measure_distance":
@@ -159,7 +199,10 @@ class FusionAdapter:
     def wake(self, call, tool, target=None, arguments=None):
         # On Fusion 2706.1.17 for macOS this returns False even when notify runs.
         # The handler's completion is the authoritative result.
-        self.app.fireCustomEvent(self.event_id, json.dumps([call, tool, target, arguments or {}]))
+        payload = [call, tool, target, arguments or {}]
+        if tool in ("set_parameter", "resolve_parameter_warning"):
+            payload.append(self.client.session)
+        self.app.fireCustomEvent(self.event_id, json.dumps(payload))
 
     def stop(self):
         if self.client:

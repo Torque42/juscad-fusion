@@ -26,6 +26,24 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return response.json();
 }
 
+turns.addEventListener("click", async event => {
+  const button = (event.target as Element).closest<HTMLButtonElement>("button[data-decision]");
+  const id = button?.closest<HTMLElement>("article")?.dataset.run;
+  if (!button || !id || latest?.run_id !== id) return;
+  const choices = button.parentElement!.querySelectorAll("button");
+  choices.forEach(b => b.disabled = true);
+  const version = routeVersion;
+  try {
+    const path = button.dataset.decision === "cancel" ? "/cancel" :
+      "/calls/" + encodeURIComponent(button.dataset.call!) + "/decisions/" + button.dataset.decision;
+    await request("/runs/" + encodeURIComponent(id) + path, {method: "POST"});
+    if (version === routeVersion) error.textContent = "";
+  } catch (e) {
+    if (version === routeVersion) error.textContent = (e as Error).message;
+    choices.forEach(b => b.disabled = false);
+  }
+});
+
 function draftKey() { return "juscad.draft." + (chat ?? "new"); }
 function fit() {
   prompt.style.height = "auto";

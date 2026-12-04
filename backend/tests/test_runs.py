@@ -319,6 +319,68 @@ class RunTests(BackendServerCase):
                 return json.load(reply)["status"]
         return await asyncio.to_thread(post)
 
+    async def start_edit(self, ws, adapter):
+        _, submission = await self.submit(adapter, "change width to 4 mm")
+        run = submission["run_id"]
+        read = json.loads(await asyncio.wait_for(ws.recv(), 3))
+        self.assertEqual(read["tool"], "list_parameters")
+        before = {"expression": "10 mm", "value": 10, "unit": "mm"}
+        await self.send(ws, "tool_result", run_id=run, tool_call_id=read["tool_call_id"], result={
+            "document_name": "Gear", "parameters": [dict(before, name="width", owning_feature=None)], "next_offset": None})
+        edit = json.loads(await asyncio.wait_for(ws.recv(), 3))
+        self.assertEqual(edit["tool"], "set_parameter")
+        self.assertEqual(edit["target_document_id"], "a")
+        self.assertEqual(edit["arguments"], {"name": "width", "expression": "4 mm", "expected_expression": "10 mm"})
+        warning = {"status": "warning_pending", "before": before,
+                   "current": {"expression": "4 mm", "value": 4, "unit": "mm"},
+                   "issues": [{"index": 2, "severity": "warning", "feature": "Cut", "message": "No target body"}]}
+        return {"run_id": run, "tool_call_id": edit["tool_call_id"]}, warning
+
+    async def test_warning_cancel_before_reply_survives_disconnect_and_reports_manual_change(self):
+        ws, identity, adapter = await self.connect_design()
+        ids, warning = await self.start_edit(ws, adapter)
+        run = ids["run_id"]
+        self.assertEqual(await self.cancel(run), "canceling")
+        await self.send(ws, "tool_result", **ids, result=warning)
+        self.assertEqual(json.loads(await asyncio.wait_for(ws.recv(), 3))["decision"], "cancel")
+        await ws.close()
+        ws = await self.websocket()
+        await self.send(ws, "reconnect", **identity)
+        await ws.recv()
+        await self.snapshot(ws, "b")
+        self.assertEqual(json.loads(await asyncio.wait_for(ws.recv(), 3))["type"], "get_tool_status")
+        await self.send(ws, "tool_result", **ids, result=warning)
+        self.assertEqual(json.loads(await asyncio.wait_for(ws.recv(), 3))["decision"], "cancel")
+        await self.send(ws, "tool_result", **ids, result={"status":"parameter_changed", "before":warning["before"],
+                                                        "current_expression":"12 mm","expected_expression":"4 mm"})
+        state = await self.state(run, "canceled")
+        self.assertIn("12 mm", state["error"])
+        self.assertIsNone(state["answer"])
+        self.assertEqual(state["tool_calls"][-1]["decision"], "cancel")
+
+    async def test_keep_is_exclusive_and_cannot_be_applied_to_another_run(self):
+        ws, _, adapter = await self.connect_design()
+        ids, warning = await self.start_edit(ws, adapter)
+        await self.send(ws, "tool_result", **ids, result=warning)
+        async with asyncio.timeout(4):
+            while not (await self.get("/runs/"+ids["run_id"]))["tool_calls"][-1]["warning"]:
+                await asyncio.sleep(.01)
+        def choose(run, choice):
+            req = Request(f"http://{self.address}/runs/{run}/calls/{ids['tool_call_id']}/decisions/{choice}", method="POST")
+            try:
+                with urlopen(req, timeout=2) as response:
+                    return response.status
+            except HTTPError as exc:
+                return exc.code
+        self.assertEqual(await asyncio.to_thread(choose, "other", "keep"), 409)
+        self.assertEqual(await asyncio.to_thread(choose, ids["run_id"], "keep"), 200)
+        self.assertEqual(await asyncio.to_thread(choose, ids["run_id"], "restore"), 409)
+        self.assertEqual(json.loads(await asyncio.wait_for(ws.recv(), 3))["decision"], "keep")
+        await self.send(ws, "tool_result", **ids, result={**warning, "status":"kept"})
+        final = await self.state(ids["run_id"], "completed")
+        self.assertEqual(final["answer"], "The width is 4 mm.")
+        self.assertNotIn("target_document_id", final["tool_calls"][-1]["arguments"])
+
     async def test_cancel_after_receipt_survives_disconnect(self):
         ws, identity, adapter = await self.connect_design()
         _, reply = await self.submit(adapter)

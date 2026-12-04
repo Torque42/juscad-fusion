@@ -21,7 +21,7 @@ def reply(answer):
 
 @app.post("/v1/responses")
 async def respond(body: dict):
-    assert {t["name"] for t in body["tools"]} == {"list_open_documents", "get_active_document_name", "get_design_summary", "get_selection", "inspect_entity", "measure_distance", "list_parameters", "get_fusion_expression_reference"}
+    assert {t["name"] for t in body["tools"]} == {"list_open_documents", "get_active_document_name", "get_design_summary", "get_selection", "inspect_entity", "measure_distance", "list_parameters", "get_fusion_expression_reference", "set_parameter"}
     inputs = body["input"]
     prompt = next(item["content"] for item in reversed(inputs) if item.get("role") == "user")
     last = inputs[-1]
@@ -51,11 +51,18 @@ async def respond(body: dict):
             assert "if(plate_width < 100 mm; 4; 6)" in result["reference"]
             output = reply("Use a semicolon between function arguments.")
         elif inputs[-2]["name"] == "list_parameters":
-            if result["next_offset"] is None:
+            if prompt == "change width to 4 mm":
+                args = json.loads(inputs[-2]["arguments"])
+                row = result["parameters"][0]
+                output = call("set_parameter", target_document_id=args["target_document_id"], name=row["name"],
+                              expected_expression=row["expression"], expression="4 mm")
+            elif result["next_offset"] is None:
                 output = reply(result["document_name"] + ": parameter list complete.")
             else:
                 args = json.loads(inputs[-2]["arguments"])
                 output = call("list_parameters", target_document_id=args["target_document_id"], offset=result["next_offset"])
+        elif inputs[-2]["name"] == "set_parameter":
+            output = reply("The width is " + result["current"]["expression"] + ".")
         elif inputs[-2]["name"] == "measure_distance":
             output = reply(f'Minimum distance: {result["distance"]:g} {result["unit"]}.')
         elif inputs[-2]["name"] == "inspect_entity":
@@ -71,7 +78,7 @@ async def respond(body: dict):
             output = reply(f"The active design is {name}." if name is not None else "No design is active.")
     elif prompt == "look up conditional expression syntax":
         output = call("get_fusion_expression_reference")
-    elif prompt == "list the design parameters":
+    elif prompt in ("list the design parameters", "change width to 4 mm"):
         start = json.loads(inputs[-2]["content"])
         output = call("list_parameters", target_document_id=start["starting_document_id"], offset=0)
     elif prompt == "repeat previous response":

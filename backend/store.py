@@ -45,6 +45,8 @@ CREATE TABLE IF NOT EXISTS tool_calls (
     created_at timestamptz NOT NULL DEFAULT now(),
     updated_at timestamptz NOT NULL DEFAULT now()
 );
+ALTER TABLE tool_calls ADD COLUMN IF NOT EXISTS warning jsonb;
+ALTER TABLE tool_calls ADD COLUMN IF NOT EXISTS decision text;
 CREATE INDEX IF NOT EXISTS calls_by_run ON tool_calls(run_id, created_at);
 """
 
@@ -106,7 +108,10 @@ class RunStore:
                         WHERE status IN ('dispatched','received')
                     """)
                     await owner.execute("""
-                        UPDATE runs SET status='interrupted', error='backend_restarted', updated_at=now()
+                        UPDATE runs r SET status='interrupted', error=COALESCE((
+                            SELECT 'Backend restarted during an edit to ' || (arguments->>'name') || '. Inspect the target design before retrying.'
+                            FROM tool_calls WHERE run_id=r.run_id AND name='set_parameter' AND status='unknown'
+                            LIMIT 1), 'backend_restarted'), updated_at=now()
                         WHERE status IN ('running','waiting_for_fusion')
                     """)
                 yield cls(pool)
@@ -136,8 +141,41 @@ class RunStore:
                 UPDATE tool_calls SET status='failed', error='canceled_before_dispatch', updated_at=now()
                 WHERE run_id=$1 AND status='pending'
             """, run)
+            await conn.execute("""
+                UPDATE tool_calls SET decision='cancel' WHERE run_id=$1 AND warning IS NOT NULL
+                AND decision IS NULL AND status IN ('received','dispatched','unknown')
+            """, run)
         self.notify(run)
         return "canceling" if dispatched else "canceled"
+
+    async def record_warning(self, run, call, warning, *, retry):
+        async with self.pool.acquire() as conn, conn.transaction():
+            canceled = await conn.fetchval("SELECT cancel_requested FROM runs WHERE run_id=$1 FOR UPDATE", run)
+            await conn.execute("""
+                UPDATE tool_calls SET status='received', warning=$2, updated_at=now(),
+                    decision=CASE WHEN $3 THEN NULL WHEN $4 AND warning IS NULL THEN COALESCE(decision,'cancel') ELSE decision END
+                WHERE tool_call_id=$1
+            """, call, warning, retry, canceled)
+        self.notify(run)
+
+    async def choose_warning(self, run, call, decision):
+        async with self.pool.acquire() as conn, conn.transaction():
+            available = await conn.fetchval("""
+                SELECT NOT cancel_requested AND status IN ('running','waiting_for_fusion')
+                FROM runs WHERE run_id=$1 FOR UPDATE
+            """, run)
+            if not available:
+                return False
+            accepted = await conn.fetchval("""
+                UPDATE tool_calls SET decision=$3, updated_at=now() WHERE run_id=$1 AND tool_call_id=$2
+                AND warning IS NOT NULL AND status IN ('received','unknown')
+                AND (decision IS NULL OR decision=$3) RETURNING true
+            """, run, call, decision)
+        self.notify(run)
+        return bool(accepted)
+
+    async def warning_decision(self, call):
+        return await self.pool.fetchval("SELECT decision FROM tool_calls WHERE tool_call_id=$1", call)
 
     async def dispatch(self, run, call):
         # The same row lock orders Cancel against permission to send the CAD command.
@@ -178,6 +216,18 @@ class RunStore:
         """, uuid4().hex, run, name, args)
         self.notify(run)
         return call
+
+    async def finish_edit(self, run, call, result, answer, error):
+        # Settle the reservation and its CAD outcome together, even if Stop is racing us.
+        async with self.pool.acquire() as conn, conn.transaction():
+            await conn.execute("""
+                UPDATE runs SET status=CASE WHEN cancel_requested THEN 'canceled' ELSE $2 END,
+                    answer=$3, error=$4, updated_at=now() WHERE run_id=$1
+            """, run, "failed" if error else "completed", answer, error)
+            await conn.execute("""
+                UPDATE tool_calls SET status=$2, result=$3, updated_at=now() WHERE tool_call_id=$1
+            """, call, "failed" if error else "completed", result)
+        self.notify(run)
 
     async def target_closed(self, run, call, name):
         async with self.pool.acquire() as conn, conn.transaction():
@@ -252,7 +302,7 @@ class RunStore:
             """, key)
             turns = {row["run_id"]: {**row, "tool_calls": []} for row in rows}
             calls = await conn.fetch("""
-                SELECT run_id,tool_call_id,name,arguments,status,result,error,created_at,updated_at
+                SELECT run_id,tool_call_id,name,arguments,status,result,error,warning,decision,created_at,updated_at
                 FROM tool_calls WHERE run_id=ANY($1::text[]) ORDER BY created_at,tool_call_id
             """, list(turns))
             for call in calls:
@@ -273,7 +323,7 @@ class RunStore:
                     selection.pop("document_id")
                     for item in selection["items"]:
                         item.pop("ref")
-                if record["name"] == "list_parameters":
+                if record["name"] in ("list_parameters", "set_parameter"):
                     record["arguments"].pop("target_document_id", None)
                 if record["name"] == "get_design_summary":
                     record["arguments"] = {}

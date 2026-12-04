@@ -1,4 +1,4 @@
-"""Run the model loop and route read-only Fusion tools over the selected session."""
+"""Run the model loop and route Fusion tools over the selected session."""
 
 import asyncio
 import json
@@ -14,12 +14,15 @@ from .design_summary import valid_summary
 from .distance import DistanceResult
 from .documents import DocumentInventory
 from .inspection import returned_refs, valid_inspection
-from .parameters import ParameterPage
+from .parameters import EditResult, ParameterPage, edit_message
 from .selection import valid_selection
 from .tool_results import model_json
 
 log = logging.getLogger("uvicorn.error.juscad")
 TOOL_DESCRIPTIONS = {
+    "set_parameter": "Edit one numeric Fusion parameter. First read list_parameters on this turn. "
+                     "Use its exact design ID, parameter name and current expression as expected_expression. "
+                     "Supply the requested right-hand-side Fusion expression. A warning pauses for the engineer.",
     "get_fusion_expression_reference": "Look up numeric Fusion Design parameter expression syntax and unit rules, "
                                        "including functions and conditionals. Takes no arguments.",
     "list_parameters": "Read numeric user and model parameters of one open design, including expressions, "
@@ -43,6 +46,8 @@ REF_SCHEMA = {"type": "object", "properties": REF_PROPERTIES,
               "required": list(REF_PROPERTIES), "additionalProperties": False}
 REF_KEYS = {"inspect_entity": ("ref",), "measure_distance": ("first", "second")}
 PARAMETERS = {
+    "set_parameter": {key: {"type": "string", "minLength": 1}
+                      for key in ("target_document_id", "name", "expected_expression", "expression")},
     "list_parameters": {"target_document_id": {"type": "string"}, "offset": {"type": "integer", "minimum": 0}},
     "get_design_summary": {"target_document_id": {"type": "string"}},
     **{tool: {key: REF_SCHEMA for key in keys} for tool, keys in REF_KEYS.items()},
@@ -59,6 +64,12 @@ EXPRESSION_REFERENCE = (BACKEND_DIR / "references" / "fusion_design_expressions.
 
 
 def valid_result(tool, result, target=None):
+    if tool == "set_parameter":
+        try:
+            EditResult.model_validate(result)
+            return True
+        except ValidationError:
+            return False
     if tool == "inspect_entity":
         return valid_inspection(result, target)
     if tool == "get_selection":
@@ -111,12 +122,14 @@ async def execute(store, session, run, name, args, target_name=None):
         arguments = {"entity_token": args["ref"]["entity_token"]}
     else:
         target = args.get("target_document_id")
-        arguments = {"offset": args["offset"]} if name == "list_parameters" else {}
+        arguments = {key: value for key, value in args.items() if key != "target_document_id"}
     pending = PendingCall(run, call)
     session.pending = pending
     ids = {"v": 1, "run_id": run, "tool_call_id": call}
     last_socket = None
     waiting = False
+    warning_ready = False
+    decision_sent = False
     try:
         while True:
             socket = session.socket if session.snapshot is not None else None
@@ -136,6 +149,7 @@ async def execute(store, session, run, name, args, target_name=None):
                     if target is not None:
                         command["target_document_id"] = target
                 else:
+                    warning_ready = False
                     command = {"type": "get_tool_status"}
                 last_socket = socket
                 try:
@@ -144,6 +158,17 @@ async def execute(store, session, run, name, args, target_name=None):
                     if session.socket is socket:
                         session.socket = None
                     continue
+
+            if socket and warning_ready and not decision_sent:
+                decision = await store.warning_decision(call)
+                if decision:
+                    try:
+                        await socket.send_json({**ids, "type": "resolve_parameter_warning", "decision": decision})
+                        decision_sent = True
+                    except (OSError, WebSocketDisconnect, RuntimeError):
+                        if session.socket is socket:
+                            session.socket = None
+                        continue
 
             message = await pending.events.get()
             if message is None:
@@ -158,6 +183,18 @@ async def execute(store, session, run, name, args, target_name=None):
             if kind == "tool_result" and "result" in message:
                 result = message["result"]
                 if valid_result(name, result, target):
+                    if name == "set_parameter" and result["status"] == "warning_pending":
+                        warning = {**result, "document_name": target_name}
+                        blocked = result.get("reason") in ("fusion_command_active", "fusion_event_unavailable")
+                        await store.record_warning(run, call, warning, retry=blocked and decision_sent)
+                        # On reconnection a pending reply means Fusion still needs the decision.
+                        decision_sent = decision_sent and warning_ready and not blocked
+                        warning_ready = True
+                        continue
+                    if name == "set_parameter" and result["status"] not in ("applied", "kept"):
+                        answer, error = edit_message(result, args["name"], target_name)
+                        await store.finish_edit(run, call, result, answer, error)
+                        return None
                     await store.call_state(call, "completed", result=result)
                     return result
                 error = "invalid_tool_result"
@@ -180,6 +217,7 @@ async def run_agent(store, client, model, session, run, prompt, starting_documen
     try:
         known_documents = {}
         known_refs = set()
+        parameter_reads = {}
         if starting_document is not None:
             doc_id, doc_name = starting_document
             known_documents[doc_id] = doc_name
@@ -223,6 +261,12 @@ async def run_agent(store, client, model, session, run, prompt, starting_documen
                     if target is not None and ref["document_id"] != target:
                         raise RunError("measurement_different_documents")
                     target = ref["document_id"]
+            elif proposed.name == "set_parameter":
+                if (not isinstance(args, dict) or set(args) != set(PARAMETERS["set_parameter"])
+                        or not all(isinstance(v, str) and v.strip() for v in args.values())
+                        or parameter_reads.get((args["target_document_id"], args["name"])) != args["expected_expression"]):
+                    raise RunError("parameter_requires_fresh_read")
+                target = args["target_document_id"]
             elif proposed.name in ("get_design_summary", "list_parameters"):
                 if (not isinstance(args, dict) or set(args) != set(PARAMETERS[proposed.name])
                         or (proposed.name == "list_parameters" and
@@ -235,8 +279,14 @@ async def run_agent(store, client, model, session, run, prompt, starting_documen
                 raise RunError("invalid_model_tool_call")
             result = await execute(store, session, run, proposed.name, args,
                                    known_documents.get(target))
-            if result is None:  # Target closure already canceled the run atomically.
+            if result is None:  # The store already finalized this run.
                 return
+            if proposed.name == "list_parameters":
+                if args["offset"] == 0:
+                    parameter_reads = {k: v for k, v in parameter_reads.items() if k[0] != target}
+                parameter_reads.update({(target, row["name"]): row["expression"] for row in result["parameters"]})
+            if proposed.name == "set_parameter":
+                parameter_reads.clear()
             if proposed.name == "list_open_documents":
                 known_documents.update((doc["document_id"], doc["name"]) for doc in result["documents"])
             elif proposed.name == "get_selection" and result["document_id"] is not None:

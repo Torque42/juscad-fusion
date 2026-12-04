@@ -1,9 +1,16 @@
 import MarkdownIt from "markdown-it";
 
+type Reading = {expression: string; value: number; unit: string | null};
+type EditWarning = {
+  document_name: string; before: Reading; current: Reading; issues: {feature: string; message: string}[];
+  reason?: string; command_id?: string;
+};
+type ToolCall = {tool_call_id: string; name: string; status: string; arguments: {name?: string};
+  result: unknown; error: string | null; warning?: EditWarning | null; decision?: string | null};
 export type Turn = {
   run_id: string; conversation_id: string; adapter_session_id: string; prompt: string;
   status: string; answer: string | null; error: string | null;
-  tool_calls: {name: string; status: string; result: unknown; error: string | null}[];
+  tool_calls: ToolCall[];
 };
 export function active(turn?: Turn) {
   return !!turn && ["running", "waiting_for_fusion", "canceling"].includes(turn.status);
@@ -19,6 +26,32 @@ function node(tag: string, cls: string, text: string) {
   el.className = cls;
   el.textContent = text;
   return el;
+}
+function warningCard(turn: Turn, call: ToolCall, warning: EditWarning) {
+  const card = node("section", "edit-warning", "");
+  card.setAttribute("aria-label", "Parameter edit warning");
+  card.append(node("strong", "", `${call.arguments.name} · ${warning.document_name}`));
+  const display = (r: Reading) => r.expression + " (" + r.value + (r.unit ? " " + r.unit : "") + ")";
+  card.append(node("p", "", `Applied ${display(warning.current)}. Previous expression: ${display(warning.before)}.`));
+  for (const issue of warning.issues) card.append(node("p", "", issue.feature + " — " + issue.message));
+  if (warning.reason === "fusion_command_active")
+    card.append(node("p", "", `Finish the active Fusion command (${warning.command_id}) and retry.`));
+  if (warning.reason === "fusion_event_unavailable")
+    card.append(node("p", "", "Fusion could not receive the decision. Retry when Fusion is ready."));
+  if (call.decision) {
+    card.append(node("p", "", call.decision === "keep" ? "Keeping the edit…" : "Restoring the previous expression…"));
+  } else {
+    const choices = turn.status === "canceling" ? [["cancel", "Retry restoration"]] :
+      [["keep", "Keep edit"], ["restore", "Restore previous expression"]];
+    for (const [choice, label] of choices) {
+      const button = node("button", "", label) as HTMLButtonElement;
+      button.type = "button";
+      button.dataset.decision = choice;
+      button.dataset.call = call.tool_call_id;
+      card.append(button);
+    }
+  }
+  return card;
 }
 export function renderTurn(turn: Turn, previous?: HTMLElement): HTMLElement {
   const article = document.createElement("article");
@@ -41,6 +74,8 @@ export function renderTurn(turn: Turn, previous?: HTMLElement): HTMLElement {
     }
     article.append(detail);
   }
+  const pending = turn.tool_calls.find(c => c.warning && ["dispatched", "received", "unknown"].includes(c.status));
+  if (pending?.warning && active(turn)) article.append(warningCard(turn, pending, pending.warning));
   if (turn.answer) {
     const answer = node("div", "response", "");
     answer.innerHTML = markdown.render(turn.answer);
@@ -51,9 +86,9 @@ export function renderTurn(turn: Turn, previous?: HTMLElement): HTMLElement {
     }
     article.append(answer);
   }
-  if (turn.status !== "completed") {
+  if (turn.status !== "completed" && !(pending && turn.status === "running")) {
     const phase = turn.status === "running" && turn.tool_calls.some(c => ["dispatched","received"].includes(c.status))
-      ? "Reading from Fusion…" : phases[turn.status] ?? turn.status;
+      ? (turn.tool_calls.at(-1)?.name === "set_parameter" ? "Updating Fusion…" : "Reading from Fusion…") : phases[turn.status] ?? turn.status;
     const toolErrors: Record<string, string> = {
       measurement_different_documents: "Select two entities in the same Fusion design.",
       measurement_placement_required: "Select the specific component placement in the assembly and retry.",
@@ -64,7 +99,7 @@ export function renderTurn(turn: Turn, previous?: HTMLElement): HTMLElement {
       entity_ambiguous: "That reference now matches multiple entities. Select the intended one and retry.",
     };
     const message = toolErrors[turn.error ?? ""] ?? (turn.status === "canceled" && turn.error?.startsWith("Run canceled because ")
-      ? turn.error : phase + (turn.error ? " · " + turn.error.replaceAll("_", " ") : ""));
+      ? turn.error : phase + (turn.error ? " · " + (/^[a-z_]+$/.test(turn.error) ? turn.error.replaceAll("_", " ") : turn.error) : ""));
     const status = node("p", "phase", message);
     status.setAttribute("role", "status");
     article.append(status);
