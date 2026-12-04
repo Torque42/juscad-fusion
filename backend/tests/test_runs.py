@@ -166,6 +166,50 @@ class RunTests(BackendServerCase):
         self.assertEqual((call["name"], call["status"]), ("get_fusion_expression_reference", "completed"))
         self.assertEqual(record["answer"], "Use a semicolon between function arguments.")
 
+    async def dispatch_motion(self):
+        ws, identity, adapter = await self.connect_design()
+        _, reply = await self.submit(adapter, "sweep my slider")
+        cmd = json.loads(await asyncio.wait_for(ws.recv(), 5))
+        row = {"name": "Travel", "type": "slider", "source": "as_built", "assembly_path": "Carriage:2",
+               "occurrence_one": None, "occurrence_two": None, "locked": None, "suppressed": False,
+               "ref": {"document_id": "a", "entity_token": "placed-joint"},
+               "motion": {"unit": "mm", "value": 0}}
+        run = reply["run_id"]
+        await self.send(ws, "tool_result", run_id=run, tool_call_id=cmd["tool_call_id"],
+                        result={"document_name": "Gear", "total": 1, "next_offset": None, "joints": [row]})
+        cmd = json.loads(await asyncio.wait_for(ws.recv(), 5))
+        self.assertEqual((cmd["tool"], cmd["target_document_id"]), ("check_motion", "a"))
+        self.assertEqual(cmd["arguments"], {"entity_token": "placed-joint", "assembly_path": "Carriage:2",
+                                           "start": 0, "end": 10, "step": 5, "unit": "mm"})
+        return ws, identity, {"run_id": run, "tool_call_id": cmd["tool_call_id"]}
+
+    async def test_motion_receipt_reconnect_only_queries_status(self):
+        ws, identity, ids = await self.dispatch_motion()
+        await self.send(ws, "tool_received", **ids)
+        await ws.close()
+        await self.state(ids["run_id"], "waiting_for_fusion")
+        ws = await self.websocket()
+        await self.send(ws, "reconnect", **identity)
+        await ws.recv()
+        await self.snapshot(ws, "a")
+        self.assertEqual(json.loads(await asyncio.wait_for(ws.recv(), 3)), {"v": 1, "type": "get_tool_status", **ids})
+        position = {"position": 0, "complete": True, "pairs": [], "omitted_pairs": 0, "issues": [], "omitted_issues": 0}
+        await self.send(ws, "tool_result", **ids, result={"unit": "mm", "baseline": position, "requested_count": 3,
+                        "samples": [position | {"position": v} for v in (0, 5, 10)],
+                        "failed_position": None, "error": None, "restored": True})
+        record = await self.state(ids["run_id"], "completed")
+        self.assertEqual(record["answer"], "Checked 3 positions; restored.")
+        self.assertNotIn("placed-joint", json.dumps(record))
+
+    async def test_motion_unverified_restoration_ends_run(self):
+        ws, _, ids = await self.dispatch_motion()
+        position = {"position": 0, "complete": True, "pairs": [], "omitted_pairs": 0, "issues": [], "omitted_issues": 0}
+        await self.send(ws, "tool_result", **ids, result={"unit":"mm", "baseline":position, "samples":[],
+                        "requested_count":3, "restored":False, "error":"solver failed", "failed_position":0})
+        record = await self.state(ids["run_id"], "failed")
+        self.assertIn("Inspect the assembly position", record["error"])
+        self.assertEqual(len(record["tool_calls"]), 2)
+
     async def test_joint_pages_keep_target_and_preserve_one_sided_limits(self):
         ws, _, adapter = await self.connect_design()
         _, turn = await self.submit(adapter, "list assembly joints")

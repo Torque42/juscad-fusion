@@ -16,6 +16,7 @@ from .distance import measure_distance
 from .interference import check_interference
 from .inspection import InspectionError, inspect_entity
 from .parameter_edits import start_edit
+from .motion import check_motion
 from .joints import list_joints
 from .parameters import list_parameters
 from .selection import read_selection
@@ -65,7 +66,7 @@ class Execute(adsk.core.CustomEventHandler):
             return
         call, tool, target, arguments, *session = json.loads(args.additionalInfo)
         try:
-            if tool in ("set_parameter", "resolve_parameter_warning"):
+            if tool in ("set_parameter", "check_motion", "resolve_parameter_warning"):
                 value = owner.edit_tool(session[0], call, tool, target, arguments)
             else:
                 value = owner.read_tool(tool, target, arguments)
@@ -141,10 +142,16 @@ class FusionAdapter:
         if self.pending_edit:
             _, pending_target, _ = self.pending_edit
             if any(key == pending_target for _, key in self.open_documents):
+                if tool == "check_motion":
+                    raise InspectionError("Sweep did not start: a parameter edit is awaiting a decision")
                 return {"status": "rejected", "reason": "edit_waiting_for_decision"}
             self.pending_edit = None
         if command != "SelectCommand":
+            if tool == "check_motion":
+                raise InspectionError(f"Sweep did not start: finish Fusion command {command}")
             return {"status": "rejected", "reason": "fusion_command_active", "command_id": command}
+        if tool == "check_motion":
+            return check_motion(doc, arguments)
         result, edit = start_edit(doc, arguments)
         if edit is not None:
             self.pending_edit = (call, target, edit)
@@ -173,7 +180,7 @@ class FusionAdapter:
             if tool == "check_interference":
                 return check_interference(doc, arguments["tokens"])
             if tool == "list_joints":
-                return list_joints(doc, arguments["offset"])
+                return list_joints(doc, arguments["offset"], target)
             if tool == "list_parameters":
                 return list_parameters(doc, arguments["offset"])
             if tool == "measure_distance":
@@ -206,7 +213,7 @@ class FusionAdapter:
         # On Fusion 2706.1.17 for macOS this returns False even when notify runs.
         # The handler's completion is the authoritative result.
         payload = [call, tool, target, arguments or {}]
-        if tool in ("set_parameter", "resolve_parameter_warning"):
+        if tool in ("set_parameter", "check_motion", "resolve_parameter_warning"):
             payload.append(self.client.session)
         self.app.fireCustomEvent(self.event_id, json.dumps(payload))
 

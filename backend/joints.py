@@ -3,7 +3,7 @@
 from typing import Literal
 from pydantic import Field, FiniteFloat, model_validator
 
-from .tool_results import ToolResultField, fits_result_budget
+from .tool_results import EntityRef, ToolResultField, fits_result_budget
 
 
 class JointMotion(ToolResultField):
@@ -14,6 +14,7 @@ class JointMotion(ToolResultField):
 
 
 class Joint(ToolResultField):
+    ref: EntityRef | None = None
     name: str | None
     source: Literal["standard", "as_built"]
     type: Literal["rigid", "revolute", "slider", "cylindrical", "pin_slot", "planar", "ball", "unknown"]

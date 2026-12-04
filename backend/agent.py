@@ -14,14 +14,20 @@ from .design_summary import valid_summary
 from .distance import DistanceResult
 from .interference import InterferenceResult
 from .joints import JointPage
+from .motion import MotionResult
 from .documents import DocumentInventory
 from .inspection import returned_refs, valid_inspection
 from .parameters import EditResult, ParameterPage, edit_message
 from .selection import valid_selection
-from .tool_results import model_json
+from .tool_results import fits_result_budget, model_json
 
 log = logging.getLogger("uvicorn.error.juscad")
 TOOL_DESCRIPTIONS = {
+    "check_motion": "Run one sampled interference sweep on a hinge (deg) or slider (mm). Use the exact ref and "
+                    "assembly_path from a fresh list_joints row. Give start, end and a positive step. Includes "
+                    "both ends, up to 101 samples. Compare visible-solid overlaps at each achieved position with "
+                    "the baseline. Report sampling interval, incomplete checks, omitted pairs and any unreached "
+                    "position. Never infer continuous clearance or attribute pre-existing overlaps to the joint.",
     "list_joints": "List standard and as-built joints across the target assembly, including nested placements. "
                    "Read endpoint paths, joint type, lock and suppression, and hinge/slider positions and limits. "
                    "An absent motion bound is disabled. A null field is unavailable. This inventory excludes rigid "
@@ -58,6 +64,9 @@ REF_SCHEMA = {"type": "object", "properties": REF_PROPERTIES,
               "required": list(REF_PROPERTIES), "additionalProperties": False}
 REF_KEYS = {"inspect_entity": ("ref",), "measure_distance": ("first", "second")}
 PARAMETERS = {
+    "check_motion": {"ref": REF_SCHEMA, "assembly_path": {"type": ["string", "null"]},
+                     "unit": {"type": "string", "enum": ["deg", "mm"]},
+                     **{key: {"type": "number"} for key in ("start", "end", "step")}},
     "check_interference": {"target_document_id": {"type": "string"}, "targets": {"type": "array", "items": REF_SCHEMA}},
     "read_chat_turn": {"turn": {"type": "integer", "minimum": 1}, "offset": {"type": "integer", "minimum": 0}},
     "set_parameter": {key: {"type": "string", "minLength": 1}
@@ -78,7 +87,15 @@ INSTRUCTIONS = (BACKEND_DIR / "prompts" / "system.md").read_text(encoding="utf-8
 EXPRESSION_REFERENCE = (BACKEND_DIR / "references" / "fusion_design_expressions.md").read_text(encoding="utf-8")
 
 
-def valid_result(tool, result, target=None):
+def valid_result(tool, result, target=None, args=None):
+    if tool == "check_motion":
+        try:
+            if not fits_result_budget(result):
+                return False
+            sweep = MotionResult.model_validate(result)
+            return args is None or sweep.matches_request(args)
+        except (ValueError, TypeError, RecursionError):
+            return False
     if tool == "check_interference":
         try:
             InterferenceResult.model_validate(result)
@@ -100,8 +117,8 @@ def valid_result(tool, result, target=None):
     if tool in ("measure_distance", "list_parameters", "list_joints"):
         try:
             schema = {"measure_distance": DistanceResult, "list_parameters": ParameterPage, "list_joints": JointPage}[tool]
-            schema.model_validate(result)
-            return True
+            parsed = schema.model_validate(result)
+            return tool != "list_joints" or all(not j.ref or j.ref.document_id == target for j in parsed.joints)
         except ValidationError:
             return False
     if tool == "list_open_documents":
@@ -128,7 +145,7 @@ class ToolError(Exception):
             self.output["result"] = result
 
 
-def validate_call(name, args, documents, refs, parameters):
+def validate_call(name, args, documents, refs, parameters, joints=None):
     def reject(reason):
         raise ToolError(reason, "rejected_before_execution")
 
@@ -151,6 +168,18 @@ def validate_call(name, args, documents, refs, parameters):
             reject("The parameter name and both expressions must be nonempty strings.")
         if parameters.get((target, args["name"])) != args["expected_expression"]:
             reject("Read list_parameters this turn and use the exact name and current expression.")
+    if name == "check_motion":
+        ref = args["ref"]
+        if (not isinstance(ref, dict) or set(ref) != set(REF_PROPERTIES)
+                or not all(isinstance(v, str) for v in ref.values())
+                or (args["assembly_path"] is not None and not isinstance(args["assembly_path"], str))
+                or args["unit"] not in ("deg", "mm")
+                or (ref["document_id"], ref["entity_token"], args["assembly_path"], args["unit"]) not in (joints or ())):
+            reject("Use the exact hinge or slider reference, placement path and unit from list_joints this turn.")
+        if (not all(type(args[k]) in (int, float) and abs(args[k]) <= 1.7976931348623157e308
+                    for k in ("start", "end", "step")) or args["step"] <= 0):
+            reject("Use finite endpoints and a positive step.")
+        target = ref["document_id"]
     if name == "check_interference":
         if not isinstance(args["targets"], list):
             reject("targets must be an array of current-turn body or occurrence references.")
@@ -196,7 +225,11 @@ async def execute(store, session, run, name, args, target_name=None, assistant_t
             raise ToolError(result["error"], "history_read_failed")
         await store.call_state(call, "completed", result=result)
         return result
-    if name == "check_interference":
+    if name == "check_motion":
+        target = args["ref"]["document_id"]
+        arguments = {key: value for key, value in args.items() if key != "ref"}
+        arguments["entity_token"] = args["ref"]["entity_token"]
+    elif name == "check_interference":
         target = args["target_document_id"]
         arguments = {"tokens": [ref["entity_token"] for ref in args["targets"]]}
     elif name == "measure_distance":
@@ -266,7 +299,12 @@ async def execute(store, session, run, name, args, target_name=None, assistant_t
                 error = "adapter_has_no_record"
             elif kind == "tool_result" and "result" in message:
                 result = message["result"]
-                if valid_result(name, result, target):
+                if valid_result(name, result, target, args):
+                    if name == "check_motion" and not result["restored"]:
+                        await store.finish_edit(run, call, result, None,
+                            f"Fusion could not verify restoration after the motion sweep in {target_name}. "
+                            "Inspect the assembly position before retrying.")
+                        return None
                     if name == "set_parameter" and result["status"] == "warning_pending":
                         warning = {**result, "document_name": target_name}
                         blocked = result.get("reason") in ("fusion_command_active", "fusion_event_unavailable")
@@ -297,6 +335,15 @@ async def execute(store, session, run, name, args, target_name=None, assistant_t
             if target is not None and kind == "tool_result" and error == "document_closed":
                 await store.target_closed(run, call, target_name)
                 return None
+            if name == "check_motion":
+                if ((kind == "tool_result" and (error.startswith("Sweep did not start:") or error == "fusion_event_unavailable"))
+                        or (kind == "error" and error in ("unknown_tool", "invalid_arguments"))):
+                    await store.call_state(call, "failed", error=error)
+                    raise ToolError(error, "not_started")
+                await store.finish_edit(run, call, {"status": "inspection_required", "reason": error}, None,
+                    f"Fusion could not confirm restoration after the motion sweep in {target_name} ({error}). "
+                    "Inspect the assembly position before retrying.", uncertain=True)
+                return None
             if name == "set_parameter":
                 message = f"Fusion could not confirm this edit ({error}). Inspect {args['name']} in {target_name} before retrying."
                 await store.finish_edit(run, call, {"status": "inspection_required", "reason": error},
@@ -314,6 +361,7 @@ async def run_agent(store, client, model, session, run, prompt, starting_documen
     try:
         known_documents = {}
         known_refs = set()
+        known_joints = set()
         parameter_reads = {}
         if starting_document is not None:
             doc_id, doc_name = starting_document
@@ -363,7 +411,7 @@ async def run_agent(store, client, model, session, run, prompt, starting_documen
                     args = json.loads(proposed.arguments)
                 except (ValueError, RecursionError):
                     raise ToolError("Arguments must be a valid JSON object.", "rejected_before_execution")
-                target = validate_call(proposed.name, args, known_documents, known_refs, parameter_reads)
+                target = validate_call(proposed.name, args, known_documents, known_refs, parameter_reads, known_joints)
                 result = await execute(store, session, run, proposed.name, args, known_documents.get(target),
                                        response.output_text or None)
             except ToolError as exc:
@@ -381,6 +429,12 @@ async def run_agent(store, client, model, session, run, prompt, starting_documen
                 continue
             if result is None:  # The store already finalized this run.
                 return
+            if proposed.name == "list_joints":
+                if args["offset"] == 0:
+                    known_joints = {j for j in known_joints if j[0] != target}
+                for joint in result["joints"]:
+                    if joint.get("ref") and joint.get("motion"):
+                        known_joints.add((target, joint["ref"]["entity_token"], joint["assembly_path"], joint["motion"]["unit"]))
             if proposed.name == "list_parameters":
                 if args["offset"] == 0:
                     parameter_reads = {k: v for k, v in parameter_reads.items() if k[0] != target}

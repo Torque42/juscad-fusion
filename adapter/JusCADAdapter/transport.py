@@ -20,8 +20,8 @@ finally:
 
 LOG = logging.getLogger(__name__)
 VERSION = 1
-TOOLS = ("get_active_document_name", "list_open_documents", "get_design_summary", "get_selection", "inspect_entity", "measure_distance", "list_parameters", "set_parameter", "list_joints", "check_interference")
-TARGETED_TOOLS = {"get_design_summary", "inspect_entity", "measure_distance", "list_parameters", "set_parameter", "list_joints", "check_interference"}
+TOOLS = ("get_active_document_name", "list_open_documents", "get_design_summary", "get_selection", "inspect_entity", "measure_distance", "list_parameters", "set_parameter", "list_joints", "check_motion", "check_interference")
+TARGETED_TOOLS = {"get_design_summary", "inspect_entity", "measure_distance", "list_parameters", "set_parameter", "list_joints", "check_motion", "check_interference"}
 TOKEN_ARGUMENTS = {"inspect_entity": {"entity_token"}, "measure_distance": {"first_token", "second_token"}}
 
 
@@ -232,6 +232,13 @@ class Adapter:
                 isinstance(arguments, dict) and set(arguments) == TOKEN_ARGUMENTS[tool]
                 and all(isinstance(token, str) and token.strip() for token in arguments.values())):
             reject("invalid_arguments")
+        elif tool == "check_motion" and not (
+                isinstance(arguments, dict) and set(arguments) == {"entity_token", "assembly_path", "unit", "start", "end", "step"}
+                and isinstance(arguments["entity_token"], str) and arguments["entity_token"].strip()
+                and (arguments["assembly_path"] is None or isinstance(arguments["assembly_path"], str))
+                and arguments["unit"] in ("deg", "mm")
+                and all(type(arguments[k]) in (int, float) for k in ("start", "end", "step"))):
+            reject("invalid_arguments")
         elif tool == "check_interference" and not (
                 isinstance(arguments, dict) and set(arguments) == {"tokens"} and isinstance(arguments["tokens"], list)
                 and all(isinstance(token, str) and token.strip() for token in arguments["tokens"])):
@@ -244,7 +251,7 @@ class Adapter:
                 isinstance(arguments, dict) and set(arguments) == {"name", "expected_expression", "expression"}
                 and all(isinstance(value, str) and value.strip() for value in arguments.values())):
             reject("invalid_arguments")
-        elif tool not in ("list_parameters", "set_parameter", "list_joints", "check_interference") and tool not in TOKEN_ARGUMENTS and arguments != {}:
+        elif tool not in ("list_parameters", "set_parameter", "list_joints", "check_motion", "check_interference") and tool not in TOKEN_ARGUMENTS and arguments != {}:
             reject("invalid_arguments")
         elif tool in TARGETED_TOOLS and not (isinstance(target, str) and target.strip()):
             reject("invalid_arguments")

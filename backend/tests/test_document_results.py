@@ -67,6 +67,15 @@ class DocumentResultTests(unittest.TestCase):
                        {"label": "齒" * 12000}):
             self.assertFalse(valid_result("inspect_entity", result | change, "a"))
 
+    def test_motion_evidence_must_match_the_requested_range(self):
+        pos = {"position": 0, "complete": True, "pairs": [], "omitted_pairs": 0, "issues": [], "omitted_issues": 0}
+        args = {"unit": "mm", "start": 10, "end": 0, "step": 6}
+        result = {"unit": "mm", "baseline": pos, "samples": [pos | {"position": v} for v in (10, 4, 0)],
+                  "requested_count": 3, "restored": True, "error": None, "failed_position": None}
+        self.assertTrue(valid_result("check_motion", result, args=args))
+        for change in ({"unit": "deg"}, {"samples": [pos] * 3}, {"requested_count": 2}):
+            self.assertFalse(valid_result("check_motion", result | change, args=args))
+
     def test_joints_reject_inconsistent_units_nonfinite_motion_and_invalid_paging(self):
         motion = {"unit": "deg", "value": 45, "maximum": None}
         row = {"name": "Axis", "source": "standard", "type": "revolute", "assembly_path": None,

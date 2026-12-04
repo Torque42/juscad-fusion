@@ -3,6 +3,7 @@
 import math
 
 from .inspection import READ_ERRORS
+from .selection import optional_text
 from .result_budget import MAX_BYTES, json_size
 
 
@@ -77,7 +78,7 @@ def joint_row(joint, source):
     return row
 
 
-def list_joints(doc, offset):
+def list_joints(doc, offset, document_id=None):
     root = doc.design.rootComponent
     standard, as_built = root.allJoints, root.allAsBuiltJoints
     total = len(standard) + len(as_built)
@@ -89,9 +90,14 @@ def list_joints(doc, offset):
             result["next_offset"] = index
             break
         if index < len(standard):
-            row = joint_row(standard[index], "standard")
+            joint = standard[index]
+            row = joint_row(joint, "standard")
         else:
-            row = joint_row(as_built[index - len(standard)], "as_built")
+            joint = as_built[index - len(standard)]
+            row = joint_row(joint, "as_built")
+        if document_id:
+            token = optional_text(joint, "entityToken")
+            row["ref"] = {"document_id": document_id, "entity_token": token} if token else None
         size += json_size(row) + 1
         if size > MAX_BYTES:
             if not result["joints"]:

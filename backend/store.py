@@ -112,9 +112,10 @@ class RunStore:
                     """)
                     await owner.execute("""
                         UPDATE runs r SET status='interrupted', error=COALESCE((
-                            SELECT 'Backend restarted during an edit to ' || (arguments->>'name') ||
+                            SELECT CASE WHEN name='check_motion' THEN 'Backend restarted during a motion sweep'
+                                        ELSE 'Backend restarted during an edit to ' || (arguments->>'name') END ||
                                    COALESCE(' in ' || document_name, '') || '. Inspect the design before retrying.'
-                            FROM tool_calls WHERE run_id=r.run_id AND name='set_parameter' AND status='unknown'
+                            FROM tool_calls WHERE run_id=r.run_id AND name IN ('set_parameter','check_motion') AND status='unknown'
                             LIMIT 1), 'backend_restarted'), updated_at=now()
                         WHERE status IN ('running','waiting_for_fusion')
                     """)
@@ -394,6 +395,11 @@ class RunStore:
                     selection.pop("document_id")
                     for item in selection["items"]:
                         item.pop("ref")
+                if record["name"] == "check_motion":
+                    record["arguments"].pop("ref", None)
+                if record["name"] == "list_joints" and record["result"] is not None:
+                    for joint in record["result"]["joints"]:
+                        joint.pop("ref", None)
                 if record["name"] in ("list_parameters", "list_joints", "set_parameter"):
                     record["arguments"].pop("target_document_id", None)
                 if record["name"] == "get_design_summary":
