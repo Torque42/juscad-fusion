@@ -47,6 +47,9 @@ CREATE TABLE IF NOT EXISTS tool_calls (
 );
 ALTER TABLE tool_calls ADD COLUMN IF NOT EXISTS warning jsonb;
 ALTER TABLE tool_calls ADD COLUMN IF NOT EXISTS decision text;
+ALTER TABLE tool_calls ADD COLUMN IF NOT EXISTS assistant_text text;
+ALTER TABLE tool_calls ADD COLUMN IF NOT EXISTS document_name text;
+ALTER TABLE tool_calls ADD COLUMN IF NOT EXISTS events jsonb NOT NULL DEFAULT '[]';
 CREATE INDEX IF NOT EXISTS calls_by_run ON tool_calls(run_id, created_at);
 """
 
@@ -109,7 +112,8 @@ class RunStore:
                     """)
                     await owner.execute("""
                         UPDATE runs r SET status='interrupted', error=COALESCE((
-                            SELECT 'Backend restarted during an edit to ' || (arguments->>'name') || '. Inspect the target design before retrying.'
+                            SELECT 'Backend restarted during an edit to ' || (arguments->>'name') ||
+                                   COALESCE(' in ' || document_name, '') || '. Inspect the design before retrying.'
                             FROM tool_calls WHERE run_id=r.run_id AND name='set_parameter' AND status='unknown'
                             LIMIT 1), 'backend_restarted'), updated_at=now()
                         WHERE status IN ('running','waiting_for_fusion')
@@ -153,6 +157,8 @@ class RunStore:
             canceled = await conn.fetchval("SELECT cancel_requested FROM runs WHERE run_id=$1 FOR UPDATE", run)
             await conn.execute("""
                 UPDATE tool_calls SET status='received', warning=$2, updated_at=now(),
+                    events=CASE WHEN warning IS DISTINCT FROM $2 OR $3 THEN events || jsonb_build_array(
+                        jsonb_build_object('warning',$2::jsonb)) ELSE events END,
                     decision=CASE WHEN $3 THEN NULL WHEN $4 AND warning IS NULL THEN COALESCE(decision,'cancel') ELSE decision END
                 WHERE tool_call_id=$1
             """, call, warning, retry, canceled)
@@ -167,7 +173,9 @@ class RunStore:
             if not available:
                 return False
             accepted = await conn.fetchval("""
-                UPDATE tool_calls SET decision=$3, updated_at=now() WHERE run_id=$1 AND tool_call_id=$2
+                UPDATE tool_calls SET decision=$3, updated_at=now(),
+                events=CASE WHEN decision IS NULL THEN events || jsonb_build_array(jsonb_build_object('decision',$3::text))
+                       ELSE events END WHERE run_id=$1 AND tool_call_id=$2
                 AND warning IS NOT NULL AND status IN ('received','unknown')
                 AND (decision IS NULL OR decision=$3) RETURNING true
             """, run, call, decision)
@@ -208,16 +216,25 @@ class RunStore:
         """, run, status, answer, error)
         self.notify(run)
 
-    async def add_call(self, run, name, args):
+    async def add_call(self, run, name, args, assistant_text=None, document_name=None):
         call = await self.pool.fetchval("""
-            INSERT INTO tool_calls(tool_call_id, run_id, name, arguments, status)
-            SELECT $1,run_id,$3,$4,'pending' FROM runs WHERE run_id=$2 AND NOT cancel_requested
+            INSERT INTO tool_calls(tool_call_id, run_id, name, arguments, status, assistant_text, document_name)
+            SELECT $1,run_id,$3,$4,'pending',$5,$6 FROM runs WHERE run_id=$2 AND NOT cancel_requested
                 AND status IN ('running','waiting_for_fusion') FOR UPDATE RETURNING tool_call_id
-        """, uuid4().hex, run, name, args)
+        """, uuid4().hex, run, name, args, assistant_text, document_name)
         self.notify(run)
         return call
 
-    async def finish_edit(self, run, call, result, answer, error):
+    async def reject_call(self, run, name, raw, reason, assistant_text):
+        recorded = await self.pool.fetchval("""
+            INSERT INTO tool_calls(tool_call_id,run_id,name,arguments,status,error,assistant_text)
+            SELECT $1,run_id,$3,$4,'failed',$5,$6 FROM runs WHERE run_id=$2 AND NOT cancel_requested
+                AND status='running' FOR UPDATE RETURNING true
+        """, uuid4().hex, run, name, {"submitted_arguments": raw}, "Rejected before execution: " + reason, assistant_text)
+        self.notify(run)
+        return bool(recorded)
+
+    async def finish_edit(self, run, call, result, answer, error, *, uncertain=False):
         # Settle the reservation and its CAD outcome together, even if Stop is racing us.
         async with self.pool.acquire() as conn, conn.transaction():
             await conn.execute("""
@@ -226,7 +243,7 @@ class RunStore:
             """, run, "failed" if error else "completed", answer, error)
             await conn.execute("""
                 UPDATE tool_calls SET status=$2, result=$3, updated_at=now() WHERE tool_call_id=$1
-            """, call, "failed" if error else "completed", result)
+            """, call, "unknown" if uncertain else ("failed" if error else "completed"), result)
         self.notify(run)
 
     async def target_closed(self, run, call, name):
@@ -263,24 +280,74 @@ class RunStore:
             SELECT EXISTS (SELECT FROM runs WHERE run_id=$1 AND conversation_id=$1)
         """, conversation)
 
+    async def _history_rows(self, run, *, turn=None):
+        # Number turns within this chat only. Fetch call payloads only for the selected turns.
+        return await self.pool.fetch("""
+            WITH numbered AS (
+                SELECT r.*, row_number() OVER (ORDER BY r.created_at,r.run_id) AS turn
+                FROM runs r JOIN runs current ON current.conversation_id=r.conversation_id
+                WHERE current.run_id=$1 AND (r.created_at,r.run_id)<(current.created_at,current.run_id)
+            ), selected AS (
+                SELECT * FROM numbered WHERE $2::bigint IS NULL OR turn=$2 ORDER BY turn DESC LIMIT 32
+            )
+            SELECT turn,prompt,answer,status,error,starting_document_id,
+                COALESCE((SELECT jsonb_agg(jsonb_build_object(
+                    'assistant_text',assistant_text,'document_name',document_name,'name',name,'arguments',arguments,'status',status,'result',result,
+                    'error',error,'warning',warning,'decision',decision,'events',events
+                ) ORDER BY created_at,tool_call_id) FROM tool_calls WHERE run_id=s.run_id),'[]') AS calls
+            FROM selected s ORDER BY turn DESC
+        """, run, turn)
+
+    async def history_page(self, run, turn, offset):
+        rows = await self._history_rows(run, turn=turn)
+        if not rows:
+            return {"error": "No such earlier turn in this chat."}
+        record = model_json(dict(rows[0]))
+        if offset >= len(record):
+            return {"error": "Offset is beyond the end of this turn."}
+        end = offset + 8000
+        return {"turn": turn, "offset": offset, "text": record[offset:end],
+                "next_offset": end if end < len(record) else None}
+
     async def history(self, run):
-        rows = await self.pool.fetch("""
-            SELECT prompt, answer FROM runs WHERE conversation_id=(
-                SELECT conversation_id FROM runs WHERE run_id=$1)
-            AND status='completed' AND run_id<>$1 ORDER BY created_at DESC,run_id DESC LIMIT 32
-        """, run)
+        rows = await self._history_rows(run)
         recent = []
         remaining = 64000
         for row in rows:
-            size = len(row["prompt"]) + len(row["answer"])
+            details = {"turn": row["turn"], "status": row["status"], "error": row["error"],
+                       "starting_document_id": row["starting_document_id"], "calls": row["calls"]}
+            prompt, answer = row["prompt"], row["answer"]
+            trace = model_json(details)
+            if len(trace) + len(prompt) + len(answer or "") > min(remaining, 24000):
+                # Preserve the outcome even when one geometry read dwarfs the conversation.
+                summaries = []
+                for call in row["calls"]:
+                    summary = {k: call[k] for k in ("name", "status", "document_name", "error", "decision")
+                               if call.get(k) is not None}
+                    if call["name"] == "set_parameter" and isinstance(call["result"], dict):
+                        summary["edit_outcome"] = call["result"].get("status")
+                        summary["parameter"] = call["arguments"].get("name")
+                    summaries.append(summary)
+                details["calls"] = summaries
+                details["compacted"] = True
+                trace = model_json(details)
+                prompt, answer = prompt[:2000], answer[:2000] if answer else answer
+            messages = [{"role": "user", "content": prompt},
+                        {"role": "assistant", "content": "Recorded turn: " + trace}]
+            if answer:
+                messages.append({"role": "assistant", "content": answer})
+            size = sum(len(m["content"]) for m in messages)
             if size > remaining:
                 break
-            recent.append(row)
             remaining -= size
+            recent.append(messages)
         messages = []
-        for row in reversed(recent):
-            messages.extend([{"role": "user", "content": row["prompt"]},
-                             {"role": "assistant", "content": row["answer"]}])
+        if rows:
+            messages.append({"role": "assistant", "content":
+                f"Chat archive contains turns 1 through {rows[0]['turn']}. "
+                "Use read_chat_turn for earlier or compacted details."})
+        for group in reversed(recent):
+            messages.extend(group)
         return messages
 
     async def get(self, run):
@@ -307,6 +374,10 @@ class RunStore:
             """, list(turns))
             for call in calls:
                 record = dict(call)
+                if "submitted_arguments" in record["arguments"]:
+                    record["arguments"] = {}
+                if record["name"] == "read_chat_turn" and record["result"] is not None:
+                    record["result"] = {k: v for k, v in record["result"].items() if k != "text"}
                 if record["name"] == "list_open_documents" and record["result"] is not None:
                     # The Pilot can distinguish the active row without receiving internal IDs.
                     inventory = record["result"]

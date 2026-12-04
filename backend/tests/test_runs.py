@@ -243,8 +243,8 @@ class RunTests(BackendServerCase):
         cmd = json.loads(await asyncio.wait_for(ws.recv(), 4))
         await self.send(ws, "tool_result", run_id=first["run_id"], tool_call_id=cmd["tool_call_id"],
                         result={"active_document_id": "closed", "documents": []})
-        failed = await self.state(first["run_id"], "failed")
-        self.assertEqual(failed["error"], "invalid_tool_result")
+        failed = await self.state(first["run_id"], "completed")
+        self.assertEqual(failed["answer"], "read_failed: invalid_tool_result")
         self.assertEqual(failed["tool_calls"][0]["status"], "failed")
         self.assertNotIn("active_run_id", (await self.get())[0])
 
@@ -284,9 +284,9 @@ class RunTests(BackendServerCase):
         ws, _, adapter = await self.connect_design()
         code, body = await self.submit(adapter, "request unknown tool")
         self.assertEqual(code, 202)
-        failed = await self.state(body["run_id"], "failed")
-        self.assertEqual(failed["error"], "invalid_model_tool_call")
-        self.assertEqual(failed["tool_calls"], [])
+        record = await self.state(body["run_id"], "completed")
+        self.assertIn("Unknown tool", record["answer"])
+        self.assertEqual(record["tool_calls"][0]["status"], "failed")
         code, body = await self.submit(adapter)
         self.assertEqual(code, 202)
         async with asyncio.timeout(5):
@@ -294,6 +294,45 @@ class RunTests(BackendServerCase):
         await self.send(ws, "tool_result", run_id=body["run_id"], tool_call_id=cmd["tool_call_id"],
                         result={"name": None})
         self.assertEqual((await self.state(body["run_id"], "completed"))["answer"], "No design is active.")
+
+    async def test_rejected_resize_reaches_model_and_next_turn(self):
+        ws, _, adapter = await self.connect_design()
+        _, first = await self.submit(adapter, "halve all dimensions")
+        read = json.loads(await asyncio.wait_for(ws.recv(), 3))
+        await self.send(ws, "tool_result", run_id=first["run_id"], tool_call_id=read["tool_call_id"],
+                        result={"document_name":"Gear","parameters":[],"next_offset":None})
+        finished = await self.state(first["run_id"], "completed")
+        self.assertIn("rejected_before_execution", finished["answer"])
+        self.assertEqual([c["status"] for c in finished["tool_calls"]], ["completed","failed"])
+        _, followup = await self.submit(adapter, "what happened?", first["conversation_id"])
+        self.assertIn("resize was rejected", (await self.state(followup["run_id"], "completed"))["answer"])
+        _, archived = await self.submit(adapter, "recall first prompt", first["conversation_id"])
+        self.assertEqual((await self.state(archived["run_id"], "completed"))["answer"], "halve all dimensions")
+
+    async def test_error_budget_leaves_room_to_explain(self):
+        _, _, adapter = await self.connect_design()
+        _, first = await self.submit(adapter, "repeated invalid call")
+        record = await self.state(first["run_id"], "completed")
+        self.assertEqual([c["name"] for c in record["tool_calls"]], ["unknown_tool"] * 3)
+
+    async def test_old_turns_survive_compaction_and_status_filtering(self):
+        store = self.app.state.store
+        first = await store.reserve("adapter", None, "failed resize")
+        await store.run_state(first, "failed", error="invalid_model_tool_call")
+        for i in range(33):
+            run = await store.reserve("adapter", None, f"prompt {i}", first)
+            await store.run_state(run, "interrupted", error="backend_restarted")
+        run = await store.reserve("adapter", None, "recent", first)
+        await store.run_state(run, "canceled", error="closed")
+        current = await store.reserve("adapter", None, "?", first)
+        messages = await store.history(current)
+        self.assertIn("turns 1 through 35", messages[0]["content"])
+        self.assertIn('"status":"canceled"', messages[-1]["content"])
+        self.assertIn('"status":"interrupted"', str(messages))
+        record = json.loads((await store.history_page(current, 1, 0))["text"])
+        self.assertEqual((record["prompt"],record["error"]), ("failed resize","invalid_model_tool_call"))
+        separate = await store.reserve("another", None, "other chat")
+        self.assertIn("error", await store.history_page(separate, 1, 0))
 
     async def test_provider_and_adapter_errors_release_reservation(self):
         ws, _, adapter = await self.connect_design()
@@ -308,8 +347,8 @@ class RunTests(BackendServerCase):
         await self.send(ws, "tool_result", run_id="unrelated", tool_call_id=cmd["tool_call_id"],
                         result={"name": "Incorrect"})
         await self.send(ws, "error", run_id=run, tool_call_id=cmd["tool_call_id"], code="unknown_tool")
-        failed = await self.state(run, "failed")
-        self.assertEqual(failed["error"], "unknown_tool")
+        failed = await self.state(run, "completed")
+        self.assertEqual(failed["answer"], "read_failed: unknown_tool")
         self.assertEqual(failed["tool_calls"][0]["status"], "failed")
 
     async def cancel(self, run):
@@ -357,6 +396,33 @@ class RunTests(BackendServerCase):
         self.assertIn("12 mm", state["error"])
         self.assertIsNone(state["answer"])
         self.assertEqual(state["tool_calls"][-1]["decision"], "cancel")
+
+    async def test_unknown_write_after_reconnect_is_never_redispatched(self):
+        ws, identity, adapter = await self.connect_design()
+        ids, _ = await self.start_edit(ws, adapter)
+        await self.send(ws, "tool_received", **ids)
+        await ws.close()
+        await self.state(ids["run_id"], "waiting_for_fusion")
+        ws = await self.websocket()
+        await self.send(ws, "reconnect", **identity)
+        await ws.recv()
+        await self.snapshot(ws, "a")
+        query = json.loads(await asyncio.wait_for(ws.recv(), 3))
+        self.assertEqual(query, {"v": 1, "type": "get_tool_status", **ids})
+        await self.send(ws, "tool_status", status="unknown", **ids)
+        state = await self.state(ids["run_id"], "failed")
+        self.assertIn("Inspect width", state["error"])
+        self.assertEqual([(c["name"], c["status"]) for c in state["tool_calls"]],
+                         [("list_parameters", "completed"), ("set_parameter", "unknown")])
+
+    async def test_verified_restoration_is_returned_to_model(self):
+        ws, _, adapter = await self.connect_design()
+        ids, warning = await self.start_edit(ws, adapter)
+        restored = dict(warning, status="restored", current=warning["before"], reason="rebuild_failed")
+        await self.send(ws, "tool_result", result=restored, **ids)
+        state = await self.state(ids["run_id"], "completed")
+        self.assertIn("restored:", state["answer"])
+        self.assertEqual(state["tool_calls"][-1]["result"], restored)
 
     async def test_keep_is_exclusive_and_cannot_be_applied_to_another_run(self):
         ws, _, adapter = await self.connect_design()
@@ -433,10 +499,9 @@ class RunTests(BackendServerCase):
         async with RunStore.open(self.url) as upgraded:
             self.assertEqual((await upgraded.get(run))["conversation_id"], run)
             followup = await upgraded.reserve("adapter", None, "Follow-up", run)
-            self.assertEqual(await upgraded.history(followup), [
-                {"role": "user", "content": "Old question"},
-                {"role": "assistant", "content": "Old answer"},
-            ])
+            history = await upgraded.history(followup)
+            self.assertIn({"role": "user", "content": "Old question"}, history)
+            self.assertEqual(history[-1], {"role": "assistant", "content": "Old answer"})
 
     async def test_restart_preserves_confirmed_results(self):
         store = self.app.state.store

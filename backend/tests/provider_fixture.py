@@ -21,14 +21,21 @@ def reply(answer):
 
 @app.post("/v1/responses")
 async def respond(body: dict):
-    assert {t["name"] for t in body["tools"]} == {"list_open_documents", "get_active_document_name", "get_design_summary", "get_selection", "inspect_entity", "measure_distance", "list_parameters", "get_fusion_expression_reference", "set_parameter"}
+    assert {t["name"] for t in body["tools"]} == {"read_chat_turn", "list_open_documents", "get_active_document_name", "get_design_summary", "get_selection", "inspect_entity", "measure_distance", "list_parameters", "get_fusion_expression_reference", "set_parameter"}
     inputs = body["input"]
     prompt = next(item["content"] for item in reversed(inputs) if item.get("role") == "user")
     last = inputs[-1]
     if last.get("type") == "function_call_output":
         assert last["call_id"] == inputs[-2]["call_id"]
         result = json.loads(last["output"])
-        if inputs[-2]["name"] == "list_open_documents":
+        if "error" in result:
+            if prompt == "repeated invalid call" and body["tool_choice"] != "none":
+                output = call("unknown_tool")
+            else:
+                output = reply(result["execution"] + ": " + result["error"])
+        elif inputs[-2]["name"] == "read_chat_turn":
+            output = reply(json.loads(result["text"])["prompt"])
+        elif inputs[-2]["name"] == "list_open_documents":
             if prompt.startswith("summarize design "):
                 name = prompt.removeprefix("summarize design ")
                 doc = next(d for d in result["documents"] if d["name"] == name)
@@ -51,7 +58,9 @@ async def respond(body: dict):
             assert "if(plate_width < 100 mm; 4; 6)" in result["reference"]
             output = reply("Use a semicolon between function arguments.")
         elif inputs[-2]["name"] == "list_parameters":
-            if prompt == "change width to 4 mm":
+            if prompt == "halve all dimensions":
+                output = call("inspect_entity", ref={"entity_token":"invented", "document_id":"a"})
+            elif prompt == "change width to 4 mm":
                 args = json.loads(inputs[-2]["arguments"])
                 row = result["parameters"][0]
                 output = call("set_parameter", target_document_id=args["target_document_id"], name=row["name"],
@@ -78,7 +87,16 @@ async def respond(body: dict):
             output = reply(f"The active design is {name}." if name is not None else "No design is active.")
     elif prompt == "look up conditional expression syntax":
         output = call("get_fusion_expression_reference")
-    elif prompt in ("list the design parameters", "change width to 4 mm"):
+    elif prompt == "recall first prompt":
+        output = call("read_chat_turn", turn=1, offset=0)
+    elif prompt == "what happened?":
+        recorded = next(i["content"] for i in reversed(inputs) if i.get("content", "").startswith("Recorded turn: "))
+        previous = json.loads(recorded.removeprefix("Recorded turn: "))
+        assert previous["calls"][0]["name"] == "list_parameters"
+        assert previous["calls"][1]["error"].startswith("Rejected before execution:")
+        assert any(i.get("content") == "halve all dimensions" for i in inputs)
+        output = reply("The requested resize was rejected before execution.")
+    elif prompt in ("halve all dimensions", "list the design parameters", "change width to 4 mm"):
         start = json.loads(inputs[-2]["content"])
         output = call("list_parameters", target_document_id=start["starting_document_id"], offset=0)
     elif prompt == "repeat previous response":
@@ -87,7 +105,7 @@ async def respond(body: dict):
     elif prompt == "provider failure":
         raise HTTPException(403, "fixture provider rejection")
     else:
-        requested = {"request unknown tool": "unknown_tool", "list then read active": "list_open_documents",
+        requested = {"repeated invalid call": "unknown_tool", "request unknown tool": "unknown_tool", "list then read active": "list_open_documents",
                      "list open designs": "list_open_documents", "what is selected?": "get_selection",
                      "summarize the selected design": "get_selection", "inspect my selected face": "get_selection",
                      "inspect its owning body": "get_selection", "measure my selected pair": "get_selection"}

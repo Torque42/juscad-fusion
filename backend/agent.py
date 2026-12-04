@@ -20,6 +20,8 @@ from .tool_results import model_json
 
 log = logging.getLogger("uvicorn.error.juscad")
 TOOL_DESCRIPTIONS = {
+    "read_chat_turn": "Read a page of a previous turn in this chat, including tool evidence and outcome. "
+                      "Turn numbers start at 1. Start offset at 0 and follow next_offset.",
     "set_parameter": "Edit one numeric Fusion parameter. First read list_parameters on this turn. "
                      "Use its exact design ID, parameter name and current expression as expected_expression. "
                      "Supply the requested right-hand-side Fusion expression. A warning pauses for the engineer.",
@@ -46,6 +48,7 @@ REF_SCHEMA = {"type": "object", "properties": REF_PROPERTIES,
               "required": list(REF_PROPERTIES), "additionalProperties": False}
 REF_KEYS = {"inspect_entity": ("ref",), "measure_distance": ("first", "second")}
 PARAMETERS = {
+    "read_chat_turn": {"turn": {"type": "integer", "minimum": 1}, "offset": {"type": "integer", "minimum": 0}},
     "set_parameter": {key: {"type": "string", "minLength": 1}
                       for key in ("target_document_id", "name", "expected_expression", "expression")},
     "list_parameters": {"target_document_id": {"type": "string"}, "offset": {"type": "integer", "minimum": 0}},
@@ -97,6 +100,51 @@ class RunError(Exception):
     pass
 
 
+class ToolError(Exception):
+    """A definitive outcome the model can use to recover or explain."""
+
+    def __init__(self, reason, execution, result=None):
+        super().__init__(reason)
+        self.output = {"error": reason, "execution": execution}
+        if result is not None:
+            self.output["result"] = result
+
+
+def validate_call(name, args, documents, refs, parameters):
+    def reject(reason):
+        raise ToolError(reason, "rejected_before_execution")
+
+    if name not in TOOL_DESCRIPTIONS:
+        reject(f"Unknown tool {name}. Use one of the provided tool definitions.")
+    keys = PARAMETERS.get(name, {})
+    if not isinstance(args, dict) or set(args) != set(keys):
+        reject(f"{name} requires exactly these arguments: {', '.join(keys) or '(none)'}.")
+    if name == "read_chat_turn":
+        if any(type(args[k]) is not int or not minimum <= args[k] <= 2**63-1
+               for k, minimum in (("turn", 1), ("offset", 0))):
+            reject("Use a positive turn number and a nonnegative character offset.")
+    target = args.get("target_document_id")
+    if "target_document_id" in keys and (not isinstance(target, str) or target not in documents):
+        reject("Unknown target document. Use list_open_documents for current IDs.")
+    if name == "list_parameters" and (type(args["offset"]) is not int or args["offset"] < 0):
+        reject("Parameter offset must be a nonnegative integer.")
+    if name == "set_parameter":
+        if not all(isinstance(v, str) and v.strip() for v in args.values()):
+            reject("The parameter name and both expressions must be nonempty strings.")
+        if parameters.get((target, args["name"])) != args["expected_expression"]:
+            reject("Read list_parameters this turn and use the exact name and current expression.")
+    for key in REF_KEYS.get(name, ()):
+        ref = args[key]
+        if (not isinstance(ref, dict) or set(ref) != set(REF_PROPERTIES)
+                or not all(isinstance(v, str) for v in ref.values())
+                or (ref["document_id"], ref["entity_token"]) not in refs):
+            reject(f"{key} requires an exact entity reference returned by a Fusion tool this turn.")
+        if target is not None and target != ref["document_id"]:
+            reject("Both measurement references must belong to the same document.")
+        target = ref["document_id"]
+    return target
+
+
 @dataclass
 class PendingCall:
     run: str
@@ -104,14 +152,18 @@ class PendingCall:
     events: asyncio.Queue = field(default_factory=asyncio.Queue)
 
 
-async def execute(store, session, run, name, args, target_name=None):
-    call = await store.add_call(run, name, args)
+async def execute(store, session, run, name, args, target_name=None, assistant_text=None):
+    call = await store.add_call(run, name, args, assistant_text, target_name)
     if call is None:
         raise RunError("run_canceled")
-    if name == "get_fusion_expression_reference":
+    if name in ("get_fusion_expression_reference", "read_chat_turn"):
         if not await store.dispatch(run, call):
             raise RunError("run_canceled")
-        result = {"reference": EXPRESSION_REFERENCE}
+        result = ({"reference": EXPRESSION_REFERENCE} if name == "get_fusion_expression_reference"
+                  else await store.history_page(run, args["turn"], args["offset"]))
+        if "error" in result:
+            await store.call_state(call, "failed", error=result["error"])
+            raise ToolError(result["error"], "history_read_failed")
         await store.call_state(call, "completed", result=result)
         return result
     if name == "measure_distance":
@@ -178,9 +230,8 @@ async def execute(store, session, run, name, args, target_name=None):
                 await store.call_state(call, "received")
                 continue
             if kind == "tool_status":
-                await store.call_state(call, "unknown", error="adapter_has_no_record")
-                raise RunError("adapter_has_no_record")
-            if kind == "tool_result" and "result" in message:
+                error = "adapter_has_no_record"
+            elif kind == "tool_result" and "result" in message:
                 result = message["result"]
                 if valid_result(name, result, target):
                     if name == "set_parameter" and result["status"] == "warning_pending":
@@ -193,6 +244,14 @@ async def execute(store, session, run, name, args, target_name=None):
                         continue
                     if name == "set_parameter" and result["status"] not in ("applied", "kept"):
                         answer, error = edit_message(result, args["name"], target_name)
+                        outcome = result["status"]
+                        if ((outcome == "restored" and not result.get("decision"))
+                                or outcome == "stale_expression"
+                                or (outcome == "rejected" and result.get("reason") not in
+                                    ("fusion_command_active", "edit_waiting_for_decision", "no_pending_edit"))):
+                            reason = error or answer
+                            await store.call_state(call, "failed", result=result, error=reason)
+                            raise ToolError(reason, outcome, result)
                         await store.finish_edit(run, call, result, answer, error)
                         return None
                     await store.call_state(call, "completed", result=result)
@@ -205,8 +264,13 @@ async def execute(store, session, run, name, args, target_name=None):
             if target is not None and kind == "tool_result" and error == "document_closed":
                 await store.target_closed(run, call, target_name)
                 return None
+            if name == "set_parameter":
+                message = f"Fusion could not confirm this edit ({error}). Inspect {args['name']} in {target_name} before retrying."
+                await store.finish_edit(run, call, {"status": "inspection_required", "reason": error},
+                                        None, message, uncertain=True)
+                return None
             await store.call_state(call, "failed", error=error)
-            raise RunError(error)
+            raise ToolError(error, "read_failed")
     finally:
         if session.pending is pending:
             session.pending = None
@@ -226,10 +290,13 @@ async def run_agent(store, client, model, session, run, prompt, starting_documen
         inputs = await store.history(run)
         inputs.append({"role": "user", "content": model_json({"starting_document_id": doc_id})})
         inputs.append({"role": "user", "content": prompt})
-        for _ in range(12):
+        failures = 0
+        for step in range(13):
+            answer_required = failures >= 3 or step == 12
             response = await client.responses.create(
                 model=model, instructions=INSTRUCTIONS, input=inputs, tools=TOOLS,
-                parallel_tool_calls=False, store=False, include=["reasoning.encrypted_content"], **reasoning)
+                tool_choice="none" if answer_required else "auto", parallel_tool_calls=False,
+                store=False, include=["reasoning.encrypted_content"], **reasoning)
             if response.status != "completed":
                 raise RunError("incomplete_model_response")
             calls = [item for item in response.output if item.type == "function_call"]
@@ -243,42 +310,42 @@ async def run_agent(store, client, model, session, run, prompt, starting_documen
                     raise RunError("empty_model_answer")
                 await store.run_state(run, "completed", answer=answer)
                 return
-            if len(calls) != 1:
-                raise RunError("unexpected_parallel_calls")
+            if answer_required or len(calls) != 1:
+                reason = ("A final answer was required." if answer_required else "Parallel tool calls are disabled.")
+                for call in calls:
+                    await store.reject_call(run, call.name, call.arguments, reason, response.output_text or None)
+                if answer_required:
+                    raise RunError("tool_recovery_limit" if failures >= 3 else "model_turn_limit")
+                inputs.extend(response.output)
+                for call in calls:
+                    inputs.append({"type": "function_call_output", "call_id": call.call_id,
+                                   "output": model_json({"error": reason, "execution": "rejected_before_execution"})})
+                failures += 1
+                if await store.finish_cancellation(run):
+                    return
+                continue
             proposed = calls[0]
-            args = json.loads(proposed.arguments)
-            target = None
-            if proposed.name in REF_KEYS:
-                keys = REF_KEYS[proposed.name]
-                if not isinstance(args, dict) or set(args) != set(keys):
-                    raise RunError("invalid_model_tool_call")
-                for key in keys:
-                    ref = args[key]
-                    if (not isinstance(ref, dict) or set(ref) != set(REF_PROPERTIES)
-                            or not all(isinstance(v, str) for v in ref.values())
-                            or (ref["document_id"], ref["entity_token"]) not in known_refs):
-                        raise RunError("invalid_model_tool_call")
-                    if target is not None and ref["document_id"] != target:
-                        raise RunError("measurement_different_documents")
-                    target = ref["document_id"]
-            elif proposed.name == "set_parameter":
-                if (not isinstance(args, dict) or set(args) != set(PARAMETERS["set_parameter"])
-                        or not all(isinstance(v, str) and v.strip() for v in args.values())
-                        or parameter_reads.get((args["target_document_id"], args["name"])) != args["expected_expression"]):
-                    raise RunError("parameter_requires_fresh_read")
-                target = args["target_document_id"]
-            elif proposed.name in ("get_design_summary", "list_parameters"):
-                if (not isinstance(args, dict) or set(args) != set(PARAMETERS[proposed.name])
-                        or (proposed.name == "list_parameters" and
-                            (type(args["offset"]) is not int or args["offset"] < 0))
-                        or not isinstance(args["target_document_id"], str)
-                        or args["target_document_id"] not in known_documents):
-                    raise RunError("invalid_model_tool_call")
-                target = args["target_document_id"]
-            elif proposed.name not in TOOL_DESCRIPTIONS or args != {}:
-                raise RunError("invalid_model_tool_call")
-            result = await execute(store, session, run, proposed.name, args,
-                                   known_documents.get(target))
+            try:
+                try:
+                    args = json.loads(proposed.arguments)
+                except (ValueError, RecursionError):
+                    raise ToolError("Arguments must be a valid JSON object.", "rejected_before_execution")
+                target = validate_call(proposed.name, args, known_documents, known_refs, parameter_reads)
+                result = await execute(store, session, run, proposed.name, args, known_documents.get(target),
+                                       response.output_text or None)
+            except ToolError as exc:
+                if exc.output["execution"] == "rejected_before_execution":
+                    if not await store.reject_call(run, proposed.name, proposed.arguments, str(exc), response.output_text or None):
+                        return
+                if await store.finish_cancellation(run):
+                    return
+                if proposed.name == "set_parameter":
+                    parameter_reads.clear()
+                failures += 1
+                inputs.extend(response.output)
+                inputs.append({"type": "function_call_output", "call_id": proposed.call_id,
+                               "output": model_json(exc.output)})
+                continue
             if result is None:  # The store already finalized this run.
                 return
             if proposed.name == "list_parameters":
