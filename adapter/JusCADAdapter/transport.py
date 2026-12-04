@@ -6,6 +6,7 @@ import logging
 import sys
 import threading
 from collections import deque
+from dataclasses import dataclass
 from pathlib import Path
 
 # The wheel is pure Python. Fusion doesn't need pip or a system Python.
@@ -19,7 +20,17 @@ finally:
 
 LOG = logging.getLogger(__name__)
 VERSION = 1
-TOOL = "get_active_document_name"
+TOOLS = ("get_active_document_name", "list_open_documents", "get_design_summary", "get_selection", "inspect_entity", "measure_distance")
+TARGETED_TOOLS = {"get_design_summary", "inspect_entity", "measure_distance"}
+TOKEN_ARGUMENTS = {"inspect_entity": {"entity_token"}, "measure_distance": {"first_token", "second_token"}}
+
+
+@dataclass
+class CallRecord:
+    tool: str
+    target: str | None
+    arguments: dict
+    reply: dict
 
 
 class ProtocolError(ValueError):
@@ -45,7 +56,7 @@ def required_id(message, field):
 
 
 def encode(message):
-    return json.dumps({"v": VERSION, **message}, allow_nan=False)
+    return json.dumps({"v": VERSION, **message}, allow_nan=False, ensure_ascii=False, separators=(",", ":"))
 
 
 class Adapter:
@@ -178,28 +189,41 @@ class Adapter:
         ids = {"run_id": run, "tool_call_id": call}
         record = self.calls.get(call)
         kind = msg["type"]
+        target = msg.get("target_document_id")
+        tool = msg.get("tool")
+        arguments = msg.get("arguments")
 
         def reject(code):
             self._publish({"type": "error", **ids, "code": code})
 
-        if record is not None and record["run_id"] != run:
+        if record is not None and record.reply["run_id"] != run:
             reject("call_id_conflict")
         elif kind == "get_tool_status":
-            self._publish(record or {"type": "tool_status", **ids, "status": "unknown"})
+            self._publish(record.reply if record else {"type": "tool_status", **ids, "status": "unknown"})
         elif kind == "resume_tool":
-            # The sole read-only tool never requests document activation.
+            # These session queries never request document activation.
             reject("call_not_waiting_for_activation")
         elif kind != "execute_tool":
             reject("unknown_request")
-        elif msg.get("tool") != TOOL:
+        elif msg.get("tool") not in TOOLS:
             reject("unknown_tool")
-        elif msg.get("arguments") != {} or msg.get("target_document_id") is not None:
+        elif tool in TOKEN_ARGUMENTS and not (
+                isinstance(arguments, dict) and set(arguments) == TOKEN_ARGUMENTS[tool]
+                and all(isinstance(token, str) and token.strip() for token in arguments.values())):
             reject("invalid_arguments")
+        elif tool not in TOKEN_ARGUMENTS and arguments != {}:
+            reject("invalid_arguments")
+        elif tool in TARGETED_TOOLS and not (isinstance(target, str) and target.strip()):
+            reject("invalid_arguments")
+        elif tool not in TARGETED_TOOLS and target is not None:
+            reject("invalid_arguments")
+        elif record is not None and (record.tool != msg["tool"] or record.target != target or record.arguments != arguments):
+            reject("call_id_conflict")
         elif record is not None:
-            self._publish(record)
+            self._publish(record.reply)
         else:
             receipt = {"type": "tool_received", **ids}
-            self.calls[call] = receipt
+            self.calls[call] = CallRecord(tool, target, arguments, receipt)
             self._publish(receipt)
             self.waiting.append(call)
             self._dispatch_next()
@@ -209,7 +233,8 @@ class Adapter:
             call = self.waiting.popleft()
             self.current = call
             try:
-                self.wake_fusion(call)
+                record = self.calls[call]
+                self.wake_fusion(call, record.tool, record.target, record.arguments)
             except Exception:
                 LOG.exception("Could not signal Fusion")
                 self._record_result(call, {"error": "fusion_event_unavailable"})
@@ -225,7 +250,8 @@ class Adapter:
             self._dispatch_next()
 
     def _record_result(self, call, result):
-        message = {**self.calls[call], "type": "tool_result", **result}
-        self.calls[call] = message
+        record = self.calls[call]
+        message = {**record.reply, "type": "tool_result", **result}
+        record.reply = message
         self.current = None
         self._publish(message)

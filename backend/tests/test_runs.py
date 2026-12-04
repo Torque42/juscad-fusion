@@ -112,6 +112,116 @@ class RunTests(BackendServerCase):
         self.assertEqual(await self.app.state.store.pool.fetchval(
             "SELECT starting_document_id FROM runs WHERE run_id=$1", run), "a")
 
+    async def test_list_then_active_reads_and_repeated_inventory(self):
+        ws, _, adapter = await self.connect_design()
+
+        async def answer(run, tool, result):
+            cmd = json.loads(await asyncio.wait_for(ws.recv(), 4))
+            self.assertEqual(cmd["type"], "execute_tool")
+            self.assertEqual(cmd["tool"], tool)
+            self.assertEqual(cmd["run_id"], run)
+            self.assertEqual(cmd["arguments"], {})
+            await self.send(ws, "tool_result", run_id=run, tool_call_id=cmd["tool_call_id"], result=result)
+
+        _, first = await self.submit(adapter, "list then read active")
+        run = first["run_id"]
+        inventory = {"documents": [{"document_id": k, "name": "Bracket"} for k in ("one", "two")],
+                     "active_document_id": "two"}
+        await answer(run, "list_open_documents", inventory)
+        await answer(run, "get_active_document_name", {"name": "Just opened"})
+        record = await self.state(run, "completed")
+        calls = record["tool_calls"]
+        self.assertEqual(calls[0]["result"], {"documents": [{"name": "Bracket", "active": False},
+                                                            {"name": "Bracket", "active": True}]})
+        self.assertEqual(calls[1]["result"], {"name": "Just opened"})
+        raw = await self.app.state.store.pool.fetchval(
+            "SELECT result FROM tool_calls WHERE tool_call_id=$1", calls[0]["tool_call_id"])
+        self.assertEqual(raw, inventory)
+        self.assertEqual(record["answer"], "The active design is Just opened.")
+        for docs in (inventory["documents"], []):
+            _, next_turn = await self.submit(adapter, "list open designs", first["conversation_id"])
+            await answer(next_turn["run_id"], "list_open_documents", {"documents": docs, "active_document_id": None})
+            record = await self.state(next_turn["run_id"], "completed")
+            self.assertEqual(record["answer"], "Open designs: Bracket, Bracket" if docs else "No open designs.")
+
+    async def dispatch_summary(self, ws, adapter):
+        _, first = await self.submit(adapter, "summarize design Housing_A")
+        run = first["run_id"]
+        listing = json.loads(await asyncio.wait_for(ws.recv(), 4))
+        self.assertEqual(listing["tool"], "list_open_documents")
+        await self.send(ws, "tool_result", run_id=run, tool_call_id=listing["tool_call_id"],
+                        result={"active_document_id": "b", "documents": [
+                            {"document_id": "a", "name": "Housing_A"}, {"document_id": "b", "name": "Foreground"}]})
+        command = json.loads(await asyncio.wait_for(ws.recv(), 4))
+        self.assertEqual(command["tool"], "get_design_summary")
+        self.assertEqual(command["target_document_id"], "a")
+        self.assertEqual(command["arguments"], {})
+        return {"run_id": run, "tool_call_id": command["tool_call_id"]}
+
+    async def test_closed_summary_target_cancels_and_releases_adapter(self):
+        ws, _, adapter = await self.connect_design()
+        ids = await self.dispatch_summary(ws, adapter)
+        await self.send(ws, "tool_result", **ids, error="document_closed")
+        record = await self.state(ids["run_id"], "canceled")
+        self.assertEqual(record["error"], 'Run canceled because “Housing_A” was closed.')
+        self.assertEqual([c["status"] for c in record["tool_calls"]], ["completed", "failed"])
+        self.assertNotIn("active_run_id", (await self.get())[0])
+
+    async def test_summary_keeps_full_refs_in_store_and_internal_ids_out_of_pilot(self):
+        ws, _, adapter = await self.connect_design()
+        ids = await self.dispatch_summary(ws, adapter)
+        ref = {"document_id": "a", "entity_token": "opaque-token"}
+        result = {"name": "Housing_A", "length_unit": "mm", "groups": [
+            {"parent_path": None, "component_name": "Bolt", "count": 1, "placements": [{"path": "Bolt:1", "ref": ref}]}],
+            "bodies": [{"parent_path": None, "name": "Case", "kind": "solid", "ref": ref}],
+            "omitted_bodies": 0, "omitted_groups": 0, "omitted_placements": 0}
+        await self.send(ws, "tool_result", **ids, result=result)
+        record = await self.state(ids["run_id"], "completed")
+        self.assertEqual(record["answer"], "Housing_A: 1 groups, 1 bodies, mm.")
+        call = record["tool_calls"][-1]
+        self.assertEqual(call["arguments"], {})
+        self.assertNotIn("entity_token", json.dumps(call))
+        stored = await self.app.state.store.pool.fetchrow(
+            "SELECT arguments, result FROM tool_calls WHERE tool_call_id=$1", ids["tool_call_id"])
+        self.assertEqual(stored["result"], result)
+        self.assertEqual(stored["arguments"], {"target_document_id": "a"})
+
+    async def test_selection_to_summary_across_a_tab_switch(self):
+        ws, _, adapter = await self.connect_design()
+        _, turn = await self.submit(adapter, "summarize the selected design")
+        run = turn["run_id"]
+        call = json.loads(await asyncio.wait_for(ws.recv(), 4))
+        self.assertEqual(call["tool"], "get_selection")
+        self.assertEqual(call["arguments"], {})
+        self.assertNotIn("target_document_id", call)
+        await self.snapshot(ws, "b")
+        item = {"type": "BRepFace", "label": None, "ref": {"document_id": "b", "entity_token": "face-token"}}
+        result = {"document_id": "b", "document_name": "Gear", "total": 1, "omitted": 0, "items": [item]}
+        await self.send(ws, "tool_result", run_id=run, tool_call_id=call["tool_call_id"], result=result)
+        summary = json.loads(await asyncio.wait_for(ws.recv(), 4))
+        self.assertEqual((summary["tool"], summary["target_document_id"]), ("get_design_summary", "b"))
+        await self.send(ws, "tool_result", run_id=run, tool_call_id=summary["tool_call_id"],
+                        result={"name": "Gear", "length_unit": "mm", "bodies": [], "groups": [],
+                                "omitted_groups": 0, "omitted_bodies": 0, "omitted_placements": 0})
+        record = await self.state(run, "completed")
+        public = record["tool_calls"][0]["result"]
+        self.assertEqual(public, {"document_name": "Gear", "total": 1, "omitted": 0,
+                                  "items": [{"type": "BRepFace", "label": None}]})
+        stored = await self.app.state.store.pool.fetchval(
+            "SELECT result FROM tool_calls WHERE tool_call_id=$1", call["tool_call_id"])
+        self.assertEqual(stored, result)
+
+    async def test_malformed_inventory_fails_the_call_and_releases_adapter(self):
+        ws, _, adapter = await self.connect_design()
+        _, first = await self.submit(adapter, "list open designs")
+        cmd = json.loads(await asyncio.wait_for(ws.recv(), 4))
+        await self.send(ws, "tool_result", run_id=first["run_id"], tool_call_id=cmd["tool_call_id"],
+                        result={"active_document_id": "closed", "documents": []})
+        failed = await self.state(first["run_id"], "failed")
+        self.assertEqual(failed["error"], "invalid_tool_result")
+        self.assertEqual(failed["tool_calls"][0]["status"], "failed")
+        self.assertNotIn("active_run_id", (await self.get())[0])
+
     async def test_conversation_memory_and_isolation(self):
         ws, _, adapter = await self.connect_design()
         _, first = await self.submit(adapter)
@@ -253,3 +363,60 @@ class RunTests(BackendServerCase):
             self.assertEqual(state["status"], "interrupted")
             self.assertEqual(state["tool_calls"][0]["result"], {"name": "Fixture"})
             self.assertEqual(state["tool_calls"][1]["status"], "unknown")
+
+    async def test_selected_face_and_owning_body_after_tab_switch(self):
+        ws, _, adapter = await self.connect_design()
+        _, turn = await self.submit(adapter, "inspect its owning body")
+        run = turn["run_id"]
+        selection = json.loads(await asyncio.wait_for(ws.recv(), 4))
+        self.assertEqual(selection["tool"], "get_selection")
+        face = {"document_id": "a", "entity_token": "placed-face-token"}
+        body = {"document_id": "a", "entity_token": "placed-body-token"}
+        await self.snapshot(ws, "b")
+        await self.send(ws, "tool_result", run_id=run, tool_call_id=selection["tool_call_id"],
+                        result={"document_id": "a", "document_name": "齒輪", "total": 1, "omitted": 0,
+                                "items": [{"label": None, "type": "BRepFace", "ref": face}]})
+        for ref, kind, area in ((face, "BRepFace", 5), (body, "BRepBody", 24)):
+            cmd = json.loads(await asyncio.wait_for(ws.recv(), 4))
+            self.assertEqual(cmd["tool"], "inspect_entity")
+            self.assertEqual(cmd["target_document_id"], "a")
+            self.assertEqual(cmd["arguments"], {"entity_token": ref["entity_token"]})
+            result = {"type": kind, "label": None, "document_name": "齒輪", "assembly_path": "齒輪:1",
+                      "coordinate_frame": "design_root", "relationships": {}, "unavailable": [],
+                      "properties": {"area": {"unit": "mm²", "value": area}}}
+            if ref == face:
+                result["owning_body"] = {"label": "Gear", "ref": body}
+            await self.send(ws, "tool_result", run_id=run, tool_call_id=cmd["tool_call_id"], result=result)
+        record = await self.state(run, "completed")
+        self.assertEqual(record["answer"], "齒輪: 24 mm².")
+        self.assertNotIn("entity_token", json.dumps(record))
+        self.assertEqual(record["tool_calls"][1]["result"]["owning_body"], {"label": "Gear"})
+        raw = await self.app.state.store.pool.fetchrow(
+            "SELECT arguments, result FROM tool_calls WHERE tool_call_id=$1", record["tool_calls"][1]["tool_call_id"])
+        self.assertEqual(raw["arguments"]["ref"], face)
+        self.assertEqual(raw["result"]["owning_body"]["ref"], body)
+
+    async def test_measure_pair_after_switch_keeps_reference_order_and_privacy(self):
+        ws, _, adapter = await self.connect_design()
+        _, turn = await self.submit(adapter, "measure my selected pair")
+        run = turn["run_id"]
+        first = json.loads(await asyncio.wait_for(ws.recv(), 4))
+        self.assertEqual(first["tool"], "get_selection")
+        refs = [{"document_id": "a", "entity_token": token} for token in ("left-face", "right-face")]
+        await self.snapshot(ws, "b")
+        await self.send(ws, "tool_result", run_id=run, tool_call_id=first["tool_call_id"],
+                        result={"document_id": "a", "document_name": "Rack", "total": 2, "omitted": 0,
+                                "items": [{"type": "BRepFace", "label": None, "ref": ref} for ref in refs]})
+        call = json.loads(await asyncio.wait_for(ws.recv(), 4))
+        self.assertEqual((call["tool"], call["target_document_id"]), ("measure_distance", "a"))
+        self.assertEqual(call["arguments"], {"first_token": "left-face", "second_token": "right-face"})
+        result = {"document_name": "Rack", "distance": 2, "unit": "mm", "coordinate_frame": "design_root",
+                  "point_one": [0, 0, 0], "point_two": [2, 0, 0]}
+        await self.send(ws, "tool_result", run_id=run, tool_call_id=call["tool_call_id"], result=result)
+        record = await self.state(run, "completed")
+        self.assertEqual(record["answer"], "Minimum distance: 2 mm.")
+        self.assertEqual(record["tool_calls"][1]["result"], result)
+        self.assertNotIn("entity_token", json.dumps(record))
+        stored = await self.app.state.store.pool.fetchval(
+            "SELECT arguments FROM tool_calls WHERE tool_call_id=$1", call["tool_call_id"])
+        self.assertEqual(stored, {"first": refs[0], "second": refs[1]})

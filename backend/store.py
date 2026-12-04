@@ -7,6 +7,9 @@ from uuid import uuid4
 
 import asyncpg
 
+from .inspection import pilot_inspection
+from .tool_results import model_json
+
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS runs (
@@ -47,7 +50,7 @@ CREATE INDEX IF NOT EXISTS calls_by_run ON tool_calls(run_id, created_at);
 
 
 async def codecs(conn):
-    await conn.set_type_codec("jsonb", schema="pg_catalog", encoder=json.dumps, decoder=json.loads)
+    await conn.set_type_codec("jsonb", schema="pg_catalog", encoder=model_json, decoder=json.loads)
 
 
 class RunStore:
@@ -176,6 +179,18 @@ class RunStore:
         self.notify(run)
         return call
 
+    async def target_closed(self, run, call, name):
+        async with self.pool.acquire() as conn, conn.transaction():
+            await conn.execute("""
+                UPDATE runs SET status='canceled', error=$2, updated_at=now()
+                WHERE run_id=$1 AND status IN ('running','waiting_for_fusion')
+            """, run, f'Run canceled because “{name}” was closed.')
+            await conn.execute("""
+                UPDATE tool_calls SET status='failed', error='document_closed', updated_at=now()
+                WHERE tool_call_id=$1 AND run_id=$2
+            """, call, run)
+        self.notify(run)
+
     async def call_state(self, call, status, *, result=None, error=None):
         run = await self.pool.fetchval("""
             UPDATE tool_calls SET status=$2, result=$3, error=$4, updated_at=now()
@@ -242,5 +257,30 @@ class RunStore:
             """, list(turns))
             for call in calls:
                 record = dict(call)
+                if record["name"] == "list_open_documents" and record["result"] is not None:
+                    # The Pilot can distinguish the active row without receiving internal IDs.
+                    inventory = record["result"]
+                    record["result"] = {"documents": [
+                        {"name": doc["name"], "active": doc["document_id"] == inventory["active_document_id"]}
+                        for doc in inventory["documents"]
+                    ]}
+                if record["name"] in ("inspect_entity", "measure_distance"):
+                    record["arguments"] = {}
+                    if record["name"] == "inspect_entity" and record["result"] is not None:
+                        record["result"] = pilot_inspection(record["result"])
+                if record["name"] == "get_selection" and record["result"] is not None:
+                    selection = record["result"]
+                    selection.pop("document_id")
+                    for item in selection["items"]:
+                        item.pop("ref")
+                if record["name"] == "get_design_summary":
+                    record["arguments"] = {}
+                    if record["result"] is not None:
+                        summary = record["result"]
+                        for group in summary["groups"]:
+                            for placement in group["placements"]:
+                                placement.pop("ref")
+                        for body in summary["bodies"]:
+                            body.pop("ref")
                 turns[record.pop("run_id")]["tool_calls"].append(record)
             return list(turns.values())

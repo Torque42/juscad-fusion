@@ -17,6 +17,7 @@ from openai import AsyncOpenAI
 from pydantic import BaseModel, ConfigDict, Field
 
 from .agent import PendingCall, run_agent
+from .documents import DocumentInventory
 from .store import RunStore
 
 log = logging.getLogger("uvicorn.error.juscad")
@@ -40,37 +41,13 @@ class Submission(BaseModel):
     prompt: str = Field(min_length=1, max_length=32000)
 
 
-class Document(BaseModel):
-    model_config = ConfigDict(strict=True)
-    id: str
-    name: str
-
-
-class Snapshot(BaseModel):
-    model_config = ConfigDict(strict=True)
-    active_document_id: str | None
-    documents: list[Document]
-
-    @classmethod
-    def from_message(cls, message):
-        if message["type"] != "documents":
-            raise ProtocolError("Expected documents")
-        snapshot = cls.model_validate(message)
-        ids = {doc.id for doc in snapshot.documents}
-        if "" in ids or len(ids) != len(snapshot.documents):
-            raise ProtocolError("Invalid document IDs")
-        if snapshot.active_document_id is not None and snapshot.active_document_id not in ids:
-            raise ProtocolError("Active document missing from list")
-        return snapshot
-
-
 @dataclass
 class Session:
     id: str
     label: str
     credential: str
     socket: WebSocket | None = None
-    snapshot: Snapshot | None = None
+    snapshot: DocumentInventory | None = None
 
     pending: PendingCall | None = None
 
@@ -156,12 +133,14 @@ def create_app():
             raise HTTPException(404, "Unknown conversation")
         if session.socket is None or session.snapshot is None:
             raise HTTPException(409, "Adapter disconnected")
-        run = await app.state.store.reserve(session.id, session.snapshot.active_document_id,
+        snapshot = session.snapshot
+        starting = next(((d.id, d.name) for d in snapshot.documents if d.id == snapshot.active_document_id), None)
+        run = await app.state.store.reserve(session.id, snapshot.active_document_id,
                                             request.prompt, request.conversation_id)
         if run is None:
             raise HTTPException(409, "Conversation or adapter busy" if request.conversation_id else "Adapter busy")
         task = asyncio.create_task(run_agent(app.state.store, app.state.provider, app.state.model,
-                                             session, run, request.prompt))
+                                             session, run, request.prompt, starting))
         tasks[run] = task
         task.add_done_callback(lambda _: tasks.pop(run, None))
         return {"run_id": run, "conversation_id": request.conversation_id or run}
@@ -259,7 +238,9 @@ def create_app():
             while session.socket is socket:
                 if session.snapshot is None or message["type"] == "documents":
                     first_snapshot = session.snapshot is None
-                    session.snapshot = Snapshot.from_message(message)
+                    if message["type"] != "documents":
+                        raise ProtocolError("Expected documents")
+                    session.snapshot = DocumentInventory.model_validate(message, by_name=True, by_alias=False)
                     if first_snapshot:
                         session.connection_changed()
                     log.info("Adapter %s active document %s (%d open)", session.id,

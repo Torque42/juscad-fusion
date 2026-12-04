@@ -1,6 +1,6 @@
 # JusCAD Fusion
 
-JusCAD lets you ask questions about a design from a browser while Autodesk Fusion is running on your machine. The browser Pilot sends your prompt to a local Python backend. The backend calls OpenAI and sends CAD tool calls to the selected Fusion add-in. PostgreSQL stores run history and tool results. The current tool reads the active design name.
+JusCAD lets you ask questions about a design from a browser while Autodesk Fusion is running on your machine. The browser Pilot sends your prompt to a local Python backend. The backend calls OpenAI and sends CAD tool calls to the selected Fusion add-in. PostgreSQL stores run history and tool results. You can ask which design is active, list open designs, measure the minimum distance between two selected entities, inspect a selected face’s area or a body’s physical properties, ask what you currently have selected, or summarize the components and bodies in a specific open design.
 
 ## Set up a new machine
 
@@ -53,7 +53,7 @@ npm --prefix pilot run dev
 
 **Fusion — connect the add-in.** Open a design in Fusion's Design workspace. Under **Utilities → Add-Ins → Scripts and Add-Ins**, use the **+** menu to add an existing add-in from your device. Select the checkout's **adapter/JusCADAdapter** folder, which contains the manifest. Turn on **Run**. Select **Run on Startup** if you want the adapter to start with Fusion. You only need to register the folder once.
 
-**Browser — verify the connection.** Open <http://127.0.0.1:5173>, choose your Fusion adapter, and ask **What is the name of the design I currently have open in Fusion?** The answer appears in the chat. Expand the tool call to inspect what Fusion returned. Switch to a differently named design and ask again in the same chat to verify the new name. Enter sends a prompt and Shift+Enter inserts a line break.
+**Browser — verify the connection.** Open <http://127.0.0.1:5173>, choose your Fusion adapter, and ask **What is the name of the design I currently have open in Fusion?** The answer appears in the chat. Expand the tool call to inspect what Fusion returned. Switch to a differently named design and ask again in the same chat to verify the new name. Ask **Which Fusion designs are open, and which one is active?** to see the full list. Each new list call reads Fusion directly, including when you repeat the question in the same chat. Try **Summarize the components and bodies in [design name].** You can keep a different design active. Enter sends a prompt and Shift+Enter inserts a line break.
 
 Each chat has a shareable URL. Recent chats and their transcripts persist in PostgreSQL and are visible to Pilots using the same test backend. Follow-ups use recent completed exchanges from that chat (up to 32 exchanges and 64,000 characters). Start **New chat** for an independent conversation. You can draft a follow-up while a response is running.
 

@@ -11,6 +11,10 @@ from urllib.parse import urlsplit
 import adsk.core
 import adsk.fusion
 
+from .design_summary import design_summary
+from .distance import measure_distance
+from .inspection import InspectionError, inspect_entity
+from .selection import read_selection
 from .transport import Adapter
 
 
@@ -42,6 +46,10 @@ class DocumentChanged(adsk.core.DocumentEventHandler):
             self.owner.app.log(traceback.format_exc())
 
 
+class DocumentClosed(Exception):
+    pass
+
+
 class Execute(adsk.core.CustomEventHandler):
     def __init__(self, owner):
         super().__init__()
@@ -51,13 +59,17 @@ class Execute(adsk.core.CustomEventHandler):
         owner = self.owner
         if owner.client is None:
             return
+        call, tool, target, arguments = json.loads(args.additionalInfo)
         try:
-            doc = owner.active_design_document()
-            result = {"result": {"name": doc.name if doc else None}}
+            result = {"result": owner.read_tool(tool, target, arguments)}
+        except InspectionError as exc:
+            result = {"error": str(exc)}
+        except DocumentClosed:
+            result = {"error": "document_closed"}
         except Exception:
             owner.app.log(traceback.format_exc())
             result = {"error": "fusion_read_failed"}
-        owner.client.finished(args.additionalInfo, result)
+        owner.client.finished(call, result)
 
 
 class FusionAdapter:
@@ -92,6 +104,36 @@ class FusionAdapter:
         self.open_documents = current
         return {"active_document_id": active_id, "documents": documents}
 
+    def read_tool(self, tool, target=None, arguments=None):
+        if tool == "get_active_document_name":
+            doc = self.active_design_document()
+            return {"name": doc.name if doc else None}
+        if tool == "list_open_documents":
+            snapshot = self.snapshot()
+            return {
+                "active_document_id": snapshot["active_document_id"],
+                "documents": [{"document_id": doc["id"], "name": doc["name"]}
+                              for doc in snapshot["documents"]],
+            }
+        if tool == "get_selection":
+            snapshot = self.snapshot()
+            doc_id = snapshot["active_document_id"]
+            if doc_id is None:
+                return read_selection(None, None, None)
+            name = next(doc["name"] for doc in snapshot["documents"] if doc["id"] == doc_id)
+            return read_selection(doc_id, name, self.app.userInterface.activeSelections)
+        if tool in ("get_design_summary", "inspect_entity", "measure_distance"):
+            self.snapshot()
+            doc = next((doc for doc, key in self.open_documents if key == target), None)
+            if doc is None:
+                raise DocumentClosed()
+            if tool == "measure_distance":
+                return measure_distance(doc, self.app.measureManager, arguments["first_token"], arguments["second_token"])
+            if tool == "inspect_entity":
+                return inspect_entity(doc, target, arguments["entity_token"])
+            return design_summary(doc, target)
+        raise ValueError(f"Unknown Fusion tool: {tool}")
+
     def publish_documents(self):
         if self.client:
             self.client.documents_changed(self.snapshot())
@@ -111,10 +153,10 @@ class FusionAdapter:
         self.client = Adapter(url, platform.node() or "Fusion", self.snapshot(), self.wake)
         self.client.start()
 
-    def wake(self, call):
+    def wake(self, call, tool, target=None, arguments=None):
         # On Fusion 2706.1.17 for macOS this returns False even when notify runs.
         # The handler's completion is the authoritative result.
-        self.app.fireCustomEvent(self.event_id, call)
+        self.app.fireCustomEvent(self.event_id, json.dumps([call, tool, target, arguments or {}]))
 
     def stop(self):
         if self.client:

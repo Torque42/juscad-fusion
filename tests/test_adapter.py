@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "adapter/JusCADAdapter"))
-from transport import Adapter, TOOL, encode
+from transport import Adapter, encode
 from websockets.asyncio.server import serve
 
 
@@ -19,8 +19,8 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
             await self.connections.put(socket)
             await socket.wait_closed()
 
-        def wake(call):
-            loop.call_soon_threadsafe(self.dispatched.put_nowait, call)
+        def wake(call, tool, target, arguments):
+            loop.call_soon_threadsafe(self.dispatched.put_nowait, (call, tool, target, arguments))
             return False  # Observed on macOS even when Fusion delivers the event.
 
         server = await serve(accept, "127.0.0.1", 0)
@@ -57,12 +57,15 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
     async def call(self, call, kind="execute_tool", **fields):
         message = {"run_id": "run", "tool_call_id": call}
         if kind == "execute_tool":
-            message.update(tool=TOOL, arguments={})
+            message.update(tool="get_active_document_name", arguments={})
         await self.send(kind, **(message | fields))
         return await self.read()
 
-    async def dispatched_call(self):
-        return await asyncio.wait_for(self.dispatched.get(), 2)
+    async def dispatched_call(self, expected_tool="get_active_document_name", expected_target=None, expected_arguments=None):
+        call, tool, target, arguments = await asyncio.wait_for(self.dispatched.get(), 2)
+        self.assertEqual((tool, target), (expected_tool, expected_target))
+        self.assertEqual(arguments, expected_arguments or {})
+        return call
 
     async def test_receipt_fifo_and_duplicates(self):
         receipt = await self.call("one")
@@ -78,6 +81,49 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.call("one"), result)
         self.adapter.finished("two", {"result": {"name": None}})
         self.assertIsNone((await self.read())["result"]["name"])
+        self.assertTrue(self.dispatched.empty())
+
+    async def test_list_queued_and_replayed_across_reconnect(self):
+        tool = "list_open_documents"
+        for fields in ({"arguments": {"extra": 1}}, {"target_document_id": "a"}):
+            self.assertEqual((await self.call("two", tool=tool, **fields))["code"], "invalid_arguments")
+        await self.call("one")
+        await self.dispatched_call()
+        receipt = await self.call("two", tool=tool)
+        self.assertEqual(await self.call("two", tool=tool), receipt)
+        self.assertEqual((await self.call("two"))["code"], "call_id_conflict")
+        self.assertTrue(self.dispatched.empty())
+        self.adapter.finished("one", {"result": {"name": "Old"}})
+        await self.read()
+        self.assertEqual(await self.dispatched_call(tool), "two")
+        await self.socket.close()
+        await self.connect("reconnect")
+        self.adapter.finished("two", {"result": self.empty})
+        result = await self.read()
+        self.assertEqual(result["result"], self.empty)
+        self.adapter.documents_changed({"documents": [{"id": "b", "name": "New"}], "active_document_id": "b"})
+        await self.read()
+        self.assertEqual(await self.call("two", "get_tool_status"), result)
+        self.assertEqual(await self.call("two", tool=tool), result)
+        self.assertTrue(self.dispatched.empty())
+        await self.call("three", tool=tool)
+        self.assertEqual(await self.dispatched_call(tool), "three")
+
+    async def test_summary_reconnect_replays_only_the_original_target(self):
+        tool = "get_design_summary"
+        for target in (None, "", "  ", 1, []):
+            self.assertEqual((await self.call("one", tool=tool, target_document_id=target))["code"], "invalid_arguments")
+        args = {"tool": tool, "target_document_id": "a"}
+        receipt = await self.call("one", **args)
+        self.assertEqual(await self.dispatched_call(tool, "a"), "one")
+        self.assertEqual(await self.call("one", **args), receipt)
+        self.assertEqual((await self.call("one", tool=tool, target_document_id="b"))["code"], "call_id_conflict")
+        self.adapter.finished("one", {"error": "document_closed"})
+        result = await self.read()
+        await self.socket.close()
+        await self.connect("reconnect")
+        self.assertEqual(await self.call("one", "get_tool_status"), result)
+        self.assertEqual(await self.call("one", **args), result)
         self.assertTrue(self.dispatched.empty())
 
     async def test_loss_after_receipt(self):
@@ -124,3 +170,35 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
         self.adapter.documents_changed(snapshot)
         self.adapter.documents_changed(self.empty)
         self.assertEqual((await self.read())["documents"], [])
+
+    async def test_inspection_replay_requires_same_entity_and_document(self):
+        fields = {"tool": "inspect_entity", "arguments": {"entity_token": "face"}, "target_document_id": "a"}
+        for invalid in ({"arguments": {}}, {"arguments": {"entity_token": ""}}, {"target_document_id": None}):
+            self.assertEqual((await self.call("one", **(fields | invalid)))["code"], "invalid_arguments")
+        self.assertTrue(self.dispatched.empty())
+        receipt = await self.call("one", **fields)
+        self.assertEqual(await self.dispatched_call("inspect_entity", "a", fields["arguments"]), "one")
+        self.assertEqual(await self.call("one", **fields), receipt)
+        for change in ({"arguments": {"entity_token": "edge"}}, {"target_document_id": "b"}):
+            self.assertEqual((await self.call("one", **(fields | change)))["code"], "call_id_conflict")
+        self.adapter.finished("one", {"error": "entity_stale"})
+        outcome = await self.read()
+        await self.socket.close()
+        await self.connect("reconnect")
+        self.assertEqual(await self.call("one", "get_tool_status"), outcome)
+        self.assertTrue(self.dispatched.empty())
+
+    async def test_measurement_replay_preserves_input_order(self):
+        args = {"first_token": "face:1", "second_token": "face:2"}
+        fields = {"tool": "measure_distance", "target_document_id": "a", "arguments": args}
+        for invalid in ({"arguments": {"first_token": "x"}}, {"arguments": args | {"second_token": ""}},
+                        {"target_document_id": None}):
+            self.assertEqual((await self.call("m", **(fields | invalid)))["code"], "invalid_arguments")
+        await self.call("m", **fields)
+        self.assertEqual(await self.dispatched_call("measure_distance", "a", args), "m")
+        reverse = {"first_token": "face:2", "second_token": "face:1"}
+        self.assertEqual((await self.call("m", **(fields | {"arguments": reverse})))["code"], "call_id_conflict")
+        self.adapter.finished("m", {"error": "measurement_unavailable"})
+        outcome = await self.read()
+        self.assertEqual(await self.call("m", **fields), outcome)
+        self.assertTrue(self.dispatched.empty())

@@ -8,27 +8,69 @@ from fastapi import FastAPI, HTTPException
 app = FastAPI()
 
 
+def call(tool, **args):
+    key = uuid4().hex
+    return [{"type": "function_call", "id": "fc_" + key, "call_id": "call_" + key,
+             "name": tool, "arguments": json.dumps(args), "status": "completed"}]
+
+
+def reply(answer):
+    return [{"type": "message", "id": "msg_test", "role": "assistant", "status": "completed",
+             "content": [{"type": "output_text", "text": answer, "annotations": []}]}]
+
+
 @app.post("/v1/responses")
 async def respond(body: dict):
-    assert body["tools"][0]["name"] == "get_active_document_name"
-    last = body["input"][-1]
-    if last.get("type") == "function_call_output" or last.get("content") == "repeat previous response":
-        if last.get("type") == "function_call_output":
-            assert last["call_id"] == body["input"][-2]["call_id"]
-            name = json.loads(last["output"])["name"]
-            answer = f"The active design is {name}." if name is not None else "No design is active."
+    assert {t["name"] for t in body["tools"]} == {"list_open_documents", "get_active_document_name", "get_design_summary", "get_selection", "inspect_entity", "measure_distance"}
+    inputs = body["input"]
+    prompt = next(item["content"] for item in reversed(inputs) if item.get("role") == "user")
+    last = inputs[-1]
+    if last.get("type") == "function_call_output":
+        assert last["call_id"] == inputs[-2]["call_id"]
+        result = json.loads(last["output"])
+        if inputs[-2]["name"] == "list_open_documents":
+            if prompt.startswith("summarize design "):
+                name = prompt.removeprefix("summarize design ")
+                doc = next(d for d in result["documents"] if d["name"] == name)
+                output = call("get_design_summary", target_document_id=doc["document_id"])
+            elif prompt == "list then read active":
+                output = call("get_active_document_name")
+            else:
+                names = [d["name"] for d in result["documents"]]
+                output = reply("Open designs: " + ", ".join(names) if names else "No open designs.")
+        elif inputs[-2]["name"] == "get_selection":
+            if prompt == "measure my selected pair":
+                output = call("measure_distance", first=result["items"][0]["ref"], second=result["items"][1]["ref"])
+            elif prompt in ("inspect my selected face", "inspect its owning body"):
+                output = call("inspect_entity", ref=result["items"][0]["ref"])
+            elif prompt == "summarize the selected design" and result["document_id"] is not None:
+                output = call("get_design_summary", target_document_id=result["document_id"])
+            else:
+                output = reply(f'{result["document_name"]}: {result["total"]} selected.')
+        elif inputs[-2]["name"] == "measure_distance":
+            output = reply(f'Minimum distance: {result["distance"]:g} {result["unit"]}.')
+        elif inputs[-2]["name"] == "inspect_entity":
+            if prompt == "inspect its owning body" and "owning_body" in result:
+                output = call("inspect_entity", ref=result["owning_body"]["ref"])
+            else:
+                area = result["properties"]["area"]
+                output = reply(f'{result["document_name"]}: {area["value"]:g} {area["unit"]}.')
+        elif inputs[-2]["name"] == "get_design_summary":
+            output = reply(f'{result["name"]}: {len(result["groups"])} groups, {len(result["bodies"])} bodies, {result["length_unit"]}.')
         else:
-            prior = [item for item in body["input"] if item.get("role") == "assistant"]
-            answer = prior[-1]["content"] if prior else "No previous answer."
-        output = [{"type": "message", "id": "msg_test", "role": "assistant", "status": "completed",
-                   "content": [{"type": "output_text", "text": answer, "annotations": []}]}]
+            name = result["name"]
+            output = reply(f"The active design is {name}." if name is not None else "No design is active.")
+    elif prompt == "repeat previous response":
+        prior = [item for item in inputs if item.get("role") == "assistant"]
+        output = reply(prior[-1]["content"] if prior else "No previous answer.")
+    elif prompt == "provider failure":
+        raise HTTPException(403, "fixture provider rejection")
     else:
-        if last["content"] == "provider failure":
-            raise HTTPException(403, "fixture provider rejection")
-        name = "get_active_document_name"
-        if last["content"] == "request unknown tool":
-            name = "unknown_tool"
-        output = [{"type": "function_call", "id": "fc_test", "call_id": "call_test",
-                   "name": name, "arguments": "{}", "status": "completed"}]
+        requested = {"request unknown tool": "unknown_tool", "list then read active": "list_open_documents",
+                     "list open designs": "list_open_documents", "what is selected?": "get_selection",
+                     "summarize the selected design": "get_selection", "inspect my selected face": "get_selection",
+                     "inspect its owning body": "get_selection", "measure my selected pair": "get_selection"}
+        tool = "list_open_documents" if prompt.startswith("summarize design ") else requested.get(prompt, "get_active_document_name")
+        output = call(tool)
     return {"id": "resp_" + uuid4().hex, "object": "response", "created_at": 1,
             "model": body["model"], "status": "completed", "output": output}

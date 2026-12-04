@@ -1,0 +1,69 @@
+import unittest
+
+from backend.agent import valid_result
+
+
+class DocumentResultTests(unittest.TestCase):
+    def test_reject_malformed_tool_results(self):
+        doc = {"document_id": "a", "name": "Design"}
+        empty = {"documents": [], "active_document_id": None}
+        for value in (None, {}, {"name": "Design"}, {"documents": []},
+                      {**empty, "extra": 1}, {**empty, "active_document_id": "closed"},
+                      {**empty, "documents": {}}, {**empty, "documents": [doc, doc]}):
+            with self.subTest(value=value):
+                self.assertFalse(valid_result("list_open_documents", value))
+        for item in ({"id": "a", "name": "wrong wire shape"}, {**doc, "name": None}, {**doc, "name": 2},
+                     {**doc, "extra": 1}, {**doc, "document_id": ""}, {**doc, "document_id": 123}, {}):
+            with self.subTest(item=item):
+                self.assertFalse(valid_result("list_open_documents", {**empty, "documents": [item]}))
+        self.assertFalse(valid_result("get_active_document_name", empty))
+
+    def test_summary_rejects_oversize_wrong_targets_and_inconsistent_counts(self):
+        target = "a"
+        p = {"path": "Bolt:1", "ref": {"document_id": target, "entity_token": "token"}}
+        g = {"parent_path": None, "component_name": "Bolt", "count": 1, "placements": [p]}
+        summary = {"name": "Box", "length_unit": "mm", "groups": [g], "bodies": [],
+                   "omitted_groups": 0, "omitted_placements": 0, "omitted_bodies": 0}
+        self.assertTrue(valid_result("get_design_summary", summary, target))
+        self.assertFalse(valid_result("get_design_summary", summary, "other"))
+        for change in ({"name": "齒" * 12000}, {"omitted_placements": 1}, {"omitted_groups": 1},
+                       {"omitted_bodies": -1}, {"groups": [{**g, "count": 0}]}, {"extra": True}):
+            with self.subTest(fields=list(change)):
+                self.assertFalse(valid_result("get_design_summary", summary | change, target))
+
+    def test_selection_validates_counts_document_and_nested_refs(self):
+        item = {"type": "Face", "label": None, "ref": {"document_id": "a", "entity_token": "token"}}
+        valid = {"document_id": "a", "document_name": "Gear", "items": [item], "omitted": 2, "total": 3}
+        self.assertTrue(valid_result("get_selection", valid))
+        empty = {"document_id": None, "document_name": None, "items": [], "omitted": 0, "total": 0}
+        self.assertTrue(valid_result("get_selection", empty))
+        for change in ({"total": True}, {"total": 1}, {"omitted": -1}, {"document_id": "other"},
+                       {"document_id": None}, {"document_name": None}, {"document_name": "齒" * 11000},
+                       {"items": [{**item, "ref": {"document_id": "a", "entity_token": ""}}]},
+                       {"items": [{**item, "type": ""}]}, {"extra": "field"}):
+            with self.subTest(change=list(change)):
+                self.assertFalse(valid_result("get_selection", valid | change))
+        self.assertFalse(valid_result("get_selection", empty | {"total": 1, "omitted": 1}))
+
+    def test_inspection_rejects_foreign_references_invalid_counts_and_nonfinite_properties(self):
+        item = {"label": "Body", "ref": {"document_id": "a", "entity_token": "opaque"}}
+        group = {"items": [item], "total": 3, "omitted": 2}
+        result = {"document_name": "Rotor", "type": "BRepFace", "label": None, "assembly_path": None,
+                  "coordinate_frame": "design_root", "properties": {"area": {"value": 12, "unit": "mm²"}},
+                  "relationships": {"edges": group}, "owning_body": item, "unavailable": []}
+        self.assertTrue(valid_result("inspect_entity", result, "a"))
+        foreign = {"label": None, "ref": {"document_id": "b", "entity_token": "unrelated"}}
+        for change in ({"owning_body": foreign}, {"relationships": {"edges": group | {"items": [foreign]}}},
+                       {"relationships": {"edges": group | {"total": 10}}},
+                       {"properties": {"radius": {"value": float("nan"), "unit": "mm"}}},
+                       {"label": "齒" * 12000}):
+            self.assertFalse(valid_result("inspect_entity", result | change, "a"))
+
+    def test_distance_result_requires_finite_distance_and_valid_optional_points(self):
+        result = {"document_name": "A", "distance": 0, "unit": "mm", "coordinate_frame": "design_root",
+                  "point_one": None, "point_two": [0, 0, 0]}
+        self.assertTrue(valid_result("measure_distance", result))
+        for change in ({"distance": -1}, {"distance": float("nan")}, {"point_one": [0, 0]},
+                       {"unit": ""}, {"coordinate_frame": "unknown"}, {"point_two": [0, 0, float("inf")]}):
+            with self.subTest(change=change):
+                self.assertFalse(valid_result("measure_distance", result | change))

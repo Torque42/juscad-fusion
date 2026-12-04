@@ -54,7 +54,18 @@ export function renderTurn(turn: Turn, previous?: HTMLElement): HTMLElement {
   if (turn.status !== "completed") {
     const phase = turn.status === "running" && turn.tool_calls.some(c => ["dispatched","received"].includes(c.status))
       ? "Reading from Fusion…" : phases[turn.status] ?? turn.status;
-    const status = node("p", "phase", phase + (turn.error ? " · " + turn.error.replaceAll("_", " ") : ""));
+    const toolErrors: Record<string, string> = {
+      measurement_different_documents: "Select two entities in the same Fusion design.",
+      measurement_placement_required: "Select the specific component placement in the assembly and retry.",
+      unsupported_measurement: "Fusion cannot measure this entity type. Select measurable geometry and retry.",
+      measurement_unavailable: "Fusion could not measure the minimum distance for this pair of entities.",
+      measurement_units_unavailable: "Fusion could not convert the distance to the design’s length unit.",
+      entity_stale: "Fusion could no longer find that entity. Select it again and retry.",
+      entity_ambiguous: "That reference now matches multiple entities. Select the intended one and retry.",
+    };
+    const message = toolErrors[turn.error ?? ""] ?? (turn.status === "canceled" && turn.error?.startsWith("Run canceled because ")
+      ? turn.error : phase + (turn.error ? " · " + turn.error.replaceAll("_", " ") : ""));
+    const status = node("p", "phase", message);
     status.setAttribute("role", "status");
     article.append(status);
   }
