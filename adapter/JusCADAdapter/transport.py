@@ -23,8 +23,8 @@ finally:
 LOG = logging.getLogger(__name__)
 VERSION = 1
 CATALOGUE = ("search_designs", "list_folder")
-TOOLS = (*CATALOGUE, "replace_component", "get_active_document_name", "list_open_documents", "get_design_summary", "get_selection", "inspect_entity", "measure_distance", "list_parameters", "set_parameter", "list_joints", "set_joint_limits", "check_motion", "check_interference", "select_entities")
-TARGETED_TOOLS = {"replace_component", "get_design_summary", "inspect_entity", "measure_distance", "list_parameters", "set_parameter", "list_joints", "set_joint_limits", "check_motion", "check_interference", "select_entities"}
+TOOLS = (*CATALOGUE, "replace_component", "get_active_document_name", "list_open_documents", "get_design_summary", "get_selection", "inspect_entity", "measure_distance", "list_parameters", "set_parameter", "list_joints", "list_timeline", "set_joint_limits", "check_motion", "check_interference", "select_entities")
+TARGETED_TOOLS = {"replace_component", "get_design_summary", "inspect_entity", "measure_distance", "list_parameters", "set_parameter", "list_joints", "list_timeline", "set_joint_limits", "check_motion", "check_interference", "select_entities"}
 TOKEN_ARGUMENTS = {"replace_component": {"entity_token", "replacement_version_id"}, "inspect_entity": {"entity_token"}, "measure_distance": {"first_token", "second_token"}}
 
 
@@ -255,6 +255,11 @@ class Adapter:
                 isinstance(arguments, dict) and set(arguments) == {"tokens"} and isinstance(arguments["tokens"], list)
                 and all(isinstance(token, str) and token.strip() for token in arguments["tokens"])):
             reject("invalid_arguments")
+        elif tool == "list_timeline" and not (
+                isinstance(arguments, dict) and set(arguments) == {"filter", "offset"}
+                and arguments["filter"] in ("all", "issues")
+                and type(arguments["offset"]) is int and arguments["offset"] >= 0):
+            reject("invalid_arguments")
         elif tool in ("list_parameters", "list_joints") and not (
                 isinstance(arguments, dict) and set(arguments) == {"offset"}
                 and type(arguments["offset"]) is int and arguments["offset"] >= 0):
@@ -263,7 +268,7 @@ class Adapter:
                 isinstance(arguments, dict) and set(arguments) == {"name", "expected_expression", "expression"}
                 and all(isinstance(value, str) and value.strip() for value in arguments.values())):
             reject("invalid_arguments")
-        elif tool not in (*CATALOGUE, "list_parameters", "set_parameter", "list_joints", "set_joint_limits", "check_motion", "check_interference", "select_entities") and tool not in TOKEN_ARGUMENTS and arguments != {}:
+        elif tool not in (*CATALOGUE, "list_parameters", "set_parameter", "list_joints", "list_timeline", "set_joint_limits", "check_motion", "check_interference", "select_entities") and tool not in TOKEN_ARGUMENTS and arguments != {}:
             reject("invalid_arguments")
         elif tool in TARGETED_TOOLS and not (isinstance(target, str) and target.strip()):
             reject("invalid_arguments")

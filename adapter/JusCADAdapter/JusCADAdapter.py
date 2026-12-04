@@ -21,6 +21,7 @@ from .parameter_edits import start_edit
 from .joint_limits import set_joint_limits
 from .motion import check_motion
 from .joints import list_joints
+from .timeline import list_timeline
 from .parameters import list_parameters
 from .select_entities import select_entities
 from .selection import read_selection
@@ -196,10 +197,12 @@ class FusionAdapter:
                 return read_selection(None, None, None)
             name = next(doc["name"] for doc in snapshot["documents"] if doc["id"] == doc_id)
             return read_selection(doc_id, name, self.app.userInterface.activeSelections)
-        if tool in ("get_design_summary", "inspect_entity", "measure_distance", "list_parameters", "list_joints", "check_interference"):
+        if tool in ("get_design_summary", "inspect_entity", "measure_distance", "list_parameters", "list_joints", "list_timeline", "check_interference"):
             doc = self.target_document(target)
             if tool == "check_interference":
                 return check_interference(doc, arguments["tokens"])
+            if tool == "list_timeline":
+                return list_timeline(doc, arguments["filter"], arguments["offset"])
             if tool == "list_joints":
                 return list_joints(doc, arguments["offset"], target)
             if tool == "list_parameters":

@@ -21,7 +21,7 @@ def reply(answer):
 
 @app.post("/v1/responses")
 async def respond(body: dict):
-    assert {t["name"] for t in body["tools"]} == {"select_entities", "replace_component", "list_folder", "search_designs", "set_joint_limits", "check_motion", "list_joints", "check_interference", "read_chat_turn", "list_open_documents", "get_active_document_name", "get_design_summary", "get_selection", "inspect_entity", "measure_distance", "list_parameters", "get_fusion_expression_reference", "set_parameter"}
+    assert {t["name"] for t in body["tools"]} == {"list_timeline", "select_entities", "replace_component", "list_folder", "search_designs", "set_joint_limits", "check_motion", "list_joints", "check_interference", "read_chat_turn", "list_open_documents", "get_active_document_name", "get_design_summary", "get_selection", "inspect_entity", "measure_distance", "list_parameters", "get_fusion_expression_reference", "set_parameter"}
     inputs = body["input"]
     prompt = next(item["content"] for item in reversed(inputs) if item.get("role") == "user")
     last = inputs[-1]
@@ -76,6 +76,12 @@ async def respond(body: dict):
             output = reply(f'The upper limit is {result["after"]["maximum"]:g} mm.')
         elif inputs[-2]["name"] == "check_motion":
             output = reply(f'Checked {len(result["samples"])} positions; restored.')
+        elif inputs[-2]["name"] == "list_timeline":
+            args = json.loads(inputs[-2]["arguments"])
+            if result["next_offset"] is None:
+                output = reply(f'{result["document_name"]}: {result["warnings"]} warnings and {result["errors"]} errors.')
+            else:
+                output = call("list_timeline", **(args | {"offset": result["next_offset"]}))
         elif inputs[-2]["name"] == "list_joints":
             if prompt == "cap slider at 8 mm":
                 joint = result["joints"][0]
@@ -127,6 +133,9 @@ async def respond(body: dict):
     elif prompt in ("list assembly joints", "sweep my slider", "cap slider at 8 mm"):
         start = json.loads(inputs[-2]["content"])
         output = call("list_joints", target_document_id=start["starting_document_id"], offset=0)
+    elif prompt == "check timeline issues":
+        start = json.loads(inputs[-2]["content"])
+        output = call("list_timeline", target_document_id=start["starting_document_id"], filter="issues", offset=0)
     elif prompt == "look up conditional expression syntax":
         output = call("get_fusion_expression_reference")
     elif prompt == "recall first prompt":

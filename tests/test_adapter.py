@@ -73,6 +73,16 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
         await self.call("p", tool=tool, target_document_id="a", arguments={"offset": 100})
         self.assertEqual(await self.dispatched_call(tool, "a", {"offset": 100}), "p")
 
+    async def test_timeline_page_validates_filter_offset_and_target(self):
+        tool = "list_timeline"
+        args = {"filter": "issues", "offset": 4}
+        for change in ({"filter": "healthy"}, {"offset": -1}, {"offset": True}, {"extra": 1}):
+            reply = await self.call("t", tool=tool, target_document_id="a", arguments=args | change)
+            self.assertEqual(reply["code"], "invalid_arguments")
+        self.assertEqual((await self.call("t", tool=tool, arguments=args))["code"], "invalid_arguments")
+        self.assertEqual((await self.call("t", tool=tool, target_document_id="a", arguments=args))["type"], "tool_received")
+        self.assertEqual(await self.dispatched_call(tool, "a", args), "t")
+
     async def test_parameter_decision_is_bound_to_the_original_run_and_replayed(self):
         fields = {"tool": "set_parameter", "arguments": {"name": "width", "expected_expression": "8 mm",
                                                          "expression": "4 mm"}, "target_document_id": "doc"}

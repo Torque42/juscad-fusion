@@ -6,3 +6,14 @@
 - Base design discussions and implementation decisions on what makes the production harness capable, correct, and fast for engineers using Fusion. Favor simplicity where it serves that goal. Define the intended behavior independently of planned tests, demos, and fixtures. Derive tests from that behavior and revise them when it changes.
 - Keep `SPECS.md` concise and current. Record agreed software specifications and indicate which are implemented and which are pending.
 - Show the user the proposed change and get permission before creating or updating `SPECS.md`.
+
+## Worker workflow
+
+- The main chat owns design discussions, approvals, and handoffs. Use subagents under this chat so the user can discuss the next item while approved work proceeds. Give each worker the agreed contract, relevant decisions, checkout, and scope. Relay any new decision to affected workers.
+- For each approved implementation, assign three workers. Use GPT-6.2 Sol (`gpt-6.2-sol`) with extra-high reasoning effort (`xhigh`) for all three.
+  1. **Implementer and tester.** One worker owns the change across the adapter and backend, plus any affected Pilot code. It runs its own rigorous tests, including edge cases, interactions with existing tools, and live Fusion or Pilot checks where applicable. It hands off the exact revision or unchanged working tree, test results, and known gaps.
+  2. **Independent tester.** Starting from that handoff, independently exercise the agreed behavior through the relevant entry points. Probe failure cases and assumptions the implementer’s tests may have missed. Report reproducible failures and what was verified.
+  3. **Code reviewer.** Starting from the same handoff, review the diff and affected callers against the contract. Check correctness, regressions, failure handling, and maintainability. Report actionable findings with file locations.
+- Run workers 2 and 3 in parallel after worker 1 finishes implementation and testing. Keep their review target stable. Coordinate access to the shared Fusion desktop explicitly so one worker’s actions cannot invalidate another’s results.
+- The implementer owns fixes and reruns affected tests. Have the tester verify fixes and the reviewer recheck affected code before declaring the change complete. Bring important design decisions back to the user.
+- Return to the discussion after dispatch. Report material findings, blockers, and final verification in the main chat so the user can follow the work without managing the workers.

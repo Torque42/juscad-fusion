@@ -16,6 +16,7 @@ from .distance import DistanceResult
 from .interference import InterferenceResult
 from .joint_limits import LimitEdit
 from .joints import JointPage
+from .timeline import TimelinePage
 from .motion import MotionResult
 from .documents import DocumentInventory
 from .inspection import returned_refs, valid_inspection
@@ -44,6 +45,11 @@ TOOL_DESCRIPTIONS = {
                     "both ends, up to 101 samples. Compare visible-solid overlaps at each achieved position with "
                     "the baseline. Report sampling interval, incomplete checks, omitted pairs and any unreached "
                     "position. Never infer continuous clearance or attribute pre-existing overlaps to the joint.",
+    "list_timeline": "Read the recorded modeling history or only its warnings/errors from an open design. "
+                     "Start at offset 0 and follow next_offset using the same target and filter. Counts include all observed "
+                     "entries before filtering or paging. Report unavailable history, unreadable groups, unknown health and "
+                     "truncated diagnostics when relevant. Suppressed and rolled-back features are excluded from current computation. "
+                     "An index is a zero-based Fusion timeline position. A non-null group_index is the child position in a collapsed group.",
     "list_joints": "List standard and as-built joints across the target assembly, including nested placements. "
                    "Read endpoint paths, joint type, lock and suppression, and hinge/slider positions and limits. "
                    "An absent motion bound is disabled. A null field is unavailable. This inventory excludes rigid "
@@ -99,6 +105,8 @@ PARAMETERS = {
     "read_chat_turn": {"turn": {"type": "integer", "minimum": 1}, "offset": {"type": "integer", "minimum": 0}},
     "set_parameter": {key: {"type": "string", "minLength": 1}
                       for key in ("target_document_id", "name", "expected_expression", "expression")},
+    "list_timeline": {"target_document_id": {"type": "string"}, "filter": {"type": "string", "enum": ["all", "issues"]},
+                      "offset": {"type": "integer", "minimum": 0}},
     "list_joints": {"target_document_id": {"type": "string"}, "offset": {"type": "integer", "minimum": 0}},
     "list_parameters": {"target_document_id": {"type": "string"}, "offset": {"type": "integer", "minimum": 0}},
     "get_design_summary": {"target_document_id": {"type": "string"}},
@@ -116,6 +124,11 @@ EXPRESSION_REFERENCE = (BACKEND_DIR / "references" / "fusion_design_expressions.
 
 
 def valid_result(tool, result, target=None, args=None):
+    if tool == "list_timeline":
+        try:
+            return (fits_result_budget(result) and TimelinePage.model_validate(result).matches(args["filter"], args["offset"]))
+        except (ValueError, TypeError, KeyError):
+            return False
     if tool in CATALOGUE or tool == "replace_component":
         try:
             if not fits_result_budget(result):
@@ -212,7 +225,9 @@ def validate_call(name, args, documents, refs, parameters, joints=None, versions
     target = args.get("target_document_id")
     if "target_document_id" in keys and not (name in CATALOGUE and target is None) and (not isinstance(target, str) or target not in documents):
         reject("Unknown target document. Use list_open_documents for current IDs.")
-    if name in (*CATALOGUE, "list_parameters", "list_joints") and (type(args["offset"]) is not int or args["offset"] < 0):
+    if name == "list_timeline" and args["filter"] not in ("all", "issues"):
+        reject("Use timeline filter all or issues.")
+    if name in (*CATALOGUE, "list_parameters", "list_joints", "list_timeline") and (type(args["offset"]) is not int or args["offset"] < 0):
         reject("Page offset must be a nonnegative integer.")
     if name in CATALOGUE:
         for key in ("project", "folder_id", "query"):

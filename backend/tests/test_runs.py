@@ -276,6 +276,29 @@ class RunTests(BackendServerCase):
         self.assertEqual(record["answer"], "Gear: parameter list complete.")
         self.assertEqual([c["arguments"] for c in record["tool_calls"]], [{"offset": 0}, {"offset": 103}])
 
+    async def test_timeline_issue_pages_keep_their_target_and_native_positions(self):
+        ws, _, adapter = await self.connect_design()
+        _, turn = await self.submit(adapter, "check timeline issues")
+        run = turn["run_id"]
+        page = {"document_name": "Housing_A", "filter": "issues", "timeline_status": "available",
+                "total": 15, "warnings": 1, "errors": 1, "unknown_health": 2, "unreadable_groups": 0}
+        warning = {"index": 4, "group_index": 2, "name": "Cut", "type": "adsk::fusion::ExtrudeFeature",
+                   "health": "warning", "message": "No target body"}
+        error = {**warning, "index": 13, "group_index": None, "health": "error", "message": "Profile lost"}
+        for offset, row in enumerate([warning, error]):
+            call = json.loads(await asyncio.wait_for(ws.recv(), 4))
+            self.assertEqual((call["tool"], call["target_document_id"], call["arguments"]),
+                             ("list_timeline", "a", {"filter": "issues", "offset": offset}))
+            if offset == 0:
+                await self.snapshot(ws, "b")
+            await self.send(ws, "tool_result", run_id=run, tool_call_id=call["tool_call_id"],
+                            result={**page, "entries": [row], "next_offset": 1 if offset == 0 else None})
+        record = await self.state(run, "completed")
+        self.assertEqual(record["answer"], "Housing_A: 1 warnings and 1 errors.")
+        self.assertEqual([c["arguments"] for c in record["tool_calls"]],
+                         [{"filter": "issues", "offset": 0}, {"filter": "issues", "offset": 1}])
+        self.assertEqual([c["result"]["entries"][0] for c in record["tool_calls"]], [warning, error])
+
     async def test_closed_summary_target_cancels_and_releases_adapter(self):
         ws, _, adapter = await self.connect_design()
         ids = await self.dispatch_summary(ws, adapter)
