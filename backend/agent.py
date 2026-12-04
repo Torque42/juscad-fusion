@@ -12,6 +12,7 @@ from starlette.websockets import WebSocketDisconnect
 
 from .design_summary import valid_summary
 from .distance import DistanceResult
+from .interference import InterferenceResult
 from .documents import DocumentInventory
 from .inspection import returned_refs, valid_inspection
 from .parameters import EditResult, ParameterPage, edit_message
@@ -20,6 +21,10 @@ from .tool_results import model_json
 
 log = logging.getLogger("uvicorn.error.juscad")
 TOOL_DESCRIPTIONS = {
+    "check_interference": "Detect positive-volume overlaps in a design. Pass targets=[] for all visible solids, "
+                          "one body/occurrence ref against the visible remainder, or multiple refs against each other. "
+                          "Explicit placements include hidden solids and descendants. Returns body pairs and available "
+                          "overlap volumes in mm³. Check complete, issues, and omission counts before concluding.",
     "read_chat_turn": "Read a page of a previous turn in this chat, including tool evidence and outcome. "
                       "Turn numbers start at 1. Start offset at 0 and follow next_offset.",
     "set_parameter": "Edit one numeric Fusion parameter. First read list_parameters on this turn. "
@@ -48,6 +53,7 @@ REF_SCHEMA = {"type": "object", "properties": REF_PROPERTIES,
               "required": list(REF_PROPERTIES), "additionalProperties": False}
 REF_KEYS = {"inspect_entity": ("ref",), "measure_distance": ("first", "second")}
 PARAMETERS = {
+    "check_interference": {"target_document_id": {"type": "string"}, "targets": {"type": "array", "items": REF_SCHEMA}},
     "read_chat_turn": {"turn": {"type": "integer", "minimum": 1}, "offset": {"type": "integer", "minimum": 0}},
     "set_parameter": {key: {"type": "string", "minLength": 1}
                       for key in ("target_document_id", "name", "expected_expression", "expression")},
@@ -67,6 +73,12 @@ EXPRESSION_REFERENCE = (BACKEND_DIR / "references" / "fusion_design_expressions.
 
 
 def valid_result(tool, result, target=None):
+    if tool == "check_interference":
+        try:
+            InterferenceResult.model_validate(result)
+            return True
+        except ValidationError:
+            return False
     if tool == "set_parameter":
         try:
             EditResult.model_validate(result)
@@ -133,6 +145,18 @@ def validate_call(name, args, documents, refs, parameters):
             reject("The parameter name and both expressions must be nonempty strings.")
         if parameters.get((target, args["name"])) != args["expected_expression"]:
             reject("Read list_parameters this turn and use the exact name and current expression.")
+    if name == "check_interference":
+        if not isinstance(args["targets"], list):
+            reject("targets must be an array of current-turn body or occurrence references.")
+        for ref in args["targets"]:
+            if (not isinstance(ref, dict) or set(ref) != set(REF_PROPERTIES)
+                    or ref["document_id"] != target or not isinstance(ref["entity_token"], str)
+                    or (target, ref["entity_token"]) not in refs):
+                reject("Use exact references from this turn in the target design.")
+        token_args = {"tokens": [ref["entity_token"] for ref in args["targets"]]}
+        # Leave room in the adapter's 64 KiB WebSocket frame for routing metadata.
+        if len(model_json(token_args).encode()) > 60 * 1024:
+            reject("The target list exceeds the adapter message size. Use fewer or broader placements.")
     for key in REF_KEYS.get(name, ()):
         ref = args[key]
         if (not isinstance(ref, dict) or set(ref) != set(REF_PROPERTIES)
@@ -166,7 +190,10 @@ async def execute(store, session, run, name, args, target_name=None, assistant_t
             raise ToolError(result["error"], "history_read_failed")
         await store.call_state(call, "completed", result=result)
         return result
-    if name == "measure_distance":
+    if name == "check_interference":
+        target = args["target_document_id"]
+        arguments = {"tokens": [ref["entity_token"] for ref in args["targets"]]}
+    elif name == "measure_distance":
         target = args["first"]["document_id"]
         arguments = {"first_token": args["first"]["entity_token"], "second_token": args["second"]["entity_token"]}
     elif name == "inspect_entity":

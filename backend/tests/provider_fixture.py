@@ -21,7 +21,7 @@ def reply(answer):
 
 @app.post("/v1/responses")
 async def respond(body: dict):
-    assert {t["name"] for t in body["tools"]} == {"read_chat_turn", "list_open_documents", "get_active_document_name", "get_design_summary", "get_selection", "inspect_entity", "measure_distance", "list_parameters", "get_fusion_expression_reference", "set_parameter"}
+    assert {t["name"] for t in body["tools"]} == {"check_interference", "read_chat_turn", "list_open_documents", "get_active_document_name", "get_design_summary", "get_selection", "inspect_entity", "measure_distance", "list_parameters", "get_fusion_expression_reference", "set_parameter"}
     inputs = body["input"]
     prompt = next(item["content"] for item in reversed(inputs) if item.get("role") == "user")
     last = inputs[-1]
@@ -46,7 +46,10 @@ async def respond(body: dict):
                 names = [d["name"] for d in result["documents"]]
                 output = reply("Open designs: " + ", ".join(names) if names else "No open designs.")
         elif inputs[-2]["name"] == "get_selection":
-            if prompt == "measure my selected pair":
+            if prompt == "check selected solids":
+                output = call("check_interference", target_document_id=result["document_id"],
+                              targets=[item["ref"] for item in result["items"]])
+            elif prompt == "measure my selected pair":
                 output = call("measure_distance", first=result["items"][0]["ref"], second=result["items"][1]["ref"])
             elif prompt in ("inspect my selected face", "inspect its owning body"):
                 output = call("inspect_entity", ref=result["items"][0]["ref"])
@@ -72,6 +75,8 @@ async def respond(body: dict):
                 output = call("list_parameters", target_document_id=args["target_document_id"], offset=result["next_offset"])
         elif inputs[-2]["name"] == "set_parameter":
             output = reply("The width is " + result["current"]["expression"] + ".")
+        elif inputs[-2]["name"] == "check_interference":
+            output = reply(f'{len(result["pairs"])} overlaps.')
         elif inputs[-2]["name"] == "measure_distance":
             output = reply(f'Minimum distance: {result["distance"]:g} {result["unit"]}.')
         elif inputs[-2]["name"] == "inspect_entity":
@@ -105,7 +110,7 @@ async def respond(body: dict):
     elif prompt == "provider failure":
         raise HTTPException(403, "fixture provider rejection")
     else:
-        requested = {"repeated invalid call": "unknown_tool", "request unknown tool": "unknown_tool", "list then read active": "list_open_documents",
+        requested = {"check selected solids": "get_selection", "repeated invalid call": "unknown_tool", "request unknown tool": "unknown_tool", "list then read active": "list_open_documents",
                      "list open designs": "list_open_documents", "what is selected?": "get_selection",
                      "summarize the selected design": "get_selection", "inspect my selected face": "get_selection",
                      "inspect its owning body": "get_selection", "measure my selected pair": "get_selection"}

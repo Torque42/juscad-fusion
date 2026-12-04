@@ -385,7 +385,7 @@ class RunStore:
                         {"name": doc["name"], "active": doc["document_id"] == inventory["active_document_id"]}
                         for doc in inventory["documents"]
                     ]}
-                if record["name"] in ("inspect_entity", "measure_distance"):
+                if record["name"] in ("inspect_entity", "measure_distance", "check_interference"):
                     record["arguments"] = {}
                     if record["name"] == "inspect_entity" and record["result"] is not None:
                         record["result"] = pilot_inspection(record["result"])

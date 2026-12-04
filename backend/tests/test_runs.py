@@ -549,6 +549,29 @@ class RunTests(BackendServerCase):
         self.assertEqual(raw["arguments"]["ref"], face)
         self.assertEqual(raw["result"]["owning_body"]["ref"], body)
 
+    async def test_interference_selection_dispatch_and_result(self):
+        ws, _, adapter = await self.connect_design()
+        _, turn = await self.submit(adapter, "check selected solids")
+        run = turn["run_id"]
+        cmd = json.loads(await asyncio.wait_for(ws.recv(), 4))
+        self.assertEqual(cmd["tool"], "get_selection")
+        tokens = ["first-body", "second-placement"]
+        items = [{"type": kind, "label": None, "ref": {"document_id": "a", "entity_token": token}}
+                 for token, kind in zip(tokens, ["BRepBody", "Occurrence"])]
+        await self.send(ws, "tool_result", run_id=run, tool_call_id=cmd["tool_call_id"],
+                        result={"document_id": "a", "document_name": "Rack", "items": items, "total": 2, "omitted": 0})
+        cmd = json.loads(await asyncio.wait_for(ws.recv(), 4))
+        self.assertEqual((cmd["tool"], cmd["target_document_id"], cmd["arguments"]),
+                         ("check_interference", "a", {"tokens": tokens}))
+        result = {"document_name": "Rack", "body_count": 2, "scope": "between_targets", "complete": True,
+                  "issues": [], "pairs": [], "omitted_issues": 0, "omitted_pairs": 0}
+        await self.send(ws, "tool_result", run_id=run, tool_call_id=cmd["tool_call_id"], result=result)
+        record = await self.state(run, "completed")
+        self.assertEqual(record["answer"], "0 overlaps.")
+        self.assertEqual(record["tool_calls"][-1]["result"], result)
+        for token in tokens:
+            self.assertNotIn(token, json.dumps(record))
+
     async def test_measure_pair_after_switch_keeps_reference_order_and_privacy(self):
         ws, _, adapter = await self.connect_design()
         _, turn = await self.submit(adapter, "measure my selected pair")
