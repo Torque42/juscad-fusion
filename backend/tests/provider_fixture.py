@@ -21,7 +21,7 @@ def reply(answer):
 
 @app.post("/v1/responses")
 async def respond(body: dict):
-    assert {t["name"] for t in body["tools"]} == {"check_interference", "read_chat_turn", "list_open_documents", "get_active_document_name", "get_design_summary", "get_selection", "inspect_entity", "measure_distance", "list_parameters", "get_fusion_expression_reference", "set_parameter"}
+    assert {t["name"] for t in body["tools"]} == {"list_joints", "check_interference", "read_chat_turn", "list_open_documents", "get_active_document_name", "get_design_summary", "get_selection", "inspect_entity", "measure_distance", "list_parameters", "get_fusion_expression_reference", "set_parameter"}
     inputs = body["input"]
     prompt = next(item["content"] for item in reversed(inputs) if item.get("role") == "user")
     last = inputs[-1]
@@ -60,6 +60,12 @@ async def respond(body: dict):
         elif inputs[-2]["name"] == "get_fusion_expression_reference":
             assert "if(plate_width < 100 mm; 4; 6)" in result["reference"]
             output = reply("Use a semicolon between function arguments.")
+        elif inputs[-2]["name"] == "list_joints":
+            if result["next_offset"] is None:
+                output = reply(f'{result["document_name"]}: {result["total"]} joints.')
+            else:
+                args = json.loads(inputs[-2]["arguments"])
+                output = call("list_joints", target_document_id=args["target_document_id"], offset=result["next_offset"])
         elif inputs[-2]["name"] == "list_parameters":
             if prompt == "halve all dimensions":
                 output = call("inspect_entity", ref={"entity_token":"invented", "document_id":"a"})
@@ -90,6 +96,9 @@ async def respond(body: dict):
         else:
             name = result["name"]
             output = reply(f"The active design is {name}." if name is not None else "No design is active.")
+    elif prompt == "list assembly joints":
+        start = json.loads(inputs[-2]["content"])
+        output = call("list_joints", target_document_id=start["starting_document_id"], offset=0)
     elif prompt == "look up conditional expression syntax":
         output = call("get_fusion_expression_reference")
     elif prompt == "recall first prompt":

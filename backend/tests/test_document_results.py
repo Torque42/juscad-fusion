@@ -67,6 +67,18 @@ class DocumentResultTests(unittest.TestCase):
                        {"label": "齒" * 12000}):
             self.assertFalse(valid_result("inspect_entity", result | change, "a"))
 
+    def test_joints_reject_inconsistent_units_nonfinite_motion_and_invalid_paging(self):
+        motion = {"unit": "deg", "value": 45, "maximum": None}
+        row = {"name": "Axis", "source": "standard", "type": "revolute", "assembly_path": None,
+               "occurrence_one": None, "occurrence_two": "Pin:1", "locked": True,
+               "suppressed": False, "motion": motion}
+        page = {"document_name": "Box", "total": 1, "joints": [row], "next_offset": None}
+        self.assertTrue(valid_result("list_joints", page))
+        for update in ({"next_offset": 1}, {"total": 0}, {"joints": [row | {"locked": 0}]},
+                       {"joints": [row | {"motion": motion | {"unit": "mm"}}]},
+                       {"joints": [row | {"motion": motion | {"value": float("inf")}}]}):
+            self.assertFalse(valid_result("list_joints", page | update))
+
     def test_distance_result_requires_finite_distance_and_valid_optional_points(self):
         result = {"document_name": "A", "distance": 0, "unit": "mm", "coordinate_frame": "design_root",
                   "point_one": None, "point_two": [0, 0, 0]}

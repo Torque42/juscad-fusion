@@ -166,6 +166,26 @@ class RunTests(BackendServerCase):
         self.assertEqual((call["name"], call["status"]), ("get_fusion_expression_reference", "completed"))
         self.assertEqual(record["answer"], "Use a semicolon between function arguments.")
 
+    async def test_joint_pages_keep_target_and_preserve_one_sided_limits(self):
+        ws, _, adapter = await self.connect_design()
+        _, turn = await self.submit(adapter, "list assembly joints")
+        run = turn["run_id"]
+        row = {"name": "Travel", "source": "standard", "type": "slider", "assembly_path": None,
+               "occurrence_one": "Rail:1", "occurrence_two": "Guide:1", "locked": False, "suppressed": False,
+               "motion": {"unit": "mm", "value": 0, "minimum": -2.5}}
+        for offset, continuation in [(0, 1), (1, None)]:
+            call = json.loads(await asyncio.wait_for(ws.recv(), 4))
+            self.assertEqual((call["tool"], call["target_document_id"], call["arguments"]),
+                             ("list_joints", "a", {"offset": offset}))
+            if offset == 0:
+                await self.snapshot(ws, "b")
+            await self.send(ws, "tool_result", run_id=run, tool_call_id=call["tool_call_id"],
+                            result={"document_name": "Gear", "total": 2, "joints": [row], "next_offset": continuation})
+        record = await self.state(run, "completed")
+        self.assertEqual(record["answer"], "Gear: 2 joints.")
+        self.assertEqual([c["arguments"] for c in record["tool_calls"]], [{"offset": 0}, {"offset": 1}])
+        self.assertEqual(record["tool_calls"][0]["result"]["joints"][0], row)
+
     async def test_parameter_pages_keep_the_target_across_a_tab_switch(self):
         ws, _, adapter = await self.connect_design()
         _, turn = await self.submit(adapter, "list the design parameters")

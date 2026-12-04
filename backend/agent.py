@@ -13,6 +13,7 @@ from starlette.websockets import WebSocketDisconnect
 from .design_summary import valid_summary
 from .distance import DistanceResult
 from .interference import InterferenceResult
+from .joints import JointPage
 from .documents import DocumentInventory
 from .inspection import returned_refs, valid_inspection
 from .parameters import EditResult, ParameterPage, edit_message
@@ -21,6 +22,10 @@ from .tool_results import model_json
 
 log = logging.getLogger("uvicorn.error.juscad")
 TOOL_DESCRIPTIONS = {
+    "list_joints": "List standard and as-built joints across the target assembly, including nested placements. "
+                   "Read endpoint paths, joint type, lock and suppression, and hinge/slider positions and limits. "
+                   "An absent motion bound is disabled. A null field is unavailable. This inventory excludes rigid "
+                   "groups and assembly constraints. Start at offset 0 and follow next_offset.",
     "check_interference": "Detect positive-volume overlaps in a design. Pass targets=[] for all visible solids, "
                           "one body/occurrence ref against the visible remainder, or multiple refs against each other. "
                           "Explicit placements include hidden solids and descendants. Returns body pairs and available "
@@ -57,6 +62,7 @@ PARAMETERS = {
     "read_chat_turn": {"turn": {"type": "integer", "minimum": 1}, "offset": {"type": "integer", "minimum": 0}},
     "set_parameter": {key: {"type": "string", "minLength": 1}
                       for key in ("target_document_id", "name", "expected_expression", "expression")},
+    "list_joints": {"target_document_id": {"type": "string"}, "offset": {"type": "integer", "minimum": 0}},
     "list_parameters": {"target_document_id": {"type": "string"}, "offset": {"type": "integer", "minimum": 0}},
     "get_design_summary": {"target_document_id": {"type": "string"}},
     **{tool: {key: REF_SCHEMA for key in keys} for tool, keys in REF_KEYS.items()},
@@ -91,9 +97,9 @@ def valid_result(tool, result, target=None):
         return valid_selection(result)
     if tool == "get_design_summary":
         return valid_summary(result, target)
-    if tool in ("measure_distance", "list_parameters"):
+    if tool in ("measure_distance", "list_parameters", "list_joints"):
         try:
-            schema = ParameterPage if tool == "list_parameters" else DistanceResult
+            schema = {"measure_distance": DistanceResult, "list_parameters": ParameterPage, "list_joints": JointPage}[tool]
             schema.model_validate(result)
             return True
         except ValidationError:
@@ -138,8 +144,8 @@ def validate_call(name, args, documents, refs, parameters):
     target = args.get("target_document_id")
     if "target_document_id" in keys and (not isinstance(target, str) or target not in documents):
         reject("Unknown target document. Use list_open_documents for current IDs.")
-    if name == "list_parameters" and (type(args["offset"]) is not int or args["offset"] < 0):
-        reject("Parameter offset must be a nonnegative integer.")
+    if name in ("list_parameters", "list_joints") and (type(args["offset"]) is not int or args["offset"] < 0):
+        reject("Page offset must be a nonnegative integer.")
     if name == "set_parameter":
         if not all(isinstance(v, str) and v.strip() for v in args.values()):
             reject("The parameter name and both expressions must be nonempty strings.")

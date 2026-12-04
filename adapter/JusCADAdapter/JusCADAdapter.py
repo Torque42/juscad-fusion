@@ -16,6 +16,7 @@ from .distance import measure_distance
 from .interference import check_interference
 from .inspection import InspectionError, inspect_entity
 from .parameter_edits import start_edit
+from .joints import list_joints
 from .parameters import list_parameters
 from .selection import read_selection
 from .transport import Adapter
@@ -167,10 +168,12 @@ class FusionAdapter:
                 return read_selection(None, None, None)
             name = next(doc["name"] for doc in snapshot["documents"] if doc["id"] == doc_id)
             return read_selection(doc_id, name, self.app.userInterface.activeSelections)
-        if tool in ("get_design_summary", "inspect_entity", "measure_distance", "list_parameters", "check_interference"):
+        if tool in ("get_design_summary", "inspect_entity", "measure_distance", "list_parameters", "list_joints", "check_interference"):
             doc = self.target_document(target)
             if tool == "check_interference":
                 return check_interference(doc, arguments["tokens"])
+            if tool == "list_joints":
+                return list_joints(doc, arguments["offset"])
             if tool == "list_parameters":
                 return list_parameters(doc, arguments["offset"])
             if tool == "measure_distance":
