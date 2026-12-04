@@ -77,8 +77,12 @@ class FusionInventoryTests(unittest.TestCase):
 
     def test_parameter_pages_skip_text_preserve_values_and_use_target_document(self):
         first, second = DesignDocument("Same"), DesignDocument("Same")
-        rows = [SimpleNamespace(name=f"p{i}", expression="10 mm", unit="mm", value=1, valueType=0)
+        rows = [SimpleNamespace(name=f"p{i}", expression="10 mm", unit="mm", value=1, valueType=0,
+                                dependencyParameters=SimpleNamespace(count=0))
                 for i in range(101)]
+        rows[0].dependencyParameters = SimpleNamespace(count=2, item=[rows[1], rows[100]].__getitem__)
+        rows[0].expression = "(p1 + p100) / 2"
+        rows[5].dependencyParameters = SimpleNamespace(count=1, item=Mock(side_effect=RuntimeError))
         rows.insert(100, SimpleNamespace(valueType=1))
         rows.append(SimpleNamespace(valueType=1))
         rows[-2].createdBy = SimpleNamespace(parentSketch=SimpleNamespace(name="Pitch sketch"))
@@ -93,14 +97,41 @@ class FusionInventoryTests(unittest.TestCase):
         self.assertEqual(len(page["parameters"]), 100)
         self.assertEqual(page["next_offset"], 101)
         self.assertEqual(page["parameters"][0]["value"], 10)
+        self.assertEqual(page["parameters"][0]["depends_on"], ["p1", "p100"])
+        self.assertIsNone(page["parameters"][5]["depends_on"])
+        rows[-2].name = "renamed_input"
+        self.assertEqual(read(0)["parameters"][0]["depends_on"], ["p1", "renamed_input"])
         rows[-2].value = -0.1
         last = read(page["next_offset"])
         self.assertIsNone(last["next_offset"])
-        self.assertEqual(last["parameters"], [{"name": "p100", "value": -1, "unit": "mm",
+        self.assertEqual(last["parameters"], [{"name": "renamed_input", "depends_on": [], "value": -1, "unit": "mm",
                                                "expression": "10 mm", "owning_feature": "Pitch sketch"}])
         self.assertIsNone(page["parameters"][0]["owning_feature"])
         self.assertEqual(read(999)["parameters"], [])
         self.assertIs(self.app.activeDocument, second)
+
+    def test_nested_formula_preserves_fusion_reported_upstream_parameters(self):
+        def parameter(name, expression, value, *upstream):
+            return SimpleNamespace(name=name, expression=expression, value=value, valueType=0, unit="mm",
+                                   dependencyParameters=SimpleNamespace(count=len(upstream), item=upstream.__getitem__))
+
+        thickness = parameter("plate_thickness", "4 mm", 0.4)
+        width = parameter("gear_width", "plate_thickness * 2", 0.8, thickness)
+        doubled = parameter("doubled_width", "gear_width * 2", 1.6, width, thickness)
+        parameters = [thickness, width, doubled]
+        doc = DesignDocument("Gear")
+        doc.design = SimpleNamespace(allParameters=SimpleNamespace(count=len(parameters), item=parameters.__getitem__),
+                                     unitsManager=SimpleNamespace(convert=lambda value, src, dst: value * 10))
+        self.app.documents = [doc]
+        self.app.activeDocument = doc
+        target = self.adapter.snapshot()["active_document_id"]
+        page = self.adapter.read_tool("list_parameters", target, {"offset": 0})
+        rows = {row["name"]: row for row in page["parameters"]}
+        self.assertEqual(rows["doubled_width"]["expression"], "gear_width * 2")
+        self.assertCountEqual(rows["doubled_width"]["depends_on"], ["gear_width", "plate_thickness"])
+        self.assertEqual(rows["gear_width"]["expression"], "plate_thickness * 2")
+        self.assertEqual(rows["gear_width"]["depends_on"], ["plate_thickness"])
+        self.assertEqual(rows["plate_thickness"]["depends_on"], [])
 
     def test_selection_uses_the_design_and_picks_at_execution(self):
         empty = {"document_id": None, "document_name": None, "items": [], "total": 0, "omitted": 0}

@@ -158,11 +158,19 @@ class RunTests(BackendServerCase):
         self.assertEqual(command["arguments"], {})
         return {"run_id": run, "tool_call_id": command["tool_call_id"]}
 
+    async def test_expression_reference_completes_without_an_adapter_reply(self):
+        _, _, adapter = await self.connect_design()
+        _, turn = await self.submit(adapter, "look up conditional expression syntax")
+        record = await self.state(turn["run_id"], "completed")
+        call, = record["tool_calls"]
+        self.assertEqual((call["name"], call["status"]), ("get_fusion_expression_reference", "completed"))
+        self.assertEqual(record["answer"], "Use a semicolon between function arguments.")
+
     async def test_parameter_pages_keep_the_target_across_a_tab_switch(self):
         ws, _, adapter = await self.connect_design()
         _, turn = await self.submit(adapter, "list the design parameters")
         run = turn["run_id"]
-        row = {"name": "teeth", "unit": None, "value": 24, "expression": "24", "owning_feature": None}
+        row = {"name": "teeth", "unit": None, "value": 24, "expression": "24", "owning_feature": None, "depends_on": []}
         for offset, continuation in [(0, 103), (103, None)]:
             call = json.loads(await asyncio.wait_for(ws.recv(), 4))
             self.assertEqual(call["tool"], "list_parameters")

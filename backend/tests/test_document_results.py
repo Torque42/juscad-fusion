@@ -4,6 +4,14 @@ from backend.agent import valid_result
 
 
 class DocumentResultTests(unittest.TestCase):
+    def test_parameter_input_names_allow_legacy_rows_and_reject_invalid_types(self):
+        row = {"name": "width", "expression": "2 * thickness", "value": 12, "unit": "mm", "owning_feature": None}
+        for extra, valid in [({}, True), ({"depends_on": ["thickness"]}, True), ({"depends_on": None}, True),
+                             ({"depends_on": "thickness"}, False), ({"depends_on": [1]}, False)]:
+            with self.subTest(extra=extra):
+                page = {"document_name": "Plate", "parameters": [row | extra], "next_offset": None}
+                self.assertEqual(valid_result("list_parameters", page), valid)
+
     def test_reject_malformed_tool_results(self):
         doc = {"document_id": "a", "name": "Design"}
         empty = {"documents": [], "active_document_id": None}

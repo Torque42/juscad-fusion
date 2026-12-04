@@ -22,6 +22,15 @@ def owning_feature(parameter):
         return None
 
 
+def upstream_parameter_names(parameter):
+    try:
+        inputs = parameter.dependencyParameters
+        return [inputs.item(index).name for index in range(inputs.count)]
+    except (AttributeError, RuntimeError):
+        # Fusion can return a null item or invalidate its native object.
+        return None
+
+
 def parameter_value(parameter, units, unit):
     try:
         value = parameter.value
@@ -52,6 +61,7 @@ def list_parameters(doc, offset):
         rows.append({
             "name": parameter.name,
             "expression": parameter.expression,
+            "depends_on": upstream_parameter_names(parameter),
             "value": parameter_value(parameter, design.unitsManager, unit),
             "unit": unit or None,
             "owning_feature": owning_feature(parameter),
