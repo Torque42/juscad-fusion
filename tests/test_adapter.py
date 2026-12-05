@@ -93,6 +93,42 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(receipt["type"], "tool_received")
         self.assertEqual(await self.dispatched_call(tool, "a"), "d")
 
+    async def test_physical_properties_requires_open_document_and_optional_exact_token(self):
+        tool = "get_physical_properties"
+        fields = {"tool": tool, "target_document_id": "assembly", "arguments": {}}
+        for bad in ({"target_document_id": None}, {"target_document_id": " "},
+                    {"arguments": {"file_id": "saved"}}, {"arguments": {"entity_token": ""}},
+                    {"arguments": {"entity_token": None}}, {"arguments": []},
+                    {"arguments": {"entity_token": "nested", "extra": True}}):
+            with self.subTest(bad=bad):
+                self.assertEqual((await self.call("invalid", **(fields | bad)))["code"], "invalid_arguments")
+        for call_id, arguments in (("design", {}), ("occurrence", {"entity_token": "nested"})):
+            receipt = await self.call(call_id, **(fields | {"arguments": arguments}))
+            self.assertEqual(receipt["type"], "tool_received")
+            self.assertEqual(await self.dispatched_call(tool, "assembly", arguments), call_id)
+            self.adapter.finished(call_id, {"result": {"document_name": "Assembly"}})
+            reply = await self.read()
+            self.assertEqual(await self.call(call_id, "get_tool_status"), reply)
+
+    async def test_save_requires_target_and_replays_only_its_original_outcome(self):
+        fields = {"tool": "save_design", "target_document_id": "a"}
+        for change in ({"target_document_id": ""}, {"target_document_id": None},
+                       {"arguments": None}, {"arguments": {"file_id": "x"}}):
+            self.assertEqual((await self.call("save", **(fields | change)))["code"], "invalid_arguments")
+        receipt = await self.call("save", **fields)
+        self.assertEqual(receipt["type"], "tool_received")
+        self.assertEqual(await self.dispatched_call("save_design", "a"), "save")
+        self.assertEqual(await self.call("save", **fields), receipt)
+        self.assertEqual((await self.call("save", **(fields | {"target_document_id": "b"})))["code"], "call_id_conflict")
+        self.adapter.finished("save", {"result": {"status": "saved", "document_id": "a",
+                                                 "document_name": "A", "cloud_completion": "unverified"}})
+        outcome = await self.read()
+        await self.socket.close()
+        await self.connect("reconnect")
+        self.assertEqual(await self.call("save", "get_tool_status"), outcome)
+        self.assertEqual(await self.call("save", **fields), outcome)
+        self.assertTrue(self.dispatched.empty())
+
     async def test_parameter_decision_is_bound_to_the_original_run_and_replayed(self):
         fields = {"tool": "set_parameter", "arguments": {"name": "width", "expected_expression": "8 mm",
                                                          "expression": "4 mm"}, "target_document_id": "doc"}
@@ -173,6 +209,22 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.dispatched.empty())
         await self.call("three", tool=tool)
         self.assertEqual(await self.dispatched_call(tool), "three")
+
+    async def test_active_command_metadata_survives_disconnect_and_duplicate_requests(self):
+        fields = {"tool": "replace_component", "target_document_id": "a",
+                  "arguments": {"entity_token": "placed", "replacement_version_id": "pulley-v2"}}
+        self.assertEqual((await self.call("replace", **fields))["type"], "tool_received")
+        self.assertEqual(await self.dispatched_call(fields["tool"], "a", fields["arguments"]), "replace")
+        await self.socket.close()
+        self.adapter.finished("replace", {"error": "Replacement did not start: finish Fusion command Extrude",
+                                          "code": "fusion_command_active", "command_id": "Extrude"})
+        await self.connect("reconnect")
+        result = await self.call("replace", "get_tool_status")
+        self.assertEqual(result, {"v": 1, "run_id": "run", "tool_call_id": "replace", "type": "tool_result",
+                                  "error": "Replacement did not start: finish Fusion command Extrude",
+                                  "code": "fusion_command_active", "command_id": "Extrude"})
+        self.assertEqual(await self.call("replace", **fields), result)
+        self.assertTrue(self.dispatched.empty())
 
     async def test_summary_reconnect_replays_only_the_original_target(self):
         tool = "get_design_summary"

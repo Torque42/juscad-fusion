@@ -115,9 +115,10 @@ class RunStore:
                             SELECT CASE WHEN name='check_motion' THEN 'Backend restarted during a motion sweep'
                                         WHEN name='replace_component' THEN 'Backend restarted during a component replacement'
                                         WHEN name='set_joint_limits' THEN 'Backend restarted during a joint-limit edit'
+                                        WHEN name='save_design' THEN 'Backend restarted during a design save'
                                         ELSE 'Backend restarted during an edit to ' || (arguments->>'name') END ||
                                    COALESCE(' in ' || document_name, '') || '. Inspect the design before retrying.'
-                            FROM tool_calls WHERE run_id=r.run_id AND name IN ('set_parameter','check_motion','set_joint_limits','replace_component') AND status='unknown'
+                            FROM tool_calls WHERE run_id=r.run_id AND name IN ('set_parameter','check_motion','set_joint_limits','replace_component','save_design') AND status='unknown'
                             LIMIT 1), 'backend_restarted'), updated_at=now()
                         WHERE status IN ('running','waiting_for_fusion')
                     """)
@@ -388,7 +389,7 @@ class RunStore:
                         {"name": doc["name"], "active": doc["document_id"] == inventory["active_document_id"]}
                         for doc in inventory["documents"]
                     ]}
-                if record["name"] in ("inspect_entity", "measure_distance", "check_interference", "select_entities"):
+                if record["name"] in ("inspect_entity", "measure_distance", "get_physical_properties", "check_interference", "select_entities"):
                     record["arguments"] = {}
                     if record["name"] == "inspect_entity" and record["result"] is not None:
                         record["result"] = pilot_inspection(record["result"])
@@ -408,6 +409,10 @@ class RunStore:
                         joint.pop("ref", None)
                 if record["name"] in ("list_parameters", "list_joints", "list_timeline", "set_parameter"):
                     record["arguments"].pop("target_document_id", None)
+                if record["name"] == "save_design":
+                    record["arguments"].pop("target_document_id", None)
+                    if record["result"] is not None:
+                        record["result"].pop("document_id", None)
                 if record["name"] in ("get_design_summary", "check_duplicate_placements"):
                     record["arguments"] = {}
                     if record["result"] is not None:

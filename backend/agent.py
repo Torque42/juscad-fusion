@@ -22,11 +22,17 @@ from .motion import MotionResult
 from .documents import DocumentInventory
 from .inspection import returned_refs, valid_inspection
 from .parameters import EditResult, ParameterPage, edit_message
+from .physical_properties import PhysicalPropertiesResult
 from .selection import valid_selection
 from .tool_results import fits_result_budget, model_json
 
 log = logging.getLogger("uvicorn.error.juscad")
 CATALOGUE = ("search_designs", "list_folder")
+EDIT_NOT_STARTED = {
+    "replace_component": "Replacement did not start:",
+    "set_joint_limits": "Joint limits were not edited:",
+    "check_motion": "Sweep did not start:",
+}
 TOOL_DESCRIPTIONS = {
     "search_designs": "Recursively search saved Fusion design names and folder paths. Use search terms, then refine or browse. "
                       "target_document_id selects the assembly's project (null for the Data Panel project). "
@@ -67,6 +73,9 @@ TOOL_DESCRIPTIONS = {
     "set_parameter": "Edit one numeric Fusion parameter. First read list_parameters on this turn. "
                      "Use its exact design ID, parameter name and current expression as expected_expression. "
                      "Supply the requested right-hand-side Fusion expression. A warning pauses for the engineer.",
+    "save_design": "Only on an explicit save request, save all pending changes to one open Fusion design in its existing file. "
+                   "Use the intended target_document_id. Already saved means no pending changes. "
+                   "A saved result confirms the Fusion desktop save. Cloud completion is unverified.",
     "get_fusion_expression_reference": "Look up numeric Fusion Design parameter expression syntax and unit rules, "
                                        "including functions and conditionals. Takes no arguments.",
     "list_parameters": "Read numeric user and model parameters of one open design, including expressions, "
@@ -75,6 +84,10 @@ TOOL_DESCRIPTIONS = {
                        "Start at offset 0. Pass next_offset to read more if needed. Null next_offset ends the list.",
     "measure_distance": "Measure Fusion minimum distance between two exact entity refs from the same open design. "
                         "Returns the design length unit and available closest points in design-root coordinates.",
+    "get_physical_properties": "Measure mass, volume and center of mass of a whole open design (target with document_id) "
+                               "or one occurrence and its descendants (target with an exact current-turn occurrence "
+                               "ref). Includes every placement, including hidden ones. Returns kg, mm³ and design-root "
+                               "[x, y, z] in mm. Center of mass is null for zero mass.",
     "inspect_entity": "Inspect one entity using an exact current-turn ref from selection, design summary, or an inspection "
                       "relationship. Accepts document_id or file_id refs as returned. Saved-file reads use the live design "
                       "if open, including unsaved edits, or the latest saved design in the background. Returns geometry, "
@@ -94,6 +107,8 @@ TOOL_DESCRIPTIONS = {
 REF_PROPERTIES = {"document_id": {"type": "string"}, "entity_token": {"type": "string"}}
 REF_SCHEMA = {"type": "object", "properties": REF_PROPERTIES,
               "required": list(REF_PROPERTIES), "additionalProperties": False}
+DOCUMENT_TARGET_SCHEMA = {"type": "object", "properties": {"document_id": REF_PROPERTIES["document_id"]},
+                          "required": ["document_id"], "additionalProperties": False}
 FILE_REF_PROPERTIES = {"file_id": {"type": "string"}, "entity_token": {"type": "string"}}
 FILE_REF_SCHEMA = {"type": "object", "properties": FILE_REF_PROPERTIES,
                    "required": list(FILE_REF_PROPERTIES), "additionalProperties": False}
@@ -117,11 +132,13 @@ PARAMETERS = {
     "read_chat_turn": {"turn": {"type": "integer", "minimum": 1}, "offset": {"type": "integer", "minimum": 0}},
     "set_parameter": {key: {"type": "string", "minLength": 1}
                       for key in ("target_document_id", "name", "expected_expression", "expression")},
+    "save_design": {"target_document_id": {"type": "string", "minLength": 1}},
     "list_timeline": {"target_document_id": {"type": "string"}, "filter": {"type": "string", "enum": ["all", "issues"]},
                       "offset": {"type": "integer", "minimum": 0}},
     "list_joints": {"target_document_id": {"type": "string"}, "offset": {"type": "integer", "minimum": 0}},
     "list_parameters": {"target_document_id": {"type": "string"}, "offset": {"type": "integer", "minimum": 0}},
     "get_design_summary": {key: {"type": ["string", "null"]} for key in ("target_document_id", "file_id")},
+    "get_physical_properties": {"target": {"anyOf": [DOCUMENT_TARGET_SCHEMA, REF_SCHEMA]}},
     **{tool: {key: REF_SCHEMA for key in keys} for tool, keys in REF_KEYS.items()},
     "inspect_entity": {"ref": {"anyOf": [REF_SCHEMA, FILE_REF_SCHEMA]}},
 }
@@ -137,6 +154,18 @@ EXPRESSION_REFERENCE = (BACKEND_DIR / "references" / "fusion_design_expressions.
 
 
 def valid_result(tool, result, target=None, args=None, *, file_id=None):
+    if tool == "save_design":
+        if (not isinstance(result, dict) or result.get("document_id") != target
+                or target is None or not isinstance(result.get("document_name"), str)):
+            return False
+        fields = {"status", "document_id", "document_name"}
+        status = result.get("status")
+        if status == "saved":
+            return set(result) == fields | {"cloud_completion"} and result["cloud_completion"] == "unverified"
+        if status == "fusion_command_active":
+            return set(result) == fields | {"command_id"} and isinstance(result["command_id"], str)
+        return set(result) == fields and status in (
+            "already_saved", "first_save_required", "read_only", "refused", "inspection_required")
     if tool == "list_timeline":
         try:
             return (fits_result_budget(result) and TimelinePage.model_validate(result).matches(args["filter"], args["offset"]))
@@ -193,6 +222,15 @@ def valid_result(tool, result, target=None, args=None, *, file_id=None):
         return valid_selection(result)
     if tool == "get_design_summary":
         return valid_summary(result, target, file_id)
+    if tool == "get_physical_properties":
+        try:
+            if not fits_result_budget(result):
+                return False
+            parsed = PhysicalPropertiesResult.model_validate(result)
+            return ((parsed.center_of_mass is None) == (parsed.mass == 0)
+                    and (args is None or (parsed.occurrence_path is None) == ("entity_token" not in args["target"])))
+        except (ValueError, TypeError, KeyError, RecursionError):
+            return False
     if tool in ("measure_distance", "list_parameters", "list_joints"):
         try:
             schema = {"measure_distance": DistanceResult, "list_parameters": ParameterPage, "list_joints": JointPage}[tool]
@@ -246,6 +284,17 @@ def validate_call(name, args, documents, refs, parameters, joints=None, versions
         return target
     if not isinstance(args, dict) or set(args) != set(keys):
         reject(f"{name} requires exactly these arguments: {', '.join(keys) or '(none)'}.")
+    if name == "get_physical_properties":
+        ref = args["target"]
+        if (not isinstance(ref, dict) or set(ref) not in ({"document_id"}, set(REF_PROPERTIES))
+                or not all(isinstance(value, str) and value.strip() for value in ref.values())):
+            reject("Use a target with document_id and, for one occurrence, its entity_token.")
+        target = ref["document_id"]
+        if target not in documents:
+            reject("Unknown target document. Use list_open_documents for current IDs.")
+        if "entity_token" in ref and (target, ref["entity_token"]) not in refs:
+            reject("Use an exact occurrence reference returned by a Fusion tool this turn.")
+        return target
     if name == "read_chat_turn":
         if any(type(args[k]) is not int or not minimum <= args[k] <= 2**63-1
                for k, minimum in (("turn", 1), ("offset", 0))):
@@ -375,6 +424,9 @@ async def execute(store, session, run, name, args, target_name=None, assistant_t
     elif name == "get_design_summary":
         target = args.get("target_document_id")
         arguments = {}
+    elif name == "get_physical_properties":
+        target = args["target"]["document_id"]
+        arguments = {key: value for key, value in args["target"].items() if key != "document_id"}
     else:
         target = args.get("target_document_id")
         arguments = {key: value for key, value in args.items() if key != "target_document_id"}
@@ -439,6 +491,26 @@ async def execute(store, session, run, name, args, target_name=None, assistant_t
             elif kind == "tool_result" and "result" in message:
                 result = message["result"]
                 if valid_result(name, result, target, arguments if name == "set_joint_limits" else args, file_id=file_id):
+                    if name == "save_design":
+                        status = result["status"]
+                        document = result["document_name"]
+                        reason = {
+                            "first_save_required": f'Save “{document}” in Fusion first and choose its name and location.',
+                            "read_only": f'“{document}” is read-only in Fusion.',
+                            "refused": f'Fusion refused to save “{document}”.',
+                        }.get(status)
+                        if reason:
+                            await store.call_state(call, "failed", result=result, error=reason)
+                            raise ToolError(reason, status, result)
+                        if status == "fusion_command_active":
+                            await store.finish_edit(run, call, result, None,
+                                f'Finish Fusion command {result["command_id"]} before saving “{document}”.')
+                            return None
+                        if status == "inspection_required":
+                            await store.finish_edit(run, call, result, None,
+                                f'Fusion accepted the save for “{document}”. The design still shows pending changes. '
+                                'Inspect it in Fusion before saving again.', uncertain=True)
+                            return None
                     if name == "select_entities" and result["status"] != "applied":
                         reason = ("Fusion refused the selection and restored the previous selection."
                                   if result["status"] == "restored" else
@@ -487,13 +559,37 @@ async def execute(store, session, run, name, args, target_name=None, assistant_t
             if target is not None and kind == "tool_result" and error == "document_closed":
                 await store.target_closed(run, call, target_name)
                 return None
+            if name in EDIT_NOT_STARTED and kind == "tool_result" and "result" not in message:
+                command_id = None
+                if message.get("code") == "fusion_command_active":
+                    command_id = message.get("command_id")
+                elif "code" not in message:
+                    # Older adapters reported the active command only in the error text.
+                    legacy_prefix = EDIT_NOT_STARTED[name] + " finish Fusion command "
+                    if error.startswith(legacy_prefix):
+                        command_id = error.removeprefix(legacy_prefix)
+                if isinstance(command_id, str):
+                    command = f'Fusion command “{command_id}”' if command_id.strip() else "the active Fusion command"
+                    outcome = {"status": "not_started", "reason": "fusion_command_active", "command_id": command_id}
+                    await store.finish_edit(run, call, outcome, None,
+                        f"Finish or cancel {command}, then retry. The operation did not start.")
+                    return None
+            if name == "save_design":
+                if ((kind == "tool_result" and (error.startswith("Save did not start:") or error == "fusion_event_unavailable"))
+                        or (kind == "error" and error in ("unknown_tool", "invalid_arguments"))):
+                    await store.call_state(call, "failed", error=error)
+                    raise ToolError(error, "not_started")
+                await store.finish_edit(run, call, {"status": "inspection_required", "reason": error}, None,
+                    f'Fusion could not confirm the save for “{target_name}”. '
+                    'Check the design and its version in Fusion before saving again.', uncertain=True)
+                return None
             if name == "select_entities":
                 not_started = ((kind == "tool_result" and (error.startswith("Selection did not start:") or error == "fusion_event_unavailable"))
                                or (kind == "error" and error in ("unknown_tool", "invalid_arguments")))
                 await store.call_state(call, "failed" if not_started else "unknown", error=error)
                 raise ToolError(error, "not_started" if not_started else "selection_unverified")
             if name == "replace_component":
-                if ((kind == "tool_result" and (error.startswith("Replacement did not start:") or error == "fusion_event_unavailable"))
+                if ((kind == "tool_result" and (error.startswith(EDIT_NOT_STARTED[name]) or error == "fusion_event_unavailable"))
                         or (kind == "error" and error in ("unknown_tool", "invalid_arguments"))):
                     await store.call_state(call, "failed", error=error)
                     raise ToolError(error, "not_started")
@@ -502,7 +598,7 @@ async def execute(store, session, run, name, args, target_name=None, assistant_t
                     uncertain=True)
                 return None
             if name == "set_joint_limits":
-                if ((kind == "tool_result" and (error.startswith("Joint limits were not edited:") or error == "fusion_event_unavailable"))
+                if ((kind == "tool_result" and (error.startswith(EDIT_NOT_STARTED[name]) or error == "fusion_event_unavailable"))
                         or (kind == "error" and error in ("unknown_tool", "invalid_arguments"))):
                     await store.call_state(call, "failed", error=error)
                     raise ToolError(error, "not_started")
@@ -511,7 +607,7 @@ async def execute(store, session, run, name, args, target_name=None, assistant_t
                     uncertain=True)
                 return None
             if name == "check_motion":
-                if ((kind == "tool_result" and (error.startswith("Sweep did not start:") or error == "fusion_event_unavailable"))
+                if ((kind == "tool_result" and (error.startswith(EDIT_NOT_STARTED[name]) or error == "fusion_event_unavailable"))
                         or (kind == "error" and error in ("unknown_tool", "invalid_arguments"))):
                     await store.call_state(call, "failed", error=error)
                     raise ToolError(error, "not_started")

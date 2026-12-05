@@ -28,10 +28,138 @@ class FusionInventoryTests(unittest.TestCase):
         adsk = SimpleNamespace(core=core, fusion=fusion)
         with patch.dict(sys.modules, {"adsk": adsk, "adsk.core": core, "adsk.fusion": fusion}):
             module = importlib.import_module("adapter.JusCADAdapter.JusCADAdapter")
-        self.app = SimpleNamespace(activeDocument=None, documents=[], fireCustomEvent=Mock())
+        self.module = module
+        self.app = SimpleNamespace(activeDocument=None, documents=[], fireCustomEvent=Mock(), log=Mock())
         self.adapter = module.FusionAdapter(self.app)
         self.adapter.client = Mock()
         self.handler = module.Execute(self.adapter)
+
+    def save_fixture(self):
+        target, other = DesignDocument("Same"), DesignDocument("Same")
+        for doc in (target, other):
+            doc.isSaved = doc.isModified = True
+            doc.dataFile = SimpleNamespace(isReadOnly=False)
+            doc.save = Mock(return_value=True)
+            doc.saveAs = Mock()
+        self.app.documents = [target, other]
+        self.app.activeDocument = target
+        self.app.userInterface = SimpleNamespace(activeCommand="SelectCommand", activeSelections=object())
+        target_id = self.adapter.snapshot()["active_document_id"]
+        self.adapter.client.session = "session"
+        self.adapter.wake("save", "save_design", target_id)
+        _, payload = self.app.fireCustomEvent.call_args.args
+        self.assertEqual(json.loads(payload), ["save", "save_design", target_id, {}, "session"])
+        return target, other, target_id, payload
+
+    def save_outcome(self, payload):
+        self.handler.notify(SimpleNamespace(additionalInfo=payload))
+        return self.adapter.client.finished.call_args.args[1]
+
+    def test_save_targets_original_open_document_after_tab_switch(self):
+        target, other, target_id, payload = self.save_fixture()
+        self.app.activeDocument = other
+        selection = self.app.userInterface.activeSelections
+        def save(_description):
+            target.isModified = False
+            return True
+        target.save.side_effect = save
+
+        self.assertEqual(self.save_outcome(payload)["result"],
+                         {"status": "saved", "document_name": "Same", "document_id": target_id,
+                          "cloud_completion": "unverified"})
+        self.assertEqual(self.save_outcome(payload)["result"]["status"], "already_saved")
+        target.save.assert_called_once()
+        target.saveAs.assert_not_called()
+        other.save.assert_not_called()
+        self.assertTrue(other.isModified)
+        self.assertIs(self.app.activeDocument, other)
+        self.assertIs(self.app.userInterface.activeSelections, selection)
+
+    def test_save_no_ops_and_explicit_refusal(self):
+        target, _, _, payload = self.save_fixture()
+        target.isSaved = False
+        target.isModified = False
+        self.assertEqual(self.save_outcome(payload)["result"]["status"], "first_save_required")
+        target.isSaved = True
+        self.assertEqual(self.save_outcome(payload)["result"]["status"], "already_saved")
+        target.isModified = True
+        target.dataFile.isReadOnly = True
+        self.assertEqual(self.save_outcome(payload)["result"]["status"], "read_only")
+        target.dataFile.isReadOnly = False
+        self.app.userInterface.activeCommand = "SketchLine"
+        self.assertEqual(self.save_outcome(payload)["result"]["command_id"], "SketchLine")
+        self.app.userInterface.activeCommand = "SelectCommand"
+        self.adapter.pending_edit = ("parameter", self.adapter.open_documents[0][1], object())
+        self.assertIn("awaiting a decision", self.save_outcome(payload)["error"])
+        self.adapter.pending_edit = None
+        target.save.assert_not_called()
+        target.saveAs.assert_not_called()
+
+        target.save.return_value = False
+        self.assertEqual(self.save_outcome(payload)["result"]["status"], "refused")
+        target.save.assert_called_once()
+
+    def test_save_unknown_or_closed_target_cannot_be_redirected(self):
+        target, other, _, payload = self.save_fixture()
+        target.save.side_effect = RuntimeError("Native save yielded no outcome")
+        self.assertEqual(self.save_outcome(payload), {"error": "fusion_edit_unverified"})
+        target.save.side_effect = None
+        self.assertEqual(self.save_outcome(payload)["result"]["status"], "inspection_required")
+        self.app.documents[0] = DesignDocument(target.name)
+        self.app.activeDocument = other
+        self.assertEqual(self.save_outcome(payload), {"error": "document_closed"})
+        self.assertEqual(target.save.call_count, 2)
+        other.save.assert_not_called()
+
+    def test_active_command_blocks_edits_at_execution_without_calling_fusion_mutators(self):
+        target_doc = DesignDocument("Target")
+        foreground = DesignDocument("Foreground")
+        self.app.documents = [target_doc, foreground]
+        self.app.activeDocument = foreground
+        selection = object()
+        self.app.userInterface = SimpleNamespace(activeCommand="SelectCommand", activeSelections=selection)
+        self.app.data = object()
+        self.adapter.client.session = "session"
+        target = self.adapter.snapshot()["documents"][0]["id"]
+        tools = {
+            "replace_component": "Replacement did not start",
+            "set_joint_limits": "Joint limits were not edited",
+            "check_motion": "Sweep did not start",
+        }
+
+        for tool, preflight_message in tools.items():
+            with self.subTest(tool=tool), patch.object(self.module, tool, return_value={}) as mutate:
+                self.app.userInterface.activeCommand = "SelectCommand"
+                self.adapter.wake("blocked", tool, target, {})
+                _, payload = self.app.fireCustomEvent.call_args.args
+                self.app.userInterface.activeCommand = "Extrude"
+                self.handler.notify(SimpleNamespace(additionalInfo=payload))
+                self.adapter.client.finished.assert_called_with("blocked", {
+                    "error": f"{preflight_message}: finish Fusion command Extrude",
+                    "code": "fusion_command_active",
+                    "command_id": "Extrude",
+                })
+                mutate.assert_not_called()
+                self.assertEqual(self.app.userInterface.activeCommand, "Extrude")
+                self.assertIs(self.app.userInterface.activeSelections, selection)
+                self.assertIs(self.app.activeDocument, foreground)
+
+                self.app.userInterface.activeCommand = "SelectCommand"
+                self.adapter.wake("ready", tool, target, {})
+                _, payload = self.app.fireCustomEvent.call_args.args
+                self.handler.notify(SimpleNamespace(additionalInfo=payload))
+                args = (self.app.data, target_doc, {}) if tool == "replace_component" else (target_doc, {})
+                mutate.assert_called_once_with(*args)
+                self.adapter.client.finished.assert_called_with("ready", {"result": {}})
+
+    def test_active_command_does_not_block_active_document_read(self):
+        self.app.activeDocument = DesignDocument("Target")
+        self.app.userInterface = SimpleNamespace(activeCommand="Extrude")
+        self.adapter.wake("read", "get_active_document_name")
+        _, payload = self.app.fireCustomEvent.call_args.args
+        self.handler.notify(SimpleNamespace(additionalInfo=payload))
+        self.adapter.client.finished.assert_called_with("read", {"result": {"name": "Target"}})
+        self.assertEqual(self.app.userInterface.activeCommand, "Extrude")
 
     def test_filters_hidden_invalid_and_non_design_documents(self):
         read = lambda: self.adapter.read_tool("list_open_documents")

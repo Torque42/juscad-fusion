@@ -88,13 +88,15 @@ export function renderTurn(turn: Turn, previous?: HTMLElement): HTMLElement {
   }
   if (turn.status !== "completed" && !(pending && turn.status === "running")) {
     const phase = turn.status === "running" && turn.tool_calls.some(c => ["dispatched","received"].includes(c.status))
-      ? (["set_parameter", "set_joint_limits", "replace_component", "check_motion"].includes(turn.tool_calls.at(-1)?.name ?? "") ? "Updating Fusion…" : "Reading from Fusion…") : phases[turn.status] ?? turn.status;
+      ? (["set_parameter", "set_joint_limits", "replace_component", "check_motion", "save_design"].includes(turn.tool_calls.at(-1)?.name ?? "") ? "Updating Fusion…" : "Reading from Fusion…") : phases[turn.status] ?? turn.status;
     const toolErrors: Record<string, string> = {
       measurement_different_documents: "Select two entities in the same Fusion design.",
       measurement_placement_required: "Select the specific component placement in the assembly and retry.",
       unsupported_measurement: "Fusion cannot measure this entity type. Select measurable geometry and retry.",
       measurement_unavailable: "Fusion could not measure the minimum distance for this pair of entities.",
       measurement_units_unavailable: "Fusion could not convert the distance to the design’s length unit.",
+      physical_properties_occurrence_required: "Select a specific component placement in the assembly and retry.",
+      physical_properties_unavailable: "Fusion could not calculate physical properties for this target.",
       entity_stale: "Fusion could no longer find that entity. Select it again and retry.",
       entity_ambiguous: "That reference now matches multiple entities. Select the intended one and retry.",
     };

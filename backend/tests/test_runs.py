@@ -166,6 +166,81 @@ class RunTests(BackendServerCase):
         self.assertEqual((call["name"], call["status"]), ("get_fusion_expression_reference", "completed"))
         self.assertEqual(record["answer"], "Use a semicolon between function arguments.")
 
+    async def test_named_save_uses_open_target_and_reconnect_queries_existing_call(self):
+        ws, identity, adapter = await self.connect_design()
+        _, turn = await self.submit(adapter, "save design Housing")
+        run = turn["run_id"]
+        listing = json.loads(await asyncio.wait_for(ws.recv(), 4))
+        self.assertEqual(listing["tool"], "list_open_documents")
+        await self.send(ws, "tool_result", run_id=run, tool_call_id=listing["tool_call_id"],
+                        result={"active_document_id": "b", "documents": [
+                            {"document_id": "a", "name": "Housing"}, {"document_id": "b", "name": "Foreground"}]})
+        command = json.loads(await asyncio.wait_for(ws.recv(), 4))
+        self.assertEqual((command["tool"], command["target_document_id"], command["arguments"]), ("save_design", "a", {}))
+        ids = {"run_id": run, "tool_call_id": command["tool_call_id"]}
+        await self.send(ws, "tool_received", **ids)
+        await ws.close()
+        await self.state(run, "waiting_for_fusion")
+        ws = await self.websocket()
+        await self.send(ws, "reconnect", **identity)
+        await ws.recv()
+        await self.snapshot(ws, "b")
+        query = json.loads(await asyncio.wait_for(ws.recv(), 4))
+        self.assertEqual(query, {"v": 1, "type": "get_tool_status", **ids})
+        result = {"status": "saved", "document_id": "a", "document_name": "Housing",
+                  "cloud_completion": "unverified"}
+        await self.send(ws, "tool_result", **ids, result=result)
+        final = await self.state(run, "completed")
+        self.assertEqual(final["answer"], "Fusion saved Housing. Cloud completion is unverified.")
+        self.assertEqual(final["tool_calls"][-1]["arguments"], {})
+        self.assertEqual(final["tool_calls"][-1]["result"], {k: v for k, v in result.items() if k != "document_id"})
+        row = await self.app.state.store.pool.fetchrow(
+            "SELECT arguments,result FROM tool_calls WHERE tool_call_id=$1", command["tool_call_id"])
+        self.assertEqual((row["arguments"], row["result"]), ({"target_document_id": "a"}, result))
+
+    async def test_save_reports_already_saved_and_definitive_rejections(self):
+        ws, _, adapter = await self.connect_design()
+        for status, answer in (
+                ("already_saved", "Same name is already saved."),
+                ("first_save_required", "choose its name and location"),
+                ("read_only", "is read-only"),
+                ("refused", "Fusion refused to save")):
+            with self.subTest(status=status):
+                _, turn = await self.submit(adapter, "save this design")
+                run = turn["run_id"]
+                command = json.loads(await asyncio.wait_for(ws.recv(), 4))
+                self.assertEqual((command["tool"], command["target_document_id"]), ("save_design", "a"))
+                await self.send(ws, "tool_result", run_id=run, tool_call_id=command["tool_call_id"],
+                                result={"status": status, "document_id": "a", "document_name": "Same name"})
+                final = await self.state(run, "completed")
+                self.assertIn(answer, final["answer"])
+                call, = final["tool_calls"]
+                self.assertEqual(call["status"], "completed" if status == "already_saved" else "failed")
+                self.assertEqual(call["result"]["status"], status)
+
+    async def test_save_unknown_original_outcome_finishes_for_inspection(self):
+        ws, identity, adapter = await self.connect_design()
+        _, turn = await self.submit(adapter, "save this design")
+        run = turn["run_id"]
+        command = json.loads(await asyncio.wait_for(ws.recv(), 4))
+        ids = {"run_id": run, "tool_call_id": command["tool_call_id"]}
+        await self.send(ws, "tool_received", **ids)
+        await ws.close()
+        await self.state(run, "waiting_for_fusion")
+        ws = await self.websocket()
+        await self.send(ws, "reconnect", **identity)
+        await ws.recv()
+        await self.snapshot(ws, "b")
+        query = json.loads(await asyncio.wait_for(ws.recv(), 4))
+        self.assertEqual(query, {"v": 1, "type": "get_tool_status", **ids})
+        await self.send(ws, "tool_status", **ids, status="unknown")
+        final = await self.state(run, "failed")
+        self.assertIn("Check the design and its version in Fusion before saving again.", final["error"])
+        call, = final["tool_calls"]
+        self.assertEqual(call["status"], "unknown")
+        self.assertEqual(call["result"], {"status": "inspection_required", "reason": "adapter_has_no_record"})
+        self.assertNotIn("active_run_id", (await self.get())[0])
+
     async def dispatch_joint_action(self, prompt="sweep my slider"):
         ws, identity, adapter = await self.connect_design()
         _, reply = await self.submit(adapter, prompt)
@@ -210,6 +285,73 @@ class RunTests(BackendServerCase):
         record = await self.state(ids["run_id"], "failed")
         self.assertIn("Inspect the joint", record["error"])
         self.assertEqual(record["tool_calls"][-1]["status"], "unknown")
+
+    async def dispatch_guarded_edit(self, tool):
+        if tool == "replace_component":
+            return await self.dispatch_replacement()
+        prompt = "cap slider at 8 mm" if tool == "set_joint_limits" else "sweep my slider"
+        return await self.dispatch_joint_action(prompt)
+
+    async def test_active_command_ends_edit_runs_without_returning_control_to_the_model(self):
+        responses = self.app.state.provider.responses
+        tools = {
+            "set_joint_limits": "Joint limits were not edited",
+            "check_motion": "Sweep did not start",
+            "replace_component": "Replacement did not start",
+        }
+        for tool, prefix in tools.items():
+            for legacy in (False, True):
+                with self.subTest(tool=tool, legacy=legacy), patch.object(responses, "create", wraps=responses.create) as model:
+                    ws, identity, ids = await self.dispatch_guarded_edit(tool)
+                    run = ids["run_id"]
+                    prior_requests = model.call_count
+                    adapter_path = "/adapters/" + identity["adapter_session_id"]
+                    self.assertEqual((await self.get(adapter_path))["active_run_id"], run)
+                    if tool == "check_motion" and not legacy:
+                        await self.send(ws, "tool_received", **ids)
+                        await ws.close()
+                        await self.state(run, "waiting_for_fusion")
+                        ws = await self.websocket()
+                        await self.send(ws, "reconnect", **identity)
+                        await ws.recv()
+                        await self.snapshot(ws, "a")
+                        self.assertEqual(json.loads(await asyncio.wait_for(ws.recv(), 3)),
+                                         {"v": 1, "type": "get_tool_status", **ids})
+
+                    fields = {"error": f"{prefix}: finish Fusion command Extrude"} if legacy else {
+                        "error": f"{prefix}: blocked before execution",
+                        "code": "fusion_command_active", "command_id": "Extrude",
+                    }
+                    await self.send(ws, "tool_result", **ids, **fields)
+                    record = await self.state(run, "failed")
+                    self.assertEqual(record["error"],
+                                     "Finish or cancel Fusion command “Extrude”, then retry. The operation did not start.")
+                    self.assertIsNone(record["answer"])
+                    self.assertEqual(len(record["tool_calls"]), prior_requests)
+                    self.assertEqual(model.call_count, prior_requests)
+                    call = record["tool_calls"][-1]
+                    self.assertEqual((call["name"], call["status"]), (tool, "failed"))
+                    outcome = {"status": "not_started", "reason": "fusion_command_active", "command_id": "Extrude"}
+                    self.assertEqual(call["result"], outcome)
+                    self.assertEqual(await self.app.state.store.pool.fetchval(
+                        "SELECT result FROM tool_calls WHERE tool_call_id=$1", ids["tool_call_id"]), outcome)
+                    self.assertNotIn("active_run_id", await self.get(adapter_path))
+                    await ws.close()
+
+    async def test_other_preflight_rejections_remain_recoverable(self):
+        for tool, error in {
+            "set_joint_limits": "Joint limits were not edited: The requested limit excludes the current position",
+            "check_motion": "Sweep did not start: a parameter edit is awaiting a decision",
+            "replace_component": "Replacement did not start: Attached joints or rigid groups: Hinge",
+        }.items():
+            with self.subTest(tool=tool):
+                ws, _, ids = await self.dispatch_guarded_edit(tool)
+                await self.send(ws, "tool_result", **ids, error=error)
+                record = await self.state(ids["run_id"], "completed")
+                self.assertEqual(record["answer"], "not_started: " + error)
+                call = record["tool_calls"][-1]
+                self.assertEqual((call["name"], call["status"], call["error"]), (tool, "failed", error))
+                await ws.close()
 
     async def test_motion_receipt_reconnect_only_queries_status(self):
         ws, identity, ids = await self.dispatch_joint_action()
@@ -668,8 +810,8 @@ class RunTests(BackendServerCase):
             self.assertEqual(state["tool_calls"][0]["result"], {"name": "Fixture"})
             self.assertEqual(state["tool_calls"][1]["status"], "unknown")
 
-    async def test_replace_uses_discovered_version_and_selected_placement(self):
-        ws, _, adapter = await self.connect_design()
+    async def dispatch_replacement(self):
+        ws, identity, adapter = await self.connect_design()
         _, turn = await self.submit(adapter, "replace the selected pulley")
         run = turn["run_id"]
         ref = {"document_id": "a", "entity_token": "placed"}
@@ -680,15 +822,20 @@ class RunTests(BackendServerCase):
                                 "folder_id": "root", "project": "Library", "project_id": "library"}),
             ("get_selection", {"items": [{"type": "Occurrence", "label": "Old:1", "ref": ref}],
                                "total": 1, "omitted": 0, "document_name": "Assembly", "document_id": "a"}),
-            ("replace_component", {"before": "Old:1", "after": "Pulley:1", "version_id": "pulley-v2", "siblings_verified": 1})
         ]:
             cmd = json.loads(await asyncio.wait_for(ws.recv(), 5))
             self.assertEqual(cmd["tool"], tool)
-            if tool == "replace_component":
-                self.assertEqual(cmd["target_document_id"], "a")
-                self.assertEqual(cmd["arguments"], {"entity_token": "placed", "replacement_version_id": "pulley-v2"})
             await self.send(ws, "tool_result", run_id=run, tool_call_id=cmd["tool_call_id"], result=result)
-        self.assertEqual((await self.state(run, "completed"))["answer"], "Replaced Old:1 with Pulley:1")
+        cmd = json.loads(await asyncio.wait_for(ws.recv(), 5))
+        self.assertEqual((cmd["tool"], cmd["target_document_id"]), ("replace_component", "a"))
+        self.assertEqual(cmd["arguments"], {"entity_token": "placed", "replacement_version_id": "pulley-v2"})
+        return ws, identity, {"run_id": run, "tool_call_id": cmd["tool_call_id"]}
+
+    async def test_replace_uses_discovered_version_and_selected_placement(self):
+        ws, _, ids = await self.dispatch_replacement()
+        await self.send(ws, "tool_result", **ids,
+                        result={"before": "Old:1", "after": "Pulley:1", "version_id": "pulley-v2", "siblings_verified": 1})
+        self.assertEqual((await self.state(ids["run_id"], "completed"))["answer"], "Replaced Old:1 with Pulley:1")
 
     async def test_selected_face_and_owning_body_after_tab_switch(self):
         ws, _, adapter = await self.connect_design()
@@ -827,3 +974,41 @@ class RunTests(BackendServerCase):
         stored = await self.app.state.store.pool.fetchval(
             "SELECT arguments FROM tool_calls WHERE tool_call_id=$1", call["tool_call_id"])
         self.assertEqual(stored, {"first": refs[0], "second": refs[1]})
+
+    async def test_physical_properties_routes_named_design_and_selected_occurrence_in_background(self):
+        ws, _, adapter = await self.connect_design()
+        path = "Frame:2+Bracket:1"
+        ref = {"document_id": "b", "entity_token": "opaque-nested-bracket-token"}
+        for prompt, discovery, snapshot, target, occurrence_path in (
+            ("physical properties of design Gear", "list_open_documents",
+             {"active_document_id": "a", "documents": [
+                 {"document_id": "a", "name": "Housing_A"}, {"document_id": "b", "name": "Gear"}]},
+             {"document_id": "b"}, None),
+            ("physical properties of my selected occurrence", "get_selection",
+             {"document_id": "b", "document_name": "Gear", "total": 1, "omitted": 0,
+              "items": [{"type": "Occurrence", "label": path, "ref": ref}]},
+             ref, path),
+        ):
+            with self.subTest(prompt=prompt):
+                status, turn = await self.submit(adapter, prompt)
+                self.assertEqual(status, 202)
+                run = turn["run_id"]
+                command = json.loads(await asyncio.wait_for(ws.recv(), 4))
+                self.assertEqual(command["tool"], discovery)
+                await self.send(ws, "tool_result", run_id=run, tool_call_id=command["tool_call_id"], result=snapshot)
+                measure = json.loads(await asyncio.wait_for(ws.recv(), 4))
+                self.assertEqual((measure["type"], measure["tool"], measure["target_document_id"]),
+                                 ("execute_tool", "get_physical_properties", "b"))
+                self.assertEqual(measure["arguments"], {"entity_token": ref["entity_token"]} if occurrence_path else {})
+                result = {"document_name": "Gear", "occurrence_path": occurrence_path, "mass": 0.1884,
+                          "volume": 24000, "center_of_mass": [4, -2, 0], "coordinate_frame": "design_root",
+                          "units": {"mass": "kg", "volume": "mm3", "center_of_mass": "mm"}}
+                await self.send(ws, "tool_result", run_id=run, tool_call_id=measure["tool_call_id"], result=result)
+                trace = await self.state(run, "completed")
+                self.assertEqual(trace["answer"], f"{occurrence_path or 'Gear'} has mass 0.1884 kg.")
+                self.assertEqual(trace["tool_calls"][-1]["arguments"], {})
+                self.assertEqual(trace["tool_calls"][-1]["result"], result)
+                self.assertNotIn(ref["entity_token"], json.dumps(trace))
+                stored = await self.app.state.store.pool.fetchval(
+                    "SELECT arguments FROM tool_calls WHERE tool_call_id=$1", measure["tool_call_id"])
+                self.assertEqual(stored, {"target": target})

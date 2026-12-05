@@ -24,6 +24,8 @@ from .motion import check_motion
 from .joints import list_joints
 from .timeline import list_timeline
 from .parameters import list_parameters
+from .physical_properties import get_physical_properties
+from .save_design import save_design
 from .saved_design import saved_design
 from .select_entities import select_entities
 from .selection import read_selection
@@ -31,6 +33,13 @@ from .transport import Adapter
 
 
 _instance = None
+EDIT_TOOLS = {"set_parameter", "set_joint_limits", "replace_component", "check_motion",
+              "resolve_parameter_warning", "save_design"}
+EDIT_NOT_STARTED = {
+    "replace_component": "Replacement did not start",
+    "set_joint_limits": "Joint limits were not edited",
+    "check_motion": "Sweep did not start",
+}
 
 
 def backend_url():
@@ -62,6 +71,12 @@ class DocumentClosed(Exception):
     pass
 
 
+class FusionCommandActive(Exception):
+    def __init__(self, command_id, message):
+        super().__init__(message)
+        self.command_id = command_id
+
+
 class Execute(adsk.core.CustomEventHandler):
     def __init__(self, owner):
         super().__init__()
@@ -73,7 +88,7 @@ class Execute(adsk.core.CustomEventHandler):
             return
         call, tool, target, arguments, *session = json.loads(args.additionalInfo)
         try:
-            if tool in ("set_parameter", "set_joint_limits", "replace_component", "check_motion", "resolve_parameter_warning"):
+            if tool in EDIT_TOOLS:
                 value = owner.edit_tool(session[0], call, tool, target, arguments)
             elif tool == "select_entities":
                 doc = owner.target_document(target)
@@ -81,6 +96,8 @@ class Execute(adsk.core.CustomEventHandler):
             else:
                 value = owner.read_tool(tool, target, arguments)
             result = {"result": value}
+        except FusionCommandActive as exc:
+            result = {"error": str(exc), "code": "fusion_command_active", "command_id": exc.command_id}
         except InspectionError as exc:
             result = {"error": str(exc)}
         except DocumentClosed:
@@ -138,8 +155,8 @@ class FusionAdapter:
             self.pending_edit = None
             self.edit_session = session
         doc = self.target_document(target)
-        command = self.app.userInterface.activeCommand
         if tool == "resolve_parameter_warning":
+            command = self.app.userInterface.activeCommand
             if not self.pending_edit or self.pending_edit[:2] != (call, target):
                 return {"status": "rejected", "reason": "no_pending_edit"}
             try:
@@ -153,21 +170,19 @@ class FusionAdapter:
         if self.pending_edit:
             _, pending_target, _ = self.pending_edit
             if any(key == pending_target for _, key in self.open_documents):
-                if tool == "replace_component":
-                    raise InspectionError("Replacement did not start: a parameter edit is awaiting a decision")
-                if tool == "set_joint_limits":
-                    raise InspectionError("Joint limits were not edited: a parameter edit is awaiting a decision")
-                if tool == "check_motion":
-                    raise InspectionError("Sweep did not start: a parameter edit is awaiting a decision")
+                if tool in EDIT_NOT_STARTED:
+                    raise InspectionError(f"{EDIT_NOT_STARTED[tool]}: a parameter edit is awaiting a decision")
+                if tool == "save_design":
+                    raise InspectionError("Save did not start: a parameter edit is awaiting a decision.")
                 return {"status": "rejected", "reason": "edit_waiting_for_decision"}
             self.pending_edit = None
+        if tool == "save_design":
+            return save_design(doc, target, self.app.userInterface)
+        command = self.app.userInterface.activeCommand
         if command != "SelectCommand":
-            if tool == "replace_component":
-                raise InspectionError(f"Replacement did not start: finish Fusion command {command}")
-            if tool == "set_joint_limits":
-                raise InspectionError(f"Joint limits were not edited: finish Fusion command {command}")
-            if tool == "check_motion":
-                raise InspectionError(f"Sweep did not start: finish Fusion command {command}")
+            if tool in EDIT_NOT_STARTED:
+                # Keep the original error for backends that do not consume the code.
+                raise FusionCommandActive(command, f"{EDIT_NOT_STARTED[tool]}: finish Fusion command {command}")
             return {"status": "rejected", "reason": "fusion_command_active", "command_id": command}
         if tool == "replace_component":
             return replace_component(self.app.data, doc, arguments)
@@ -211,6 +226,8 @@ class FusionAdapter:
                 with saved_design(self.app, file_id, self.background_documents) as doc:
                     return inspect(doc, file_id=file_id)
             return inspect(self.target_document(target))
+        if tool == "get_physical_properties":
+            return get_physical_properties(self.target_document(target), arguments.get("entity_token"))
         if tool in ("measure_distance", "list_parameters", "list_joints", "list_timeline", "check_interference",
                     "check_duplicate_placements"):
             doc = self.target_document(target)
@@ -251,7 +268,7 @@ class FusionAdapter:
         # On Fusion 2706.1.17 for macOS this returns False even when notify runs.
         # The handler's completion is the authoritative result.
         payload = [call, tool, target, arguments or {}]
-        if tool in ("set_parameter", "set_joint_limits", "replace_component", "check_motion", "resolve_parameter_warning"):
+        if tool in EDIT_TOOLS:
             payload.append(self.client.session)
         self.app.fireCustomEvent(self.event_id, json.dumps(payload))
 

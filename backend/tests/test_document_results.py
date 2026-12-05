@@ -4,6 +4,40 @@ from backend.agent import ToolError, valid_result, validate_call
 
 
 class DocumentResultTests(unittest.TestCase):
+    def test_physical_properties_accepts_only_open_design_and_current_turn_occurrence_targets(self):
+        ref = {"document_id": "a", "entity_token": "nested"}
+
+        def validate(arguments):
+            return validate_call("get_physical_properties", arguments, {"a": "Assembly", "b": "Other"},
+                                 {("a", "nested")}, {}, files={"saved": "Saved"})
+
+        self.assertEqual(validate({"target": {"document_id": "a"}}), "a")
+        self.assertEqual(validate({"target": ref}), "a")
+        for bad in ([], {}, {"file_id": "saved"}, {"document_id": "closed"}, ref | {"document_id": "b"},
+                    ref | {"entity_token": "invented"}, ref | {"entity_token": None}, ref | {"extra": True}):
+            with self.subTest(bad=bad), self.assertRaises(ToolError):
+                validate({"target": bad})
+
+    def test_physical_properties_requires_target_scope_finite_measurements_and_explicit_units(self):
+        tool = "get_physical_properties"
+        document = {"target": {"document_id": "a"}}
+        occurrence = {"target": {"document_id": "a", "entity_token": "nested"}}
+        result = {"document_name": "Assembly", "occurrence_path": None, "mass": 0.25, "volume": 1000,
+                  "center_of_mass": [4, -2, 0], "coordinate_frame": "design_root",
+                  "units": {"mass": "kg", "volume": "mm3", "center_of_mass": "mm"}}
+        placed = result | {"occurrence_path": "Parent:2+Part:1"}
+        self.assertTrue(valid_result(tool, result, args=document))
+        self.assertTrue(valid_result(tool, placed, args=occurrence))
+        self.assertTrue(valid_result(tool, result | {"mass": 0, "center_of_mass": None}, args=document))
+        self.assertFalse(valid_result(tool, result, args=occurrence))
+        self.assertFalse(valid_result(tool, placed, args=document))
+        for change in ({"mass": True}, {"mass": 0}, {"mass": -1}, {"volume": float("inf")},
+                       {"center_of_mass": [4, -2]}, {"center_of_mass": None},
+                       {"center_of_mass": [0, 0, "1"]}, {"units": result["units"] | {"volume": "cm3"}},
+                       {"coordinate_frame": "component_definition"}):
+            with self.subTest(change=change):
+                self.assertFalse(valid_result(tool, result | change, args=document))
+
     def test_saved_scopes_require_discovered_file_and_exact_issued_reference(self):
         files = {"lineage": "Rotor"}
         document_refs = {("lineage", "doc-token")}
