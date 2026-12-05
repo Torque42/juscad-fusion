@@ -248,7 +248,9 @@ class RunTests(BackendServerCase):
         row = {"name": "Travel", "type": "slider", "source": "as_built", "assembly_path": "Carriage:2",
                "occurrence_one": None, "occurrence_two": None, "locked": None, "suppressed": False,
                "ref": {"document_id": "a", "entity_token": "placed-joint"},
-               "motion": {"unit": "mm", "value": 0}}
+               "motion": {"unit": "mm", "value": 0}, "origins_mm": {"as_built": [10, 10, 0]},
+               "motion_axes": [{"name": "slide", "kind": "translation", "direction": [0, 1, 0]}],
+               "nominal_dof": 1}
         run = reply["run_id"]
         await self.send(ws, "tool_result", run_id=run, tool_call_id=cmd["tool_call_id"],
                         result={"document_name": "Gear", "total": 1, "next_offset": None, "joints": [row]})
@@ -259,9 +261,23 @@ class RunTests(BackendServerCase):
                              "expected":{"minimum":None,"maximum":None}, "minimum":"keep", "maximum":8})
             return ws, identity, {"run_id":run, "tool_call_id":cmd["tool_call_id"]}
         self.assertEqual((cmd["tool"], cmd["target_document_id"]), ("check_motion", "a"))
+        sampling = ({"positions": [0, 10, 10, 5]} if prompt == "sample my slider at 0, 10, 10, 5 mm"
+                    else {"start": 0, "end": 10, "step": 5})
         self.assertEqual(cmd["arguments"], {"entity_token": "placed-joint", "assembly_path": "Carriage:2",
-                                           "start": 0, "end": 10, "step": 5, "unit": "mm"})
+                                           "unit": "mm", **sampling})
         return ws, identity, {"run_id": run, "tool_call_id": cmd["tool_call_id"]}
+
+    async def test_ordered_motion_dispatch_and_evidence(self):
+        ws, _, ids = await self.dispatch_joint_action("sample my slider at 0, 10, 10, 5 mm")
+        baseline = {"position": 0, "complete": True, "pairs": [], "omitted_pairs": 0, "issues": [], "omitted_issues": 0}
+        still = baseline | {"moved_placements": [], "omitted_moved_placements": 0, "no_movement": False}
+        samples = [still, still | {"position": 10, "moved_placements": ["Carriage:2+Rack:1"]},
+                   still | {"position": 10}, still | {"position": 5, "no_movement": True}]
+        await self.send(ws, "tool_result", **ids, result={"unit": "mm", "baseline": baseline, "samples": samples,
+                        "requested_count": 4, "restored": True, "error": None, "failed_position": None})
+        record = await self.state(ids["run_id"], "completed")
+        self.assertEqual(record["answer"], "Checked 0, 10, 10, 5 mm. No movement at 5 mm. Restored.")
+        self.assertEqual(record["tool_calls"][-1]["result"]["samples"], samples)
 
     async def test_limit_edit_is_reconciled_after_disconnect(self):
         ws, identity, ids = await self.dispatch_joint_action("cap slider at 8 mm")
@@ -392,7 +408,10 @@ class RunTests(BackendServerCase):
         run = turn["run_id"]
         row = {"name": "Travel", "source": "standard", "type": "slider", "assembly_path": None,
                "occurrence_one": "Rail:1", "occurrence_two": "Guide:1", "locked": False, "suppressed": False,
-               "motion": {"unit": "mm", "value": 0, "minimum": -2.5}}
+               "motion": {"unit": "mm", "value": 0, "minimum": -2.5},
+               "origins_mm": {"occurrence_one": [0, 2.5, 0], "occurrence_two": [0, 0, 0]},
+               "motion_axes": [{"name": "slide", "kind": "translation", "direction": [0, 1, 0]}],
+               "nominal_dof": 1}
         for offset, continuation in [(0, 1), (1, None)]:
             call = json.loads(await asyncio.wait_for(ws.recv(), 4))
             self.assertEqual((call["tool"], call["target_document_id"], call["arguments"]),

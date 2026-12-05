@@ -1,23 +1,8 @@
 """Observe joint health, suppression and endpoint placements in an open design."""
 
 from .inspection import READ_ERRORS, exact_entity_ref
-from .joints import endpoint_names, read
+from .joints import placed_endpoint, read
 from .selection import optional_text
-
-
-def _placed_endpoint(endpoint, placement):
-    if placement is None:
-        return endpoint
-    # Fusion's endpoint accessor on a joint proxy can point to the first
-    # instance of its component. Walk the native endpoint's relative path.
-    names = endpoint_names(endpoint, placement.component)
-    if not names:
-        raise ValueError("Joint endpoint placement unavailable")
-    for name in names:
-        placement = placement.childOccurrences.itemByName(name)
-        if placement is None:
-            return None
-    return placement
 
 
 def _geometry_owner(entity):
@@ -42,7 +27,7 @@ def _endpoint(joint, source, end, placement, root, design, document_id):
         if endpoint is not None:
             if not endpoint.isValid:
                 return row("unreadable")
-            endpoint = _placed_endpoint(endpoint, placement)
+            endpoint = placed_endpoint(endpoint, placement)
             if endpoint is None:
                 return row("missing")
             path = endpoint.fullPathName

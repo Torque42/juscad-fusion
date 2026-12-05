@@ -89,7 +89,12 @@ async def respond(body: dict):
         elif inputs[-2]["name"] == "set_joint_limits":
             output = reply(f'The upper limit is {result["after"]["maximum"]:g} mm.')
         elif inputs[-2]["name"] == "check_motion":
-            output = reply(f'Checked {len(result["samples"])} positions; restored.')
+            if prompt == "sample my slider at 0, 10, 10, 5 mm":
+                positions = ", ".join(f'{row["position"]:g}' for row in result["samples"])
+                unchanged = ", ".join(f'{row["position"]:g}' for row in result["samples"] if row["no_movement"])
+                output = reply(f"Checked {positions} mm. No movement at {unchanged} mm. Restored.")
+            else:
+                output = reply(f'Checked {len(result["samples"])} positions; restored.')
         elif inputs[-2]["name"] == "list_timeline":
             args = json.loads(inputs[-2]["arguments"])
             if result["next_offset"] is None:
@@ -104,7 +109,11 @@ async def respond(body: dict):
             elif prompt == "sweep my slider":
                 joint = result["joints"][0]
                 output = call("check_motion", ref=joint["ref"], assembly_path=joint["assembly_path"],
-                              unit=joint["motion"]["unit"], start=0, end=10, step=5)
+                              unit=joint["motion"]["unit"], start=0, end=10, step=5, positions=None)
+            elif prompt == "sample my slider at 0, 10, 10, 5 mm":
+                joint = result["joints"][0]
+                output = call("check_motion", ref=joint["ref"], assembly_path=joint["assembly_path"],
+                              unit=joint["motion"]["unit"], start=None, end=None, step=None, positions=[0, 10, 10, 5])
             elif result["next_offset"] is None:
                 output = reply(f'{result["document_name"]}: {result["total"]} joints.')
             else:
@@ -185,7 +194,7 @@ async def respond(body: dict):
         output = call("list_open_documents")
     elif prompt == "physical properties of my selected occurrence":
         output = call("get_selection")
-    elif prompt in ("list assembly joints", "sweep my slider", "cap slider at 8 mm"):
+    elif prompt in ("list assembly joints", "sweep my slider", "cap slider at 8 mm", "sample my slider at 0, 10, 10, 5 mm"):
         start = json.loads(inputs[-2]["content"])
         output = call("list_joints", target_document_id=start["starting_document_id"], offset=0)
     elif prompt == "check timeline issues":

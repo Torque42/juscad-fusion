@@ -20,7 +20,7 @@ from .interference import InterferenceResult, TargetInterferenceResult
 from .joint_limits import LimitEdit
 from .joints import JointPage
 from .timeline import TimelinePage
-from .motion import MotionResult
+from .motion import MAX_SAMPLES, MotionResult, RANGE_FIELDS, requested_positions
 from .documents import DocumentInventory
 from .inspection import returned_refs, valid_inspection
 from .parameters import EditResult, ParameterPage, edit_message
@@ -55,11 +55,15 @@ TOOL_DESCRIPTIONS = {
                         "Read list_joints this turn. For each bound provide a number in the joint's unit, "
                         "'keep' to preserve it, or 'remove' to disable it. Preserve every unspecified bound. "
                         "A range excluding the current position is rejected. Never move a joint to make an edit fit.",
-    "check_motion": "Run one sampled interference sweep on a hinge (deg) or slider (mm). Use the exact ref and "
-                    "assembly_path from a fresh list_joints row. Give start, end and a positive step. Includes "
-                    "both ends, up to 101 samples. Compare visible-solid overlaps at each achieved position with "
-                    "the baseline. Report sampling interval, incomplete checks, omitted pairs and any unreached "
-                    "position. Never infer continuous clearance or attribute pre-existing overlaps to the joint.",
+    "check_motion": "Check motion and interference for one hinge (deg) or slider (mm). Use the exact ref and "
+                    "assembly_path from a fresh list_joints row. Supply start, end and a positive step with "
+                    "positions=null, or an ordered positions list with start, end and step all null. A range "
+                    "includes both endpoints. A list preserves repeats and reversals. Up to 101 samples. "
+                    "Each sample lists placements whose root-space pose changed since the prior sample or starting "
+                    "pose. no_movement flags a changed request whose sampled placement poses matched. Compare "
+                    "visible-solid overlaps with the starting baseline. Report sampling, no-movement flags, "
+                    "incomplete checks, omissions, unreached positions and restoration. Never infer continuous "
+                    "clearance or attribute pre-existing overlaps to the joint.",
     "list_timeline": "Read the recorded modeling history or only its warnings/errors from an open design. "
                      "Start at offset 0 and follow next_offset using the same target and filter. Counts include all observed "
                      "entries before filtering or paging. Report unavailable history, unreadable groups, unknown health and "
@@ -67,7 +71,12 @@ TOOL_DESCRIPTIONS = {
                      "An index is a zero-based Fusion timeline position. A non-null group_index is the child position in a collapsed group.",
     "list_joints": "List standard and as-built joints across the target assembly, including nested placements. "
                    "Read endpoint paths, joint type, lock and suppression, and hinge/slider positions and limits. "
-                   "An absent motion bound is disabled. A null field is unavailable. This inventory excludes rigid "
+                   "Origins are XYZ in mm in the root assembly at the current pose, labelled by endpoint for "
+                   "standard joints and as_built for the single as-built origin. Motion axes have named rotation "
+                   "or translation directions as unit XYZ vectors in the same frame. Nominal DOF describes the joint "
+                   "type in isolation and is independent of lock, suppression, and other assembly constraints. "
+                   "An absent motion bound is disabled. A null field is unavailable. A motion.value_unavailable_reason "
+                   "explains why Fusion cannot attribute a position to an as-built joint placement. This inventory excludes rigid "
                    "groups and assembly constraints. Start at offset 0 and follow next_offset.",
     "check_target_interference": "Check one body or occurrence against the visible remainder, or multiple explicit targets "
                                  "against each other. Use exact current-turn references. Explicit occurrences include hidden "
@@ -139,7 +148,9 @@ PARAMETERS = {
                          "minimum": LIMIT_ACTION, "maximum": LIMIT_ACTION},
     "check_motion": {"ref": REF_SCHEMA, "assembly_path": {"type": ["string", "null"]},
                      "unit": {"type": "string", "enum": ["deg", "mm"]},
-                     **{key: {"type": "number"} for key in ("start", "end", "step")}},
+                     **{key: {"type": ["number", "null"]} for key in RANGE_FIELDS},
+                     "positions": {"type": ["array", "null"], "items": {"type": "number"},
+                                   "minItems": 1, "maxItems": MAX_SAMPLES}},
     "select_entities": {"target_document_id": {"type": "string"}, "refs": {"type": "array", "items": REF_SCHEMA}},
     "check_target_interference": {"target_document_id": {"type": "string"},
                                   "targets": {"type": "array", "minItems": 1, "items": REF_SCHEMA}},
@@ -308,7 +319,11 @@ def validate_call(name, args, documents, refs, parameters, joints=None, versions
         if not isinstance(target, str) or target not in documents:
             reject("Unknown target document. Use list_open_documents for current IDs.")
         return target
-    if not isinstance(args, dict) or set(args) != set(keys):
+    argument_shapes = (set(keys),)
+    if name == "check_motion":
+        # The provider sends nulls for unused fields. Legacy range calls omit positions.
+        argument_shapes += (set(keys) - {"positions"}, set(keys) - set(RANGE_FIELDS))
+    if not isinstance(args, dict) or set(args) not in argument_shapes:
         reject(f"{name} requires exactly these arguments: {', '.join(keys) or '(none)'}.")
     if name == "get_physical_properties":
         ref = args["target"]
@@ -374,9 +389,11 @@ def validate_call(name, args, documents, refs, parameters, joints=None, versions
             reading = joints[(ref["document_id"], ref["entity_token"], args["assembly_path"], args["unit"])]
             if any(k in reading and reading[k] is None for k in ("minimum", "maximum")):
                 reject("Fusion could not read the current limits. Inspect the joint before editing.")
-        elif (not all(type(args[k]) in (int, float) and abs(args[k]) <= 1.7976931348623157e308
-                    for k in ("start", "end", "step")) or args["step"] <= 0):
-            reject("Use finite endpoints and a positive step.")
+        else:
+            try:
+                requested_positions(args)
+            except ValueError as exc:
+                reject(str(exc))
         target = ref["document_id"]
     if name == "check_assembly":
         checks = args["checks"]
@@ -453,6 +470,11 @@ async def execute(store, session, run, name, args, target_name=None, assistant_t
         arguments["entity_token"] = args["ref"]["entity_token"]
         if name == "set_joint_limits":
             arguments["expected"] = {k: joint_read.get(k) for k in ("minimum", "maximum")}
+        elif args.get("positions") is None:
+            arguments.pop("positions", None)
+        else:
+            for key in RANGE_FIELDS:
+                arguments.pop(key, None)
     elif name == "set_component_suppression":
         ref = args["ref"]
         target = ref["document_id"]

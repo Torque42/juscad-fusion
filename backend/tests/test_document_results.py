@@ -1,4 +1,5 @@
 from copy import deepcopy
+import math
 import unittest
 
 from backend.agent import ToolError, valid_result, validate_call
@@ -221,6 +222,73 @@ class DocumentResultTests(unittest.TestCase):
         for change in ({"unit": "deg"}, {"samples": [pos] * 3}, {"requested_count": 2}):
             self.assertFalse(valid_result("check_motion", result | change, args=args))
 
+    def test_motion_arguments_accept_one_sampling_form_and_require_fresh_placed_joint(self):
+        joint = {"ref": {"document_id": "a", "entity_token": "slider"}, "assembly_path": "Frame:1", "unit": "mm"}
+        range_args = {"start": 5, "end": 0, "step": 2}
+        empty_range = dict.fromkeys(range_args)
+        explicit = {"positions": [3, 0, 0, 6, 3]}
+
+        def validate(args):
+            return validate_call("check_motion", joint | args, {"a": "Assembly"}, set(), {},
+                                 {("a", "slider", "Frame:1", "mm"): {}})
+
+        for args in (range_args, range_args | {"positions": None}, explicit, empty_range | explicit):
+            self.assertEqual(validate(args), "a")
+        for args in ({}, range_args | explicit, empty_range | {"positions": None}, range_args | {"step": -2},
+                     range_args | {"start": 0, "end": 101, "step": 1},
+                     {"start": -(10**308), "end": 10**308, "step": 1},
+                     {"start": -(10**308), "end": 10**308, "step": 10**308},
+                     explicit | {"assembly_path": "Frame:2"}, {"positions": []}, {"positions": [True]},
+                     {"positions": [float("inf")]}, {"positions": [10**1000]}, {"positions": [0] * 102}):
+            with self.subTest(args=args), self.assertRaises(ToolError):
+                validate(args)
+
+    def test_ordered_motion_evidence_preserves_order_and_scoped_movement(self):
+        pos = {"position": 5, "complete": True, "pairs": [], "omitted_pairs": 0, "issues": [], "omitted_issues": 0}
+        still = pos | {"moved_placements": [], "omitted_moved_placements": 0, "no_movement": False}
+        omitted = still | {"position": 10, "omitted_moved_placements": 1}
+        unchanged = still | {"position": 3, "no_movement": True}
+        samples = [still, omitted, still | {"position": 10}, unchanged]
+        result = {"unit": "mm", "baseline": pos, "samples": samples, "requested_count": len(samples),
+                  "restored": True, "error": None, "failed_position": None}
+        args = {"unit": "mm", "positions": [5, 10, 10, 3]}
+        self.assertTrue(valid_result("check_motion", result, args=args))
+        for changed_samples in (samples[::-1], [pos] * 4,
+                                [still | {"no_movement": True}, *samples[1:]],
+                                [still, omitted | {"no_movement": True}, *samples[2:]],
+                                [still, omitted | {"omitted_moved_placements": 0}, *samples[2:]],
+                                [still, omitted | {"moved_placements": ["A:1", "A:1"]}, *samples[2:]],
+                                [*samples[:3], unchanged | {"no_movement": False}]):
+            with self.subTest(samples=changed_samples):
+                self.assertFalse(valid_result("check_motion", result | {"samples": changed_samples}, args=args))
+
+        partial = result | {"samples": samples[:2], "error": "Fusion could not verify the pose", "failed_position": 10}
+        self.assertTrue(valid_result("check_motion", partial, args=args))
+        self.assertFalse(valid_result("check_motion", partial | {"failed_position": 3}, args=args))
+
+    def test_motion_flags_compare_setpoints_separately_from_position_readback(self):
+        baseline = {"position": 5, "complete": True, "pairs": [], "omitted_pairs": 0, "issues": [], "omitted_issues": 0}
+        positions = [5.0000001, 10, 10, 10.0000015]
+        flags = [True, True, False, True]
+        samples = [baseline | {"position": actual, "moved_placements": [], "omitted_moved_placements": 0,
+                               "no_movement": no_movement}
+                   for actual, no_movement in zip([positions[0], 10.00000075, 10.00000075, positions[-1]], flags)]
+        result = {"unit": "mm", "baseline": baseline, "samples": samples, "requested_count": 4,
+                  "restored": True, "error": None, "failed_position": None}
+        args = {"unit": "mm", "positions": positions}
+        self.assertTrue(valid_result("check_motion", result, args=args))
+        for index, flag in enumerate(flags):
+            incorrect = list(samples)
+            incorrect[index] = incorrect[index] | {"no_movement": not flag}
+            self.assertFalse(valid_result("check_motion", result | {"samples": incorrect}, args=args))
+        range_args = {"unit": "mm", "start": -(10**308), "end": 10**308, "step": 1}
+        self.assertFalse(valid_result("check_motion", result, args=range_args))
+        nearby = math.nextafter(5, math.inf)
+        starting = samples[0] | {"position": nearby, "no_movement": False}
+        returning = starting | {"position": 5, "no_movement": True}
+        roundoff = result | {"samples": [starting, returning], "requested_count": 2}
+        self.assertTrue(valid_result("check_motion", roundoff, args={"unit": "mm", "positions": [nearby, 5]}))
+
     def test_limit_readback_matches_prior_read_requested_bounds_and_pose(self):
         before = {"minimum": None, "maximum": None}
         after = {"minimum": None, "maximum": 8}
@@ -242,6 +310,61 @@ class DocumentResultTests(unittest.TestCase):
                        {"joints": [row | {"motion": motion | {"unit": "mm"}}]},
                        {"joints": [row | {"motion": motion | {"value": float("inf")}}]}):
             self.assertFalse(valid_result("list_joints", page | update))
+
+    def test_joint_position_accepts_optional_as_built_placement_explanation(self):
+        motion = {"unit": "mm", "value": None, "minimum": -2}
+        row = {"name": "Rail", "source": "as_built", "type": "slider", "assembly_path": "Frame:2+Rail:1",
+               "occurrence_one": None, "occurrence_two": None, "locked": None,
+               "suppressed": False, "motion": motion}
+
+        def valid(source, reading):
+            page = {"document_name": "Assembly", "total": 1,
+                    "joints": [row | {"source": source, "motion": reading}], "next_offset": None}
+            return valid_result("list_joints", page)
+
+        self.assertTrue(valid("as_built", motion))
+        for reason in ("Fusion can report a sibling placement's position.",
+                       "Fusion could not verify a unique placement for this as-built joint."):
+            reading = motion | {"value_unavailable_reason": reason}
+            self.assertTrue(valid("as_built", reading))
+            self.assertFalse(valid("as_built", reading | {"value": 0}))
+            self.assertFalse(valid("standard", reading))
+        for invalid in ("", 123, "x" * 257):
+            self.assertFalse(valid("as_built", motion | {"value_unavailable_reason": invalid}))
+
+    def test_joint_geometry_validates_origin_labels_axis_names_directions_and_nominal_dof(self):
+        ref = {"document_id": "a", "entity_token": "joint"}
+        origins = {"occurrence_one": None, "occurrence_two": [-15.2, 0, 32]}
+        axis = {"name": "slide", "kind": "translation", "direction": [0.6, -0.8, 0]}
+        row = {"name": "Track", "source": "standard", "type": "slider", "assembly_path": "Support:2",
+               "occurrence_one": "Support:2+Track:1", "occurrence_two": None, "locked": True, "suppressed": True,
+               "ref": ref, "motion": {"unit": "mm", "value": 3}, "origins_mm": origins, "motion_axes": [axis],
+               "nominal_dof": 1}
+
+        def valid(entry):
+            page = {"document_name": "Assembly", "total": 1, "joints": [entry], "next_offset": None}
+            return valid_result("list_joints", page, "a")
+
+        self.assertTrue(valid(row))
+        self.assertTrue(valid(row | {"source": "as_built", "origins_mm": {"as_built": None},
+                                     "motion_axes": [axis | {"direction": None}]}))
+        self.assertTrue(valid(row | {"type": "unknown", "nominal_dof": None, "motion_axes": [], "motion": None}))
+        for change in (
+            {"source": "as_built"},
+            {"origins_mm": origins | {"occurrence_two": [1, 2]}},
+            {"origins_mm": origins | {"occurrence_two": [0, 0, float("inf")]}},
+            {"origins_mm": origins | {"as_built": None}},
+            {"motion_axes": []},
+            {"motion_axes": [axis | {"kind": "rotation"}]},
+            {"motion_axes": [axis | {"name": "yaw"}]},
+            {"motion_axes": [axis | {"direction": [1, 1, 0]}]},
+            {"motion_axes": [axis | {"direction": [0, 0, float("nan")]}]},
+            {"nominal_dof": 0},
+            {"ref": ref | {"document_id": "foreign"}},
+        ):
+            with self.subTest(change=change):
+                self.assertFalse(valid(row | change))
+        self.assertFalse(valid({key: value for key, value in row.items() if key != "nominal_dof"}))
 
     def test_distance_result_requires_finite_distance_and_valid_optional_points(self):
         result = {"document_name": "A", "distance": 0, "unit": "mm", "coordinate_frame": "design_root",

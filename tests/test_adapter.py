@@ -83,6 +83,26 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.call("t", tool=tool, target_document_id="a", arguments=args))["type"], "tool_received")
         self.assertEqual(await self.dispatched_call(tool, "a", args), "t")
 
+    async def test_motion_accepts_either_sampling_form_and_preserves_order(self):
+        tool = "check_motion"
+        joint = {"entity_token": "slider", "assembly_path": "Frame:1", "unit": "mm"}
+        range_args = {"start": 5, "end": 0, "step": 2}
+        ordered = {"positions": [3, 0, 0, 6, 3]}
+        for args in ({}, {"positions": []}, {"positions": [True]}, {"positions": [0] * 102},
+                     range_args | ordered, range_args | {"step": 0}, {"start": 0, "end": 5},
+                     {"start": -(10**308), "end": 10**308, "step": 1}):
+            with self.subTest(args=args):
+                reply = await self.call("invalid", tool=tool, target_document_id="a", arguments=joint | args)
+                self.assertEqual(reply["code"], "invalid_arguments")
+        self.assertTrue(self.dispatched.empty())
+        for call_id, args in (("range", range_args), ("ordered", ordered)):
+            args = joint | args
+            reply = await self.call(call_id, tool=tool, target_document_id="a", arguments=args)
+            self.assertEqual(reply["type"], "tool_received")
+            self.assertEqual(await self.dispatched_call(tool, "a", args), call_id)
+            self.adapter.finished(call_id, {"result": {}})
+            self.assertEqual((await self.read())["type"], "tool_result")
+
     async def test_assembly_check_requires_target_and_nonempty_supported_check_list_or_null(self):
         tool = "check_assembly"
         for fields in ({}, {"target_document_id": " ", "arguments": {"checks": None}},

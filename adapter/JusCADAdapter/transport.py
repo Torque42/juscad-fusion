@@ -12,6 +12,7 @@ from pathlib import Path
 from .component_suppression import valid_arguments as valid_suppression_arguments
 from .assembly_checks import valid_checks
 from .joint_limits import valid_arguments as valid_limit_arguments
+from .motion import valid_arguments as valid_motion_arguments
 
 # The wheel is pure Python. Fusion doesn't need pip or a system Python.
 _wheel = str(Path(__file__).parent / "vendor" / "websockets-16.0-py3-none-any.whl")
@@ -265,12 +266,7 @@ class Adapter:
             reject("invalid_arguments")
         elif tool == "set_joint_limits" and not valid_limit_arguments(arguments):
             reject("invalid_arguments")
-        elif tool == "check_motion" and not (
-                isinstance(arguments, dict) and set(arguments) == {"entity_token", "assembly_path", "unit", "start", "end", "step"}
-                and isinstance(arguments["entity_token"], str) and arguments["entity_token"].strip()
-                and (arguments["assembly_path"] is None or isinstance(arguments["assembly_path"], str))
-                and arguments["unit"] in ("deg", "mm")
-                and all(type(arguments[k]) in (int, float) for k in ("start", "end", "step"))):
+        elif tool == "check_motion" and not valid_motion_arguments(arguments):
             reject("invalid_arguments")
         elif tool == "check_assembly" and not (
                 isinstance(arguments, dict) and set(arguments) == {"checks"} and valid_checks(arguments["checks"])):
