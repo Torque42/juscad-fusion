@@ -3,7 +3,7 @@
 from collections import defaultdict
 from itertools import chain
 
-from .inspection import READ_ERRORS, InspectionError, resolve_entity, xyz
+from .inspection import READ_ERRORS, exact_entity_ref, xyz
 from .result_budget import ResultBudget
 from .selection import optional_text
 
@@ -108,6 +108,11 @@ def _bounded_result(name, checked, groups, issues):
 
 
 def check_duplicate_placements(doc, document_id):
+    checked, groups, issues = duplicate_placement_findings(doc, document_id)
+    return _bounded_result(doc.name, checked, groups, issues)
+
+
+def duplicate_placement_findings(doc, document_id):
     checked = 0
     parts = defaultdict(list)
     groups = []
@@ -119,7 +124,7 @@ def check_duplicate_placements(doc, document_id):
         if type(count) is not int or count < 0:
             raise ValueError("Invalid occurrence count")
     except READ_ERRORS:
-        return _bounded_result(doc.name, checked, groups, [{"reason": "inventory_unavailable", "path": None}])
+        return checked, groups, [{"reason": "inventory_unavailable", "path": None}]
 
     for index in range(count):
         path = None
@@ -162,16 +167,11 @@ def check_duplicate_placements(doc, document_id):
             for members in _coincident_groups(data):
                 placements = []
                 for path, occurrence in sorted(members, key=lambda member: member[0]):
-                    ref = None
-                    try:
-                        token = _required_text(occurrence.entityToken)
-                        if resolve_entity(design, token) != occurrence:
-                            raise ValueError("The reference identifies another occurrence")
-                        ref = {"document_id": document_id, "entity_token": token}
-                    except (*READ_ERRORS, InspectionError):
+                    ref = exact_entity_ref(design, document_id, occurrence)
+                    if ref is None:
                         issues.append({"path": path, "reason": "reference_unavailable"})
                     placements.append({"path": path, "ref": ref})
                 groups.append({"component_name": optional_text(component, "name"),
                                "configuration": configuration,
                                "count": len(members), "placements": placements})
-    return _bounded_result(doc.name, checked, groups, issues)
+    return checked, groups, issues

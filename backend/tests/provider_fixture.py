@@ -21,7 +21,7 @@ def reply(answer):
 
 @app.post("/v1/responses")
 async def respond(body: dict):
-    assert {t["name"] for t in body["tools"]} == {"list_timeline", "select_entities", "replace_component", "list_folder", "search_designs", "set_joint_limits", "check_motion", "list_joints", "check_interference", "check_duplicate_placements", "read_chat_turn", "list_open_documents", "get_active_document_name", "get_design_summary", "get_selection", "inspect_entity", "measure_distance", "get_physical_properties", "list_parameters", "get_fusion_expression_reference", "set_parameter", "save_design"}
+    assert {t["name"] for t in body["tools"]} == {"list_timeline", "select_entities", "replace_component", "set_component_suppression", "list_folder", "search_designs", "set_joint_limits", "check_motion", "list_joints", "check_target_interference", "check_assembly", "read_chat_turn", "list_open_documents", "get_active_document_name", "get_design_summary", "get_selection", "inspect_entity", "measure_distance", "get_physical_properties", "list_parameters", "get_fusion_expression_reference", "set_parameter", "save_design"}
     inputs = body["input"]
     prompt = next(item["content"] for item in reversed(inputs) if item.get("role") == "user")
     last = inputs[-1]
@@ -53,6 +53,9 @@ async def respond(body: dict):
             output = call("get_design_summary", target_document_id=None, file_id=result["entries"][0]["file_id"])
         elif inputs[-2]["name"] == "search_designs":
             output = call("get_selection")
+        elif inputs[-2]["name"] == "set_component_suppression":
+            action = "Suppressed" if result["suppressed"] else "Restored"
+            output = reply(f'{action} {result["path"]}.')
         elif inputs[-2]["name"] == "replace_component":
             output = reply("Replaced " + result["before"] + " with " + result["after"])
         elif inputs[-2]["name"] == "get_selection" and prompt == "replace the selected pulley":
@@ -61,7 +64,7 @@ async def respond(body: dict):
                           replacement_version_id=catalogue["entries"][0]["version_id"])
         elif inputs[-2]["name"] == "get_selection":
             if prompt == "check selected solids":
-                output = call("check_interference", target_document_id=result["document_id"],
+                output = call("check_target_interference", target_document_id=result["document_id"],
                               targets=[item["ref"] for item in result["items"]])
             elif prompt == "highlight the second selected entity":
                 output = call("select_entities", target_document_id=result["document_id"], refs=[result["items"][1]["ref"]])
@@ -122,14 +125,24 @@ async def respond(body: dict):
                 output = call("list_parameters", target_document_id=args["target_document_id"], offset=result["next_offset"])
         elif inputs[-2]["name"] == "set_parameter":
             output = reply("The width is " + result["current"]["expression"] + ".")
-        elif inputs[-2]["name"] == "check_interference":
-            output = reply(f'{len(result["pairs"])} overlaps.')
-        elif inputs[-2]["name"] == "check_duplicate_placements":
-            if prompt == "check and highlight duplicate placements":
+        elif inputs[-2]["name"] == "check_target_interference":
+            count = len(result["pairs"])
+            output = reply(f'{count} overlap{"s" if count != 1 else ""}.')
+        elif inputs[-2]["name"] == "check_assembly":
+            if prompt == "check this assembly":
+                assert set(result["checks"]) == {"interference", "duplicate_placements", "joint_health", "suppressed_joints"}
+                output = reply("Four checks returned.")
+            elif prompt == "check repeated joint checks":
+                assert set(result["checks"]) == {"suppressed_joints", "joint_health"}
+                output = reply("Two joint checks returned.")
+            elif prompt == "check and highlight duplicate placements":
                 args = json.loads(inputs[-2]["arguments"])
-                output = call("select_entities", **args, refs=[p["ref"] for p in result["groups"][0]["placements"]])
+                duplicates = result["checks"]["duplicate_placements"]
+                output = call("select_entities", target_document_id=args["target_document_id"],
+                              refs=[p["ref"] for p in duplicates["findings"][0]["placements"]])
             else:
-                output = reply(f'{len(result["groups"])} duplicate placement groups.')
+                duplicates = result["checks"]["duplicate_placements"]
+                output = reply(f'{duplicates["total_findings"]} duplicate placement groups.')
         elif inputs[-2]["name"] == "measure_distance":
             output = reply(f'Minimum distance: {result["distance"]:g} {result["unit"]}.')
         elif inputs[-2]["name"] == "get_physical_properties":
@@ -148,6 +161,14 @@ async def respond(body: dict):
                 output = reply(f'{result["document_name"]}: {area["value"]:g} {area["unit"]}.')
         elif inputs[-2]["name"] == "get_design_summary" and prompt == "inspect saved pulley":
             output = call("inspect_entity", ref=result["bodies"][0]["ref"])
+        elif inputs[-2]["name"] == "get_design_summary" and prompt.startswith(("suppress occurrence ", "restore occurrence ")):
+            verb, _, path = prompt.split(" ", 2)
+            scope = result.get("suppressed_occurrences", [])
+            if verb == "suppress":
+                scope = scope + [placement for group in result["groups"] for placement in group["placements"]]
+            matches = [row["ref"] for row in scope if row["path"] == path]
+            output = (call("set_component_suppression", ref=matches[0], suppressed=verb == "suppress")
+                      if len(matches) == 1 else reply("Could not identify one exact placement."))
         elif inputs[-2]["name"] == "get_design_summary":
             output = reply(f'{result["name"]}: {len(result["groups"])} groups, {len(result["bodies"])} bodies, {result["length_unit"]}.')
         else:
@@ -157,6 +178,9 @@ async def respond(body: dict):
         start = json.loads(inputs[-2]["content"])
         output = call("search_designs", query="pulley", project=None, offset=0,
                       target_document_id=None if prompt == "inspect saved pulley" else start["starting_document_id"])
+    elif prompt.startswith(("suppress occurrence ", "restore occurrence ")):
+        start = json.loads(inputs[-2]["content"])
+        output = call("get_design_summary", target_document_id=start["starting_document_id"], file_id=None)
     elif prompt.startswith("physical properties of design "):
         output = call("list_open_documents")
     elif prompt == "physical properties of my selected occurrence":
@@ -172,7 +196,14 @@ async def respond(body: dict):
         output = call("save_design", target_document_id=start["starting_document_id"])
     elif prompt in ("check duplicate placements", "check and highlight duplicate placements"):
         start = json.loads(inputs[-2]["content"])
-        output = call("check_duplicate_placements", target_document_id=start["starting_document_id"])
+        output = call("check_assembly", target_document_id=start["starting_document_id"], checks=["duplicate_placements"])
+    elif prompt == "check this assembly":
+        start = json.loads(inputs[-2]["content"])
+        output = call("check_assembly", target_document_id=start["starting_document_id"], checks=None)
+    elif prompt == "check repeated joint checks":
+        start = json.loads(inputs[-2]["content"])
+        output = call("check_assembly", target_document_id=start["starting_document_id"],
+                      checks=["suppressed_joints", "joint_health"] * 4000)
     elif prompt == "look up conditional expression syntax":
         output = call("get_fusion_expression_reference")
     elif prompt == "recall first prompt":

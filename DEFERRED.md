@@ -8,3 +8,11 @@
 - **Background execution across Fusion tabs.** Continuing a design-specific run against its original document while another document is active.
 - **Edit approvals.** Pausing a proposed CAD edit for the user to approve or deny it in the Pilot, and recording that decision against the tool call. Which edits would require approval remains open.
 - **Replacement of jointed occurrences.** Revisit when the adapter can reliably reattach affected joints or roll back a failed replacement. Rollback must restore the original component reference, placement, and joint function while preserving unrelated edits.
+
+## Additional static assembly checks
+
+- **Floating or underconstrained components.** Trace connections to ground and determine which degrees of freedom remain. Account for rigid groups, grounding to a parent, and assembly constraints before concluding that a component can move.
+- **Overconstrained components.** Identify components whose constraints conflict, with the affected connections and supporting Fusion diagnostics where available.
+- **Redundant constraints.** Identify connections that constrain the same relative motion between components, even when the assembly still solves.
+- **Unclassified connections.** Identify connection types the harness cannot interpret and indicate which conclusions about assembly mobility they limit.
+- **Drives or travel limits on immobile joints.** Identify a drive or limit on a joint whose motion is blocked by a lock or by the surrounding assembly constraints.

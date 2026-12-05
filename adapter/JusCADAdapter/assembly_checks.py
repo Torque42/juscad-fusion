@@ -1,0 +1,82 @@
+"""Coordinate the four read-only assembly checks."""
+
+from itertools import zip_longest
+
+from .assembly_joints import joint_findings
+from .duplicate_placements import duplicate_placement_findings
+from .interference import interference_findings
+from .result_budget import ResultBudget
+
+
+CHECKS = ("interference", "duplicate_placements", "joint_health", "suppressed_joints")
+
+
+def valid_checks(checks):
+    return checks is None or (
+        isinstance(checks, list) and bool(checks) and all(check in CHECKS for check in checks))
+
+
+def _empty_report(coverage, findings, issues):
+    report = {**coverage, "complete": not issues,
+              "total_findings": len(findings), "findings": [], "omitted_findings": len(findings),
+              "total_issues": len(issues), "issues": [], "omitted_issues": len(issues)}
+    if "checked_occurrences" in report:
+        report["omitted_placements"] = sum(group["count"] for group in findings)
+    return report
+
+
+def _fill_reports(result, details):
+    # Reserve every summary first, then share the remaining byte budget across
+    # the requested reports. Empty checks leave more room for larger ones.
+    budget = ResultBudget(result)
+    reports = result["checks"]
+    checks = tuple(reports)
+    extras = []
+    for check, (_, issues) in details.items():
+        if issues:
+            report = reports[check]
+            budget.append(report["issues"], issues[0], "omitted_issues", counters=report)
+    for batch in zip_longest(*(details[check][0] for check in checks)):
+        for check, finding in zip(checks, batch):
+            if finding is None:
+                continue
+            report = reports[check]
+            if check == "duplicate_placements":
+                row = {**finding, "placements": finding["placements"][:2]}
+                if budget.append(report["findings"], row, "omitted_findings", counters=report):
+                    report["omitted_placements"] -= 2
+                    extras.append((report, row["placements"], finding["placements"][2:]))
+            else:
+                budget.append(report["findings"], finding, "omitted_findings", counters=report)
+    for check, (_, issues) in details.items():
+        report = reports[check]
+        for issue in issues[1:]:
+            budget.append(report["issues"], issue, "omitted_issues", counters=report)
+    for report, placements, remaining in extras:
+        for placement in remaining:
+            budget.append(placements, placement, "omitted_placements", counters=report)
+
+
+def check_assembly(doc, document_id, checks):
+    if not valid_checks(checks):
+        raise ValueError("invalid_assembly_checks")
+    requested = CHECKS if checks is None else dict.fromkeys(checks)
+    result = {"document_name": doc.name, "checks": {}}
+    details = {}
+    joint_checks = [check for check in requested if check in ("joint_health", "suppressed_joints")]
+    joint_reports = joint_findings(doc, document_id, joint_checks) if joint_checks else {}
+    for check in requested:
+        if check == "interference":
+            scope, count, findings, issues = interference_findings(doc, (), document_id)
+            coverage = {"scope": scope, "body_count": count}
+        elif check == "duplicate_placements":
+            count, findings, issues = duplicate_placement_findings(doc, document_id)
+            coverage = {"checked_occurrences": count}
+        else:
+            raw = joint_reports[check]
+            coverage = {"checked_joints": raw["checked_joints"]}
+            findings, issues = raw["findings"], raw["issues"]
+        result["checks"][check] = _empty_report(coverage, findings, issues)
+        details[check] = findings, issues
+    _fill_reports(result, details)
+    return result

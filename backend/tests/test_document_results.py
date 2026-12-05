@@ -1,9 +1,72 @@
+from copy import deepcopy
 import unittest
 
 from backend.agent import ToolError, valid_result, validate_call
+from backend.inspection import returned_refs
 
 
 class DocumentResultTests(unittest.TestCase):
+    def test_assembly_checks_and_targeted_interference_validate_arguments(self):
+        own = {"document_id": "a", "entity_token": "body"}
+        foreign = {"document_id": "b", "entity_token": "body"}
+
+        def validate(name, args):
+            return validate_call(name, args, {"a": "Assembly", "b": "Other"}, {("a", "body"), ("b", "body")}, {})
+
+        for checks in (None, ["interference"], ["suppressed_joints", "joint_health"]):
+            self.assertEqual(validate("check_assembly", {"target_document_id": "a", "checks": checks}), "a")
+        for checks in ([], "interference", ["floating"], [None], [{"check": "joint_health"}]):
+            with self.subTest(checks=checks), self.assertRaises(ToolError):
+                validate("check_assembly", {"target_document_id": "a", "checks": checks})
+        for name in ("check_interference", "check_duplicate_placements"):
+            with self.assertRaises(ToolError):
+                validate(name, {"target_document_id": "a"})
+        self.assertEqual(validate("check_target_interference", {"target_document_id": "a", "targets": [own]}), "a")
+        for targets in ([], None, [foreign], [own | {"entity_token": "invented"}]):
+            with self.subTest(targets=targets), self.assertRaises(ToolError):
+                validate("check_target_interference", {"target_document_id": "a", "targets": targets})
+
+    def test_assembly_results_validate_exact_requested_checks_counts_diagnostics_and_scopes(self):
+        ref = {"document_id": "a", "entity_token": "peg"}
+        row = {"source": "standard", "index": 0, "name": "Hinge", "assembly_path": None, "ref": None,
+               "severity": "warning", "fusion_health": "warning", "diagnostic": "Fusion warning", "diagnostic_truncated": False,
+               "endpoints": [{"state": "root", "path": None, "ref": None},
+                             {"state": "occurrence", "path": "Peg:1", "ref": ref}]}
+        report = {"checked_joints": 2, "complete": False, "findings": [row], "omitted_findings": 1,
+                  "total_findings": 2, "issues": [], "omitted_issues": 1, "total_issues": 1}
+        result = {"document_name": "Assembly", "checks": {"joint_health": report}}
+        args = {"target_document_id": "a", "checks": ["joint_health"]}
+        self.assertTrue(valid_result("check_assembly", result, "a", args))
+        self.assertIn(ref, list(returned_refs("check_assembly", result)))
+        self.assertFalse(valid_result("check_assembly", result, "b", args))
+        self.assertFalse(valid_result("check_assembly", result, "a", args | {"checks": None}))
+        self.assertFalse(valid_result("check_assembly", result, "a", args | {"checks": ["suppressed_joints"]}))
+        for change in ({"complete": True}, {"total_findings": 1}, {"omitted_issues": 0},
+                       {"findings": [row | {"severity": "error"}]}, {"findings": [row | {"endpoints": []}]}):
+            with self.subTest(change=change):
+                result["checks"]["joint_health"] = report | change
+                self.assertFalse(valid_result("check_assembly", result, "a", args))
+        foreign = deepcopy(report)
+        foreign["findings"][0]["endpoints"][1]["ref"]["document_id"] = "b"
+        result["checks"]["joint_health"] = foreign
+        self.assertFalse(valid_result("check_assembly", result, "a", args))
+
+    def test_targeted_interference_result_matches_scope_and_volume(self):
+        tool = "check_target_interference"
+        ref = {"document_id": "a", "entity_token": "peg"}
+        args = {"target_document_id": "a", "targets": [ref]}
+        pair = {"first": {"body": "Peg", "path": "Peg:1", "ref": ref},
+                "second": {"body": "Base", "path": None, "ref": None}, "volume_mm3": 7.0}
+        result = {"document_name": "Assembly", "scope": "target_vs_visible", "body_count": 2, "complete": True,
+                  "issues": [], "omitted_issues": 0, "pairs": [pair], "omitted_pairs": 0}
+        self.assertTrue(valid_result(tool, result, "a", args))
+        self.assertIn(ref, list(returned_refs(tool, result)))
+        self.assertFalse(valid_result(tool, result, "b", args))
+        for scope in ("all_visible", "between_targets"):
+            self.assertFalse(valid_result(tool, result | {"scope": scope}, "a", args))
+        for volume in (-1, 0, float("inf")):
+            self.assertFalse(valid_result(tool, result | {"pairs": [pair | {"volume_mm3": volume}]}, "a", args))
+
     def test_physical_properties_accepts_only_open_design_and_current_turn_occurrence_targets(self):
         ref = {"document_id": "a", "entity_token": "nested"}
 

@@ -11,12 +11,14 @@ from urllib.parse import urlsplit
 import adsk.core
 import adsk.fusion
 
+from .component_suppression import NOT_STARTED as SUPPRESSION_NOT_STARTED
+from .component_suppression import SuppressionRolledBack, SuppressionUnverified, set_component_suppression
 from .files import catalogue
 from .replacement import replace_component
 from .design_summary import design_summary
 from .distance import measure_distance
-from .duplicate_placements import check_duplicate_placements
-from .interference import check_interference
+from .assembly_checks import check_assembly
+from .interference import check_target_interference
 from .inspection import InspectionError, inspect_entity
 from .parameter_edits import start_edit
 from .joint_limits import set_joint_limits
@@ -34,9 +36,10 @@ from .transport import Adapter
 
 _instance = None
 EDIT_TOOLS = {"set_parameter", "set_joint_limits", "replace_component", "check_motion",
-              "resolve_parameter_warning", "save_design"}
+              "resolve_parameter_warning", "save_design", "set_component_suppression"}
 EDIT_NOT_STARTED = {
     "replace_component": "Replacement did not start",
+    "set_component_suppression": SUPPRESSION_NOT_STARTED,
     "set_joint_limits": "Joint limits were not edited",
     "check_motion": "Sweep did not start",
 }
@@ -98,6 +101,11 @@ class Execute(adsk.core.CustomEventHandler):
             result = {"result": value}
         except FusionCommandActive as exc:
             result = {"error": str(exc), "code": "fusion_command_active", "command_id": exc.command_id}
+        except SuppressionRolledBack as exc:
+            result = {"error": str(exc), "code": "suppression_rolled_back"}
+        except SuppressionUnverified as exc:
+            owner.app.log(traceback.format_exc())
+            result = {"error": str(exc), "code": "suppression_unverified"}
         except InspectionError as exc:
             result = {"error": str(exc)}
         except DocumentClosed:
@@ -184,6 +192,8 @@ class FusionAdapter:
                 # Keep the original error for backends that do not consume the code.
                 raise FusionCommandActive(command, f"{EDIT_NOT_STARTED[tool]}: finish Fusion command {command}")
             return {"status": "rejected", "reason": "fusion_command_active", "command_id": command}
+        if tool == "set_component_suppression":
+            return set_component_suppression(doc, target, self.app.userInterface, arguments)
         if tool == "replace_component":
             return replace_component(self.app.data, doc, arguments)
         if tool == "set_joint_limits":
@@ -228,13 +238,13 @@ class FusionAdapter:
             return inspect(self.target_document(target))
         if tool == "get_physical_properties":
             return get_physical_properties(self.target_document(target), arguments.get("entity_token"))
-        if tool in ("measure_distance", "list_parameters", "list_joints", "list_timeline", "check_interference",
-                    "check_duplicate_placements"):
+        if tool in ("measure_distance", "list_parameters", "list_joints", "list_timeline",
+                    "check_assembly", "check_target_interference"):
             doc = self.target_document(target)
-            if tool == "check_duplicate_placements":
-                return check_duplicate_placements(doc, target)
-            if tool == "check_interference":
-                return check_interference(doc, arguments["tokens"])
+            if tool == "check_assembly":
+                return check_assembly(doc, target, arguments["checks"])
+            if tool == "check_target_interference":
+                return check_target_interference(doc, target, arguments["tokens"])
             if tool == "list_timeline":
                 return list_timeline(doc, arguments["filter"], arguments["offset"])
             if tool == "list_joints":

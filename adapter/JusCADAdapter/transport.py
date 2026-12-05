@@ -9,6 +9,8 @@ from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 
+from .component_suppression import valid_arguments as valid_suppression_arguments
+from .assembly_checks import valid_checks
 from .joint_limits import valid_arguments as valid_limit_arguments
 
 # The wheel is pure Python. Fusion doesn't need pip or a system Python.
@@ -24,8 +26,8 @@ LOG = logging.getLogger(__name__)
 VERSION = 1
 CATALOGUE = ("search_designs", "list_folder")
 DESIGN_READS = {"get_design_summary": set(), "inspect_entity": {"entity_token"}}
-TOOLS = (*CATALOGUE, *DESIGN_READS, "replace_component", "get_active_document_name", "list_open_documents", "get_selection", "measure_distance", "get_physical_properties", "list_parameters", "set_parameter", "list_joints", "list_timeline", "set_joint_limits", "check_motion", "check_interference", "check_duplicate_placements", "select_entities", "save_design")
-TARGETED_TOOLS = {"replace_component", "measure_distance", "get_physical_properties", "list_parameters", "set_parameter", "list_joints", "list_timeline", "set_joint_limits", "check_motion", "check_interference", "check_duplicate_placements", "select_entities", "save_design"}
+TOOLS = (*CATALOGUE, *DESIGN_READS, "replace_component", "get_active_document_name", "list_open_documents", "get_selection", "measure_distance", "get_physical_properties", "list_parameters", "set_parameter", "list_joints", "list_timeline", "set_joint_limits", "check_motion", "check_target_interference", "check_assembly", "select_entities", "save_design", "set_component_suppression")
+TARGETED_TOOLS = {"replace_component", "measure_distance", "get_physical_properties", "list_parameters", "set_parameter", "list_joints", "list_timeline", "set_joint_limits", "check_motion", "check_target_interference", "check_assembly", "select_entities", "save_design", "set_component_suppression"}
 TOKEN_ARGUMENTS = {"replace_component": {"entity_token", "replacement_version_id"}, "measure_distance": {"first_token", "second_token"}}
 
 
@@ -259,6 +261,8 @@ class Adapter:
                         for key, value in arguments.items() if key != "offset")
                 and (target is None or isinstance(target, str) and target.strip())):
             reject("invalid_arguments")
+        elif tool == "set_component_suppression" and not valid_suppression_arguments(arguments):
+            reject("invalid_arguments")
         elif tool == "set_joint_limits" and not valid_limit_arguments(arguments):
             reject("invalid_arguments")
         elif tool == "check_motion" and not (
@@ -268,8 +272,12 @@ class Adapter:
                 and arguments["unit"] in ("deg", "mm")
                 and all(type(arguments[k]) in (int, float) for k in ("start", "end", "step"))):
             reject("invalid_arguments")
-        elif tool in ("check_interference", "select_entities") and not (
+        elif tool == "check_assembly" and not (
+                isinstance(arguments, dict) and set(arguments) == {"checks"} and valid_checks(arguments["checks"])):
+            reject("invalid_arguments")
+        elif tool in ("check_target_interference", "select_entities") and not (
                 isinstance(arguments, dict) and set(arguments) == {"tokens"} and isinstance(arguments["tokens"], list)
+                and (tool == "select_entities" or bool(arguments["tokens"]))
                 and all(isinstance(token, str) and token.strip() for token in arguments["tokens"])):
             reject("invalid_arguments")
         elif tool == "list_timeline" and not (
@@ -285,7 +293,7 @@ class Adapter:
                 isinstance(arguments, dict) and set(arguments) == {"name", "expected_expression", "expression"}
                 and all(isinstance(value, str) and value.strip() for value in arguments.values())):
             reject("invalid_arguments")
-        elif tool not in (*CATALOGUE, *DESIGN_READS, "get_physical_properties", "list_parameters", "set_parameter", "list_joints", "list_timeline", "set_joint_limits", "check_motion", "check_interference", "select_entities") and tool not in TOKEN_ARGUMENTS and arguments != {}:
+        elif tool not in (*CATALOGUE, *DESIGN_READS, "get_physical_properties", "list_parameters", "set_parameter", "list_joints", "list_timeline", "set_joint_limits", "set_component_suppression", "check_motion", "check_target_interference", "check_assembly", "select_entities") and tool not in TOKEN_ARGUMENTS and arguments != {}:
             reject("invalid_arguments")
         elif tool in TARGETED_TOOLS and not (isinstance(target, str) and target.strip()):
             reject("invalid_arguments")

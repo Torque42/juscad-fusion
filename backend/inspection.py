@@ -4,6 +4,7 @@ from typing import Literal
 
 from pydantic import Field, FiniteFloat
 
+from .assembly_checks import assembly_refs
 from .tool_results import EntityRef, FileEntityRef, ToolResultField, fits_result_budget, ref_scope_matches
 
 
@@ -70,6 +71,11 @@ def returned_refs(tool, result):
         yield from (p["ref"] for group in result["groups"] for p in group["placements"])
         if tool == "get_design_summary":
             yield from (body["ref"] for body in result["bodies"])
+            yield from (row["ref"] for row in result.get("suppressed_occurrences", ()))
+    elif tool == "set_component_suppression":
+        yield result["ref"]
+    elif tool in ("check_assembly", "check_target_interference"):
+        yield from assembly_refs(result)
     elif tool == "inspect_entity":
         if result.get("owning_body"):
             yield result["owning_body"]["ref"]

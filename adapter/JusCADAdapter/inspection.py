@@ -278,6 +278,16 @@ def resolve_entity(design, token):
     return matches[0]
 
 
+def exact_entity_ref(design, document_id, entity):
+    try:
+        token = optional_text(entity, "entityToken")
+        if token and token.strip() and resolve_entity(design, token) == entity:
+            return {"document_id": document_id, "entity_token": token}
+    except (*READ_ERRORS, InspectionError):
+        pass
+    return None
+
+
 def inspect_entity(doc, target, token, *, file_id=None):
     design = doc.design
     entity = resolve_entity(design, token)

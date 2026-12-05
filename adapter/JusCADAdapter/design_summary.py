@@ -1,5 +1,6 @@
 """Build a bounded, read-only inventory in the target design's assembly context."""
 
+from .component_suppression import suppressed_occurrences
 from .result_budget import ResultBudget
 
 
@@ -41,18 +42,20 @@ def design_summary(doc, document_id, *, file_id=None):
         if bodies.count:
             body_sets.append((occ.fullPathName, bodies))
 
+    scope = {"file_id": file_id} if file_id is not None else {"document_id": document_id}
+    suppressed, unavailable = suppressed_occurrences(design, scope)
     result = {
         "name": doc.name, "length_unit": design.unitsManager.defaultLengthUnits,
         "groups": [], "bodies": [], "omitted_groups": len(groups),
         "omitted_placements": len(placements), "omitted_bodies": sum(b.count for _, b in body_sets),
+        "suppressed_occurrences": [], "omitted_suppressed_occurrences": len(suppressed),
+        "unavailable_suppression_records": unavailable,
     }
     budget = ResultBudget(result)
     included = set()
     for group in groups:
         if budget.append(result["groups"], group, "omitted_groups"):
             included.add(id(group))
-
-    scope = {"file_id": file_id} if file_id is not None else {"document_id": document_id}
 
     def reference(entity):
         return {**scope, "entity_token": entity.entityToken}
@@ -62,10 +65,12 @@ def design_summary(doc, document_id, *, file_id=None):
             placement = {"path": occ.fullPathName, "ref": reference(occ)}
             if not budget.append(group["placements"], placement, "omitted_placements"):
                 break
-    for parent, bodies in body_sets:
-        for body in bodies:
-            item = {"parent_path": parent, "name": body.name, "kind": "solid" if body.isSolid else "surface",
-                    "ref": reference(body)}
-            if not budget.append(result["bodies"], item, "omitted_bodies"):
-                return result
+    for parent, body in ((parent, body) for parent, bodies in body_sets for body in bodies):
+        item = {"parent_path": parent, "name": body.name, "kind": "solid" if body.isSolid else "surface",
+                "ref": reference(body)}
+        if not budget.append(result["bodies"], item, "omitted_bodies"):
+            break
+    for item in suppressed:
+        if not budget.append(result["suppressed_occurrences"], item, "omitted_suppressed_occurrences"):
+            break
     return result

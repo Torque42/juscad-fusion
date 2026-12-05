@@ -3,6 +3,7 @@
 import json
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from adapter.JusCADAdapter.design_summary import design_summary
 
@@ -106,4 +107,21 @@ class SummaryTests(unittest.TestCase):
         self.assertEqual(group["count"], 800)
         self.assertEqual(result["omitted_placements"], 800 - kept)
         self.assertEqual(group["placements"][-1]["path"], f"Bolt:{kept-1}")
+        self.assertLessEqual(size(result), 32768)
+
+
+    def test_many_suppression_records_do_not_crowd_out_live_placements_and_bodies(self):
+        doc = document()
+        root = doc.design.rootComponent
+        part = Component("Bolt", "bolt")
+        root.occurrences.append(occurrence(part, "Bolt:1"))
+        root.bRepBodies.append(SimpleNamespace(name="Root body", entityToken="root", isSolid=True))
+        removed = [{"path": f"Suppressed component name {i}", "ref": {"document_id": "a", "suppression_id": f"{i:032x}"}}
+                   for i in range(500)]
+        with patch("adapter.JusCADAdapter.design_summary.suppressed_occurrences", return_value=(removed, 0)):
+            result = design_summary(doc, "a")
+        self.assertEqual(result["groups"][0]["placements"][0]["ref"]["entity_token"], "occ:Bolt:1")
+        self.assertEqual(result["bodies"][0]["ref"]["entity_token"], "root")
+        self.assertGreater(result["omitted_suppressed_occurrences"], 0)
+        self.assertEqual(len(result["suppressed_occurrences"]) + result["omitted_suppressed_occurrences"], 500)
         self.assertLessEqual(size(result), 32768)

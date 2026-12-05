@@ -2,7 +2,7 @@
 from typing import Literal
 from pydantic import Field, FiniteFloat, model_validator
 
-from .tool_results import ToolResultField, fits_result_budget
+from .tool_results import EntityRef, ToolResultField, fits_result_budget
 
 
 class BodyPlacement(ToolResultField):
@@ -14,6 +14,15 @@ class Pair(ToolResultField):
     first: BodyPlacement
     second: BodyPlacement
     volume_mm3: FiniteFloat | None = Field(gt=0)
+
+
+class ReferencedBody(BodyPlacement):
+    ref: EntityRef | None
+
+
+class ReferencedPair(Pair):
+    first: ReferencedBody
+    second: ReferencedBody
 
 
 class InterferenceResult(ToolResultField):
@@ -33,3 +42,13 @@ class InterferenceResult(ToolResultField):
         if not fits_result_budget(self.model_dump()):
             raise ValueError("Oversized interference result")
         return self
+
+
+class TargetInterferenceResult(InterferenceResult):
+    scope: Literal["target_vs_visible", "between_targets"]
+    pairs: list[ReferencedPair]
+
+    def matches(self, target, args):
+        return ((args is None or (self.scope == "target_vs_visible") == (len(args["targets"]) == 1))
+                and all(body.ref is None or body.ref.document_id == target
+                        for pair in self.pairs for body in (pair.first, pair.second)))

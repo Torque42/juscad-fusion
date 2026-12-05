@@ -7,6 +7,7 @@ from uuid import uuid4
 
 import asyncpg
 
+from .assembly_checks import pilot_check_result
 from .inspection import pilot_inspection
 from .tool_results import model_json
 
@@ -114,11 +115,12 @@ class RunStore:
                         UPDATE runs r SET status='interrupted', error=COALESCE((
                             SELECT CASE WHEN name='check_motion' THEN 'Backend restarted during a motion sweep'
                                         WHEN name='replace_component' THEN 'Backend restarted during a component replacement'
+                                        WHEN name='set_component_suppression' THEN 'Backend restarted during a component suppression edit'
                                         WHEN name='set_joint_limits' THEN 'Backend restarted during a joint-limit edit'
                                         WHEN name='save_design' THEN 'Backend restarted during a design save'
                                         ELSE 'Backend restarted during an edit to ' || (arguments->>'name') END ||
                                    COALESCE(' in ' || document_name, '') || '. Inspect the design before retrying.'
-                            FROM tool_calls WHERE run_id=r.run_id AND name IN ('set_parameter','check_motion','set_joint_limits','replace_component','save_design') AND status='unknown'
+                            FROM tool_calls WHERE run_id=r.run_id AND name IN ('set_parameter','check_motion','set_joint_limits','replace_component','save_design','set_component_suppression') AND status='unknown'
                             LIMIT 1), 'backend_restarted'), updated_at=now()
                         WHERE status IN ('running','waiting_for_fusion')
                     """)
@@ -393,6 +395,11 @@ class RunStore:
                     record["arguments"] = {}
                     if record["name"] == "inspect_entity" and record["result"] is not None:
                         record["result"] = pilot_inspection(record["result"])
+                if record["name"] in ("check_assembly", "check_target_interference"):
+                    record["arguments"].pop("target_document_id", None)
+                    record["arguments"].pop("targets", None)
+                    if record["result"] is not None:
+                        record["result"] = pilot_check_result(record["result"])
                 if record["name"] in ("get_selection", "select_entities") and record["result"] is not None:
                     selection = record["result"]
                     selection.pop("document_id")
@@ -402,6 +409,10 @@ class RunStore:
                     record["arguments"] = {}
                 if record["name"] in ("search_designs", "list_folder"):
                     record["arguments"].pop("target_document_id", None)
+                if record["name"] == "set_component_suppression":
+                    record["arguments"].pop("ref", None)
+                    if record["result"] is not None:
+                        record["result"].pop("ref", None)
                 if record["name"] in ("check_motion", "set_joint_limits"):
                     record["arguments"].pop("ref", None)
                 if record["name"] == "list_joints" and record["result"] is not None:
@@ -422,5 +433,7 @@ class RunStore:
                                 placement.pop("ref")
                         for body in summary.get("bodies", ()):
                             body.pop("ref")
+                        for occurrence in summary.get("suppressed_occurrences", ()):
+                            occurrence.pop("ref")
                 turns[record.pop("run_id")]["tool_calls"].append(record)
             return list(turns.values())

@@ -287,6 +287,10 @@ class RunTests(BackendServerCase):
         self.assertEqual(record["tool_calls"][-1]["status"], "unknown")
 
     async def dispatch_guarded_edit(self, tool):
+        if tool == "set_component_suppression":
+            ws, identity, adapter = await self.connect_design()
+            _, ids, _ = await self.dispatch_suppression(ws, adapter)
+            return ws, identity, ids
         if tool == "replace_component":
             return await self.dispatch_replacement()
         prompt = "cap slider at 8 mm" if tool == "set_joint_limits" else "sweep my slider"
@@ -298,6 +302,7 @@ class RunTests(BackendServerCase):
             "set_joint_limits": "Joint limits were not edited",
             "check_motion": "Sweep did not start",
             "replace_component": "Replacement did not start",
+            "set_component_suppression": "Component suppression did not start",
         }
         for tool, prefix in tools.items():
             for legacy in (False, True):
@@ -343,6 +348,7 @@ class RunTests(BackendServerCase):
             "set_joint_limits": "Joint limits were not edited: The requested limit excludes the current position",
             "check_motion": "Sweep did not start: a parameter edit is awaiting a decision",
             "replace_component": "Replacement did not start: Attached joints or rigid groups: Hinge",
+            "set_component_suppression": "Component suppression did not start: Linked projection",
         }.items():
             with self.subTest(tool=tool):
                 ws, _, ids = await self.dispatch_guarded_edit(tool)
@@ -611,6 +617,11 @@ class RunTests(BackendServerCase):
     async def test_old_turns_survive_compaction_and_status_filtering(self):
         store = self.app.state.store
         first = await store.reserve("adapter", None, "failed resize")
+        overlap = await store.add_call(first, "check_interference", {"target_document_id": "a", "targets": []})
+        await store.call_state(overlap, "completed", result={"pairs": [], "scope": "all_visible"})
+        duplicates = await store.add_call(first, "check_duplicate_placements", {"target_document_id": "a"})
+        historical_group = {"placements": [{"path": "Pin:1", "ref": {"document_id": "a", "entity_token": "old-pin"}}]}
+        await store.call_state(duplicates, "completed", result={"groups": [historical_group]})
         await store.run_state(first, "failed", error="invalid_model_tool_call")
         for i in range(33):
             run = await store.reserve("adapter", None, f"prompt {i}", first)
@@ -624,6 +635,11 @@ class RunTests(BackendServerCase):
         self.assertIn('"status":"interrupted"', str(messages))
         record = json.loads((await store.history_page(current, 1, 0))["text"])
         self.assertEqual((record["prompt"],record["error"]), ("failed resize","invalid_model_tool_call"))
+        self.assertEqual([(call["name"], call["result"]) for call in record["calls"]],
+                         [("check_interference", {"pairs": [], "scope": "all_visible"}),
+                          ("check_duplicate_placements", {"groups": [historical_group]})])
+        pilot = await store.get(first)
+        self.assertEqual(pilot["tool_calls"][1]["result"], {"groups": [{"placements": [{"path": "Pin:1"}]}]})
         separate = await store.reserve("another", None, "other chat")
         self.assertIn("error", await store.history_page(separate, 1, 0))
 
@@ -901,13 +917,17 @@ class RunTests(BackendServerCase):
                         result={"document_id": "a", "document_name": "Rack", "items": items, "total": 2, "omitted": 0})
         cmd = json.loads(await asyncio.wait_for(ws.recv(), 4))
         self.assertEqual((cmd["tool"], cmd["target_document_id"], cmd["arguments"]),
-                         ("check_interference", "a", {"tokens": tokens}))
+                         ("check_target_interference", "a", {"tokens": tokens}))
+        pair = {"first": {"path": None, "body": "Rail", "ref": items[0]["ref"]},
+                "second": {"path": "Frame:1", "body": "Bracket", "ref": items[1]["ref"]}, "volume_mm3": 17.0}
         result = {"document_name": "Rack", "body_count": 2, "scope": "between_targets", "complete": True,
-                  "issues": [], "pairs": [], "omitted_issues": 0, "omitted_pairs": 0}
+                  "issues": [], "pairs": [pair], "omitted_issues": 0, "omitted_pairs": 0}
         await self.send(ws, "tool_result", run_id=run, tool_call_id=cmd["tool_call_id"], result=result)
         record = await self.state(run, "completed")
-        self.assertEqual(record["answer"], "0 overlaps.")
-        self.assertEqual(record["tool_calls"][-1]["result"], result)
+        self.assertEqual(record["answer"], "1 overlap.")
+        self.assertEqual(record["tool_calls"][-1]["result"]["pairs"][0],
+                         {"first": {"path": None, "body": "Rail"},
+                          "second": {"path": "Frame:1", "body": "Bracket"}, "volume_mm3": 17.0})
         for token in tokens:
             self.assertNotIn(token, json.dumps(record))
 
@@ -917,8 +937,9 @@ class RunTests(BackendServerCase):
                  for i in (1, 2)]
         group = {"component_name": "Pin", "configuration": None, "count": 2,
                  "placements": [{"path": item["label"], "ref": item["ref"]} for item in items]}
-        result = {"document_name": "Assembly", "checked_occurrences": 6, "complete": True,
-                  "groups": [group], "omitted_groups": 0, "omitted_placements": 0, "issues": [], "omitted_issues": 0}
+        result = {"document_name": "Assembly", "checks": {"duplicate_placements": {
+            "checked_occurrences": 6, "complete": True, "findings": [group], "total_findings": 1,
+            "omitted_findings": 0, "omitted_placements": 0, "issues": [], "omitted_issues": 0, "total_issues": 0}}}
         for highlight in (False, True):
             with self.subTest(highlight=highlight):
                 _, turn = await self.submit(adapter, "check and highlight duplicate placements" if highlight else
@@ -926,7 +947,7 @@ class RunTests(BackendServerCase):
                 run = turn["run_id"]
                 cmd = json.loads(await asyncio.wait_for(ws.recv(), 4))
                 self.assertEqual((cmd["tool"], cmd["target_document_id"], cmd["arguments"]),
-                                 ("check_duplicate_placements", "a", {}))
+                                 ("check_assembly", "a", {"checks": ["duplicate_placements"]}))
                 if not highlight:
                     await self.snapshot(ws, "b")
                 await self.send(ws, "tool_result", run_id=run, tool_call_id=cmd["tool_call_id"], result=result)
@@ -940,8 +961,8 @@ class RunTests(BackendServerCase):
                 record = await self.state(run, "completed")
                 calls = record["tool_calls"]
                 self.assertEqual(len(calls), 2 if highlight else 1)
-                self.assertEqual(calls[0]["arguments"], {})
-                self.assertEqual(calls[0]["result"]["groups"][0]["placements"],
+                self.assertEqual(calls[0]["arguments"], {"checks": ["duplicate_placements"]})
+                self.assertEqual(calls[0]["result"]["checks"]["duplicate_placements"]["findings"][0]["placements"],
                                  [{"path": p["path"]} for p in group["placements"]])
                 self.assertNotIn("pin-1", json.dumps(calls))
                 stored = await self.app.state.store.pool.fetchval(
@@ -949,6 +970,133 @@ class RunTests(BackendServerCase):
                 self.assertEqual(stored, result)
                 await self.snapshot(ws, "a")
                 await self.wait_for(lambda: self.app.state.adapter_sessions[adapter].snapshot.active_document_id == "a")
+
+    async def dispatch_suppression(self, ws, adapter, *, restore=False):
+        _, turn = await self.submit(adapter, ("restore" if restore else "suppress") + " occurrence Bracket:2")
+        run = turn["run_id"]
+        summary = json.loads(await asyncio.wait_for(ws.recv(), 4))
+        self.assertEqual((summary["tool"], summary["target_document_id"]), ("get_design_summary", "a"))
+        live_ref = {"document_id": "a", "entity_token": "occurrence-token"}
+        stable_ref = {"document_id": "a", "suppression_id": "d" * 32}
+        active = [{"parent_path": None, "component_name": "Bracket", "count": 1,
+                   "placements": [{"path": "Bracket:2", "ref": live_ref}]}]
+        removed = [{"path": "Bracket:2", "ref": stable_ref}]
+        if not restore:
+            await self.snapshot(ws, "b")
+        await self.send(ws, "tool_result", run_id=run, tool_call_id=summary["tool_call_id"], result={
+            "name": "Gear", "length_unit": "mm", "groups": [] if restore else active, "bodies": [],
+            "omitted_bodies": 0, "omitted_groups": 0, "omitted_placements": 0,
+            "suppressed_occurrences": removed if restore else [], "omitted_suppressed_occurrences": 0,
+            "unavailable_suppression_records": 0,
+        })
+        cmd = json.loads(await asyncio.wait_for(ws.recv(), 4))
+        self.assertEqual((cmd["tool"], cmd["target_document_id"]), ("set_component_suppression", "a"))
+        self.assertEqual(cmd["arguments"], {**{k: v for k, v in (stable_ref if restore else live_ref).items() if k != "document_id"},
+                                            "suppressed": not restore})
+        return turn, {"run_id": run, "tool_call_id": cmd["tool_call_id"]}, stable_ref
+
+    async def test_suppression_reconnect_and_restoration_in_a_fresh_chat(self):
+        ws, identity, adapter = await self.connect_design()
+        turn, ids, ref = await self.dispatch_suppression(ws, adapter)
+        await self.send(ws, "tool_received", **ids)
+        await ws.close()
+        await self.state(ids["run_id"], "waiting_for_fusion")
+        ws = await self.websocket()
+        await self.send(ws, "reconnect", **identity)
+        await ws.recv()
+        await self.snapshot(ws, "a")
+        self.assertEqual(json.loads(await asyncio.wait_for(ws.recv(), 4)), {"v": 1, "type": "get_tool_status", **ids})
+        observed = {"path": "Bracket:2", "suppressed": True, "changed": True, "siblings_verified": 1, "ref": ref}
+        await self.send(ws, "tool_result", **ids, result=observed)
+        record = await self.state(ids["run_id"], "completed")
+        self.assertEqual(record["answer"], "Suppressed Bracket:2.")
+        self.assertEqual(await self.app.state.store.pool.fetchval(
+            "SELECT result FROM tool_calls WHERE tool_call_id=$1", ids["tool_call_id"]), observed)
+        fresh, ids, ref = await self.dispatch_suppression(ws, adapter, restore=True)
+        self.assertNotEqual(turn["conversation_id"], fresh["conversation_id"])
+        await self.send(ws, "tool_result", **ids, result=observed | {"suppressed": False})
+        record = await self.state(ids["run_id"], "completed")
+        self.assertEqual(record["answer"], "Restored Bracket:2.")
+        self.assertEqual(record["tool_calls"][0]["result"]["suppressed_occurrences"], [{"path": "Bracket:2"}])
+        self.assertEqual(record["tool_calls"][1]["arguments"], {"suppressed": False})
+        self.assertNotIn("ref", record["tool_calls"][1]["result"])
+
+    async def test_lost_suppression_result_requires_inspection(self):
+        ws, _, adapter = await self.connect_design()
+        _, ids, _ = await self.dispatch_suppression(ws, adapter)
+        await self.send(ws, "tool_status", **ids, status="unknown")
+        record = await self.state(ids["run_id"], "failed")
+        self.assertIn("Inspect the assembly before retrying", record["error"])
+        self.assertEqual(record["tool_calls"][-1]["status"], "unknown")
+        self.assertIsNone(record["answer"])
+
+    async def test_suppression_tag_rollback_and_residual_are_distinct_outcomes(self):
+        for code, error, expected in (
+            ("suppression_rolled_back", "Component suppression was rolled back: the Remove was deleted", "completed"),
+            ("suppression_unverified", "The untagged Remove feature still exists in the timeline", "failed"),
+            ("suppression_unverified", "Component suppression was rolled back: selection could not be recovered", "failed"),
+        ):
+            with self.subTest(code=code, error=error):
+                ws, _, adapter = await self.connect_design()
+                _, ids, _ = await self.dispatch_suppression(ws, adapter)
+                await self.send(ws, "tool_result", **ids, code=code, error=error)
+                record = await self.state(ids["run_id"], expected)
+                self.assertIn(error, (record["answer"] if expected == "completed" else record["error"]))
+                self.assertEqual(record["tool_calls"][-1]["status"], "failed" if expected == "completed" else "unknown")
+                await ws.close()
+
+    async def test_all_assembly_checks_preserve_independent_status_and_informational_suppression(self):
+        ws, _, adapter = await self.connect_design()
+        _, turn = await self.submit(adapter, "check this assembly")
+        run = turn["run_id"]
+        command = json.loads(await asyncio.wait_for(ws.recv(), 4))
+        self.assertEqual((command["tool"], command["target_document_id"], command["arguments"]),
+                         ("check_assembly", "a", {"checks": None}))
+        empty = {"complete": True, "findings": [], "omitted_findings": 0, "total_findings": 0,
+                 "issues": [], "omitted_issues": 0, "total_issues": 0}
+        finding = {"name": "Optional hinge", "source": "as_built", "index": 0, "assembly_path": None,
+                   "ref": {"document_id": "a", "entity_token": "hinge-exact"},
+                   "endpoints": [{"state": "ambiguous", "path": None, "ref": None},
+                                 {"state": "occurrence", "path": "Lid:1",
+                                  "ref": {"document_id": "a", "entity_token": "lid-exact"}}],
+                   "severity": "info"}
+        reports = {"interference": empty | {"scope": "all_visible", "body_count": 4},
+                   "duplicate_placements": empty | {"checked_occurrences": 3, "omitted_placements": 0},
+                   "joint_health": empty | {"checked_joints": 1, "complete": False, "total_issues": 1,
+                                            "issues": [{"source": "as_built", "index": 0, "reason": "health_unavailable"}]},
+                   "suppressed_joints": empty | {"checked_joints": 3, "total_findings": 1, "findings": [finding],
+                                                 "complete": False, "total_issues": 1,
+                                                 "issues": [{"source": "as_built", "index": 0,
+                                                             "reason": "endpoint_ambiguous", "endpoint": 1}]}}
+        await self.send(ws, "tool_result", run_id=run, tool_call_id=command["tool_call_id"],
+                        result={"document_name": "Assembly", "checks": reports})
+        record = await self.state(run, "completed")
+        self.assertEqual(record["answer"], "Four checks returned.")
+        display = record["tool_calls"][0]["result"]["checks"]
+        self.assertTrue(display["interference"]["complete"])
+        self.assertFalse(display["joint_health"]["complete"])
+        self.assertFalse(display["suppressed_joints"]["complete"])
+        self.assertEqual(display["suppressed_joints"]["findings"][0]["severity"], "info")
+        self.assertEqual(display["suppressed_joints"]["findings"][0]["endpoints"][0]["state"], "ambiguous")
+        self.assertNotIn("entity_token", json.dumps(record))
+
+    async def test_assembly_deduplicates_a_large_check_list_before_adapter_dispatch(self):
+        ws, _, adapter = await self.connect_design()
+        _, turn = await self.submit(adapter, "check repeated joint checks")
+        run = turn["run_id"]
+        frame = await asyncio.wait_for(ws.recv(), 4)
+        self.assertLess(len(frame.encode()), 1024)
+        command = json.loads(frame)
+        canonical = {"checks": ["suppressed_joints", "joint_health"]}
+        self.assertEqual((command["tool"], command["target_document_id"], command["arguments"]),
+                         ("check_assembly", "a", canonical))
+        empty = {"checked_joints": 0, "complete": True, "findings": [], "omitted_findings": 0, "total_findings": 0,
+                 "issues": [], "omitted_issues": 0, "total_issues": 0}
+        await self.send(ws, "tool_result", run_id=run, tool_call_id=command["tool_call_id"],
+                        result={"document_name": "Assembly", "checks": {check: empty for check in canonical["checks"]}})
+        record = await self.state(run, "completed")
+        self.assertEqual(record["answer"], "Two joint checks returned.")
+        self.assertEqual(record["tool_calls"][0]["arguments"], canonical)
 
     async def test_measure_pair_after_switch_keeps_reference_order_and_privacy(self):
         ws, _, adapter = await self.connect_design()

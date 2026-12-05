@@ -21,21 +21,26 @@ def path(occurrence):
     return occurrence.fullPathName if occurrence is not None else None
 
 
+def endpoint_names(endpoint, component):
+    """Return the chain of occurrence names relative to the joint owner."""
+    names = []
+    while endpoint is not None:
+        names.append(endpoint.name)
+        native = endpoint.nativeObject or endpoint
+        if native.sourceComponent == component:
+            return list(reversed(names))
+        endpoint = endpoint.assemblyContext
+    return None
+
+
 def endpoint_path(joint, attribute):
     placement = joint.assemblyContext
     if placement is None:
         return path(getattr(joint, attribute))
     # A placed joint can return endpoints from the first instance of its
     # component. Read its definition and rebase the local occurrence chain.
-    endpoint = getattr(joint.nativeObject, attribute)
-    names = []
-    while endpoint is not None:
-        names.append(endpoint.name)
-        native = endpoint.nativeObject or endpoint
-        if native.sourceComponent == placement.component:
-            return "+".join([placement.fullPathName, *reversed(names)])
-        endpoint = endpoint.assemblyContext
-    return None
+    names = endpoint_names(getattr(joint.nativeObject, attribute), placement.component)
+    return "+".join([placement.fullPathName, *names]) if names else None
 
 
 def number(value, scale):

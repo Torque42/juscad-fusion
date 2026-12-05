@@ -1,0 +1,177 @@
+"""Validate independent, bounded assembly-check results from Fusion."""
+
+from typing import Literal
+
+from pydantic import Field, model_validator
+
+from .duplicate_placements import Group, Issue, valid_duplicate_placements
+from .interference import ReferencedPair
+from .tool_results import EntityRef, ToolResultField, fits_result_budget
+
+
+CheckName = Literal["interference", "duplicate_placements", "joint_health", "suppressed_joints"]
+CHECKS = CheckName.__args__
+
+
+class Report(ToolResultField):
+    complete: bool
+    total_findings: int = Field(ge=0)
+    total_issues: int = Field(ge=0)
+    omitted_findings: int = Field(ge=0)
+    omitted_issues: int = Field(ge=0)
+
+    @model_validator(mode="after")
+    def validate_coverage(self):
+        if self.complete == bool(self.issues or self.omitted_issues):
+            raise ValueError("Inconsistent check coverage")
+        if self.total_findings != len(self.findings) + self.omitted_findings or self.total_issues != len(self.issues) + self.omitted_issues:
+            raise ValueError("Inconsistent check counts")
+        return self
+
+
+class Interference(Report):
+    scope: Literal["all_visible"]
+    body_count: int = Field(ge=0)
+    findings: list[ReferencedPair]
+    issues: list[str]
+
+
+class Duplicates(Report):
+    checked_occurrences: int = Field(ge=0)
+    findings: list[Group]
+    issues: list[Issue]
+    omitted_placements: int = Field(ge=0)
+
+
+class JointEndpoint(ToolResultField):
+    state: Literal["root", "occurrence", "missing", "unreadable", "ambiguous"]
+    path: str | None
+    ref: EntityRef | None
+
+    @model_validator(mode="after")
+    def validate_placement(self):
+        if self.state == "occurrence":
+            if not self.path:
+                raise ValueError("An occurrence endpoint needs an assembly path")
+        elif self.path is not None or self.ref is not None:
+            raise ValueError("Unexpected placement evidence")
+        return self
+
+
+class JointIdentity(ToolResultField):
+    source: Literal["standard", "as_built"]
+    index: int | None = Field(ge=0)
+
+
+class JointIssue(JointIdentity):
+    reason: Literal["inventory_unavailable", "joint_unavailable", "suppression_unavailable", "health_unavailable",
+                    "endpoint_unreadable", "endpoint_ambiguous", "joint_reference_unavailable",
+                    "endpoint_reference_unavailable", "diagnostic_unavailable", "joint_name_unavailable",
+                    "joint_path_unavailable"]
+    endpoint: Literal[1, 2] | None = None
+
+    @model_validator(mode="after")
+    def validate_location(self):
+        if (self.index is None) != (self.reason == "inventory_unavailable"):
+            raise ValueError("Inconsistent joint inventory")
+        if (self.endpoint is not None) != self.reason.startswith("endpoint_"):
+            raise ValueError("Inconsistent joint endpoint")
+        return self
+
+
+class JointFinding(JointIdentity):
+    index: int = Field(ge=0)
+    name: str | None
+    assembly_path: str | None
+    ref: EntityRef | None
+    endpoints: list[JointEndpoint] = Field(min_length=2, max_length=2)
+
+
+class JointHealthFinding(JointFinding):
+    fusion_health: Literal["healthy", "warning", "error", "unknown"]
+    diagnostic: str | None
+    diagnostic_truncated: bool
+    severity: Literal["warning", "error"]
+
+    @model_validator(mode="after")
+    def validate_health(self):
+        if (self.severity == "error") != (self.fusion_health == "error"):
+            raise ValueError("Inconsistent observed joint error")
+        if self.diagnostic_truncated and not self.diagnostic:
+            raise ValueError("Missing truncated diagnostic")
+        if self.fusion_health not in ("warning", "error"):
+            if self.diagnostic is not None or all(end.state in ("root", "occurrence") for end in self.endpoints):
+                raise ValueError("Unexpected joint health finding")
+        return self
+
+
+class SuppressedJointFinding(JointFinding):
+    severity: Literal["info"]
+
+
+class JointHealth(Report):
+    checked_joints: int = Field(ge=0)
+    findings: list[JointHealthFinding]
+    issues: list[JointIssue]
+
+
+class SuppressedJoints(Report):
+    checked_joints: int = Field(ge=0)
+    findings: list[SuppressedJointFinding]
+    issues: list[JointIssue]
+
+
+REPORTS = {"interference": Interference, "duplicate_placements": Duplicates,
+           "joint_health": JointHealth, "suppressed_joints": SuppressedJoints}
+
+
+def assembly_refs(value):
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if key == "ref":
+                yield item
+            else:
+                yield from assembly_refs(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from assembly_refs(item)
+
+
+def pilot_check_result(value):
+    if isinstance(value, dict):
+        return {key: pilot_check_result(item) for key, item in value.items() if key != "ref"}
+    if isinstance(value, list):
+        return [pilot_check_result(item) for item in value]
+    return value
+
+
+def valid_assembly_result(result, target, args):
+    try:
+        if (not isinstance(result, dict) or set(result) != {"document_name", "checks"}
+                or not isinstance(result["document_name"], str) or not fits_result_budget(result)):
+            return False
+        reports = result["checks"]
+        requested = CHECKS if args is None or args["checks"] is None else args["checks"]
+        if not isinstance(reports, dict) or set(reports) != set(requested):
+            return False
+        name = result["document_name"]
+        for check, report in reports.items():
+            parsed = REPORTS[check].model_validate(report)
+            if check == "duplicate_placements":
+                legacy = {key: report[key] for key in ("checked_occurrences", "complete", "issues", "omitted_issues",
+                                                       "omitted_placements")}
+                if not valid_duplicate_placements({**legacy, "document_name": name, "groups": report["findings"],
+                                                   "omitted_groups": parsed.omitted_findings}, target):
+                    return False
+            elif check == "suppressed_joints" and len(parsed.findings) + parsed.omitted_findings > parsed.checked_joints:
+                return False
+            if check in ("joint_health", "suppressed_joints"):
+                identities = {(row.source, row.index) for row in parsed.findings}
+                if len(identities) != len(parsed.findings):
+                    return False
+                if parsed.complete and any(end.state in ("ambiguous", "unreadable")
+                                           for row in parsed.findings for end in row.endpoints):
+                    return False
+        return all(ref is None or ref["document_id"] == target for ref in assembly_refs(reports))
+    except (ValueError, TypeError, KeyError, RecursionError):
+        return False

@@ -4,6 +4,7 @@ from typing import Literal
 
 from pydantic import Field
 
+from .component_suppression import FileSuppressionRef, SuppressionRef
 from .tool_results import EntityRef, FileEntityRef, ToolResultField, fits_result_budget, ref_scope_matches
 
 
@@ -26,6 +27,11 @@ class Body(ToolResultField):
     ref: EntityRef | FileEntityRef
 
 
+class SuppressedOccurrence(ToolResultField):
+    path: str = Field(min_length=1)
+    ref: SuppressionRef | FileSuppressionRef
+
+
 class DesignSummary(ToolResultField):
     name: str
     length_unit: str = Field(min_length=1)
@@ -34,6 +40,9 @@ class DesignSummary(ToolResultField):
     omitted_groups: int = Field(ge=0)
     omitted_placements: int = Field(ge=0)
     omitted_bodies: int = Field(ge=0)
+    suppressed_occurrences: list[SuppressedOccurrence] = Field(default_factory=list)
+    omitted_suppressed_occurrences: int = Field(default=0, ge=0)
+    unavailable_suppression_records: int | None = Field(default=0, ge=0)
 
 
 def valid_summary(result, target, file_id=None):
@@ -52,4 +61,15 @@ def valid_summary(result, target, file_id=None):
     hidden = summary.omitted_placements - missing
     if hidden < summary.omitted_groups or (not summary.omitted_groups and hidden != 0):
         return False
+    suppression_ids = set()
+    for row in summary.suppressed_occurrences:
+        ref = row.ref
+        if ref.suppression_id in suppression_ids:
+            return False
+        suppression_ids.add(ref.suppression_id)
+        if file_id is None:
+            if not isinstance(ref, SuppressionRef) or ref.document_id != target:
+                return False
+        elif not isinstance(ref, FileSuppressionRef) or ref.file_id != file_id:
+            return False
     return all(ref_scope_matches(b.ref, target, file_id) for b in summary.bodies)

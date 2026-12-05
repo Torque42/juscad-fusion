@@ -83,15 +83,30 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.call("t", tool=tool, target_document_id="a", arguments=args))["type"], "tool_received")
         self.assertEqual(await self.dispatched_call(tool, "a", args), "t")
 
-    async def test_duplicate_placement_check_requires_target_and_no_options(self):
-        tool = "check_duplicate_placements"
-        for fields in ({}, {"target_document_id": " "}, {"target_document_id": "a", "arguments": {"offset": 0}},
-                       {"arguments": {"file_id": "a"}}, {"target_document_id": "a", "arguments": {"file_id": "a"}}):
+    async def test_assembly_check_requires_target_and_nonempty_supported_check_list_or_null(self):
+        tool = "check_assembly"
+        for fields in ({}, {"target_document_id": " ", "arguments": {"checks": None}},
+                       {"target_document_id": "a", "arguments": {}},
+                       {"target_document_id": "a", "arguments": {"checks": []}},
+                       {"target_document_id": "a", "arguments": {"checks": ["unapproved"]}},
+                       {"target_document_id": "a", "arguments": {"checks": [{}]}},
+                       {"target_document_id": "a", "arguments": {"checks": None, "offset": 0}}):
             with self.subTest(fields=fields):
                 self.assertEqual((await self.call("d", tool=tool, **fields))["code"], "invalid_arguments")
-        receipt = await self.call("d", tool=tool, target_document_id="a")
+        receipt = await self.call("d", tool=tool, target_document_id="a", arguments={"checks": None})
         self.assertEqual(receipt["type"], "tool_received")
-        self.assertEqual(await self.dispatched_call(tool, "a"), "d")
+        self.assertEqual(await self.dispatched_call(tool, "a", {"checks": None}), "d")
+
+    async def test_target_interference_requires_at_least_one_token_and_retired_names_are_unknown(self):
+        for tool in ("check_duplicate_placements", "check_interference"):
+            self.assertEqual((await self.call("x", tool=tool, target_document_id="a"))["code"], "unknown_tool")
+        tool = "check_target_interference"
+        for args in ({}, {"tokens": []}, {"tokens": [""]}, {"tokens": "one"}):
+            self.assertEqual((await self.call("x", tool=tool, target_document_id="a", arguments=args))["code"],
+                             "invalid_arguments")
+        self.assertEqual((await self.call("x", tool=tool, target_document_id="a",
+                                         arguments={"tokens": ["slot"]}))["type"], "tool_received")
+        self.assertEqual(await self.dispatched_call(tool, "a", {"tokens": ["slot"]}), "x")
 
     async def test_physical_properties_requires_open_document_and_optional_exact_token(self):
         tool = "get_physical_properties"
@@ -109,6 +124,23 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
             self.adapter.finished(call_id, {"result": {"document_name": "Assembly"}})
             reply = await self.read()
             self.assertEqual(await self.call(call_id, "get_tool_status"), reply)
+
+    async def test_component_suppression_requires_one_ref_state_and_open_target(self):
+        tool = "set_component_suppression"
+        args = {"suppression_id": "a" * 32, "suppressed": False}
+        for invalid in ({}, {"suppression_id": "a"}, args | {"entity_token": "instance"},
+                        args | {"suppressed": 0}, args | {"suppression_id": " "}, args | {"suppression_id": "oops"}):
+            self.assertEqual((await self.call("suppression", tool=tool, target_document_id="doc",
+                                             arguments=invalid))["code"], "invalid_arguments")
+        self.assertEqual((await self.call("suppression", tool=tool, arguments=args))["code"], "invalid_arguments")
+        self.assertTrue(self.dispatched.empty())
+        fields = {"tool": tool, "target_document_id": "doc", "arguments": args}
+        reply = await self.call("suppression", **fields)
+        self.assertEqual(reply["type"], "tool_received")
+        self.assertEqual(await self.dispatched_call(tool, "doc", args), "suppression")
+        self.assertEqual(await self.call("suppression", **fields), reply)
+        self.assertEqual((await self.call("suppression", **(fields | {"arguments": args | {"suppressed": True}})))["code"],
+                         "call_id_conflict")
 
     async def test_save_requires_target_and_replays_only_its_original_outcome(self):
         fields = {"tool": "save_design", "target_document_id": "a"}

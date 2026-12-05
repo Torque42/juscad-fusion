@@ -10,11 +10,13 @@ from openai import APIError
 from pydantic import ValidationError
 from starlette.websockets import WebSocketDisconnect
 
+from .component_suppression import valid_suppression
+from .assembly_checks import CHECKS, valid_assembly_result
 from .design_summary import valid_summary
 from .files import CataloguePage, Replacement
 from .distance import DistanceResult
 from .duplicate_placements import valid_duplicate_placements
-from .interference import InterferenceResult
+from .interference import InterferenceResult, TargetInterferenceResult
 from .joint_limits import LimitEdit
 from .joints import JointPage
 from .timeline import TimelinePage
@@ -30,6 +32,7 @@ log = logging.getLogger("uvicorn.error.juscad")
 CATALOGUE = ("search_designs", "list_folder")
 EDIT_NOT_STARTED = {
     "replace_component": "Replacement did not start:",
+    "set_component_suppression": "Component suppression did not start:",
     "set_joint_limits": "Joint limits were not edited:",
     "check_motion": "Sweep did not start:",
 }
@@ -43,6 +46,11 @@ TOOL_DESCRIPTIONS = {
     "replace_component": "Replace one independent top-level external occurrence on explicit request. Use its exact current-turn "
                          "occurrence_ref and a replacement_version_id returned by saved design discovery this turn. "
                          "Resolve ambiguity with the engineer. Joints and pattern membership block replacement.",
+    "set_component_suppression": "Suppress or restore one exact independent top-level occurrence in an open parametric "
+                                 "design on explicit request. Use the current-turn occurrence ref to suppress, or the "
+                                 "suppression ref from the open design summary to restore. A ref returned by this edit "
+                                 "can be reused this turn. Resolve ambiguity with the engineer. Detected pattern, joint "
+                                 "and linked projection dependencies block suppression.",
     "set_joint_limits": "Edit travel limits only when the engineer explicitly requests a limit change. "
                         "Read list_joints this turn. For each bound provide a number in the joint's unit, "
                         "'keep' to preserve it, or 'remove' to disable it. Preserve every unspecified bound. "
@@ -61,13 +69,14 @@ TOOL_DESCRIPTIONS = {
                    "Read endpoint paths, joint type, lock and suppression, and hinge/slider positions and limits. "
                    "An absent motion bound is disabled. A null field is unavailable. This inventory excludes rigid "
                    "groups and assembly constraints. Start at offset 0 and follow next_offset.",
-    "check_interference": "Detect positive-volume overlaps in a design. Pass targets=[] for all visible solids, "
-                          "one body/occurrence ref against the visible remainder, or multiple refs against each other. "
-                          "Explicit placements include hidden solids and descendants. Returns body pairs and available "
-                          "overlap volumes in mm³. Check complete, issues, and omission counts before concluding.",
-    "check_duplicate_placements": "Find two or more placements of the same part and configuration at the same "
-                                  "position and orientation in an open design. Includes nested and hidden parts. "
-                                  "Returns assembly paths and occurrence refs. Report incomplete coverage and omitted details.",
+    "check_target_interference": "Check one body or occurrence against the visible remainder, or multiple explicit targets "
+                                 "against each other. Use exact current-turn references. Explicit occurrences include hidden "
+                                 "solids and descendants. Returns body placements and available positive overlap volumes in mm³.",
+    "check_assembly": "Check an open design. Pass checks=null for all four checks, or a nonempty list of only those requested. "
+                      "Interference checks visible solids. Duplicate placements include hidden and nested parts, matching part, "
+                      "configuration and assembly pose. Joint health reports Fusion warnings, errors and missing or uncertain "
+                      "endpoints for active standard and as-built joints. Suppressed joints are informational. Each check reports "
+                      "its own coverage, findings and omissions.",
     "read_chat_turn": "Read a page of a previous turn in this chat, including tool evidence and outcome. "
                       "Turn numbers start at 1. Start offset at 0 and follow next_offset.",
     "set_parameter": "Edit one numeric Fusion parameter. First read list_parameters on this turn. "
@@ -96,7 +105,7 @@ TOOL_DESCRIPTIONS = {
                        "Use exact current-turn refs in selection order; [] clears. On failure report the observed state.",
     "get_selection": "Read the current ordinary canvas/browser selection in the active Fusion design. Returns "
                      "document, exact total, ordered objects and omitted count. Command dialog inputs are separate.",
-    "get_design_summary": "Read one design's name, length unit, component groups, occurrence placements and B-Rep bodies. "
+    "get_design_summary": "Read one design's name, length unit, component groups, occurrence placements and B-Rep bodies and reversible JusCAD suppressions. "
                           "Set exactly one of target_document_id (open design) and file_id (lineage ID from saved design "
                           "discovery this turn), with null for the other. A file lookup uses live unsaved edits if open or "
                           "the latest saved design in the background. Omission counts report bounded detail.",
@@ -107,6 +116,10 @@ TOOL_DESCRIPTIONS = {
 REF_PROPERTIES = {"document_id": {"type": "string"}, "entity_token": {"type": "string"}}
 REF_SCHEMA = {"type": "object", "properties": REF_PROPERTIES,
               "required": list(REF_PROPERTIES), "additionalProperties": False}
+SUPPRESSION_REF_SCHEMA = {
+    "type": "object", "properties": {"document_id": REF_PROPERTIES["document_id"], "suppression_id": {"type": "string"}},
+    "required": ["document_id", "suppression_id"], "additionalProperties": False,
+}
 DOCUMENT_TARGET_SCHEMA = {"type": "object", "properties": {"document_id": REF_PROPERTIES["document_id"]},
                           "required": ["document_id"], "additionalProperties": False}
 FILE_REF_PROPERTIES = {"file_id": {"type": "string"}, "entity_token": {"type": "string"}}
@@ -120,6 +133,7 @@ PARAMETERS = {
     "search_designs": {**CATALOGUE_SCOPE, "query": {"type": "string", "minLength": 1}},
     "list_folder": {**CATALOGUE_SCOPE, "folder_id": {"type": ["string", "null"]}},
     "replace_component": {"occurrence_ref": REF_SCHEMA, "replacement_version_id": {"type": "string"}},
+    "set_component_suppression": {"ref": {"anyOf": [REF_SCHEMA, SUPPRESSION_REF_SCHEMA]}, "suppressed": {"type": "boolean"}},
     "set_joint_limits": {"ref": REF_SCHEMA, "assembly_path": {"type": ["string", "null"]},
                          "unit": {"type": "string", "enum": ["deg", "mm"]},
                          "minimum": LIMIT_ACTION, "maximum": LIMIT_ACTION},
@@ -127,8 +141,11 @@ PARAMETERS = {
                      "unit": {"type": "string", "enum": ["deg", "mm"]},
                      **{key: {"type": "number"} for key in ("start", "end", "step")}},
     "select_entities": {"target_document_id": {"type": "string"}, "refs": {"type": "array", "items": REF_SCHEMA}},
-    "check_interference": {"target_document_id": {"type": "string"}, "targets": {"type": "array", "items": REF_SCHEMA}},
-    "check_duplicate_placements": {"target_document_id": {"type": "string"}},
+    "check_target_interference": {"target_document_id": {"type": "string"},
+                                  "targets": {"type": "array", "minItems": 1, "items": REF_SCHEMA}},
+    "check_assembly": {"target_document_id": {"type": "string"},
+                       "checks": {"anyOf": [{"type": "null"}, {"type": "array", "minItems": 1,
+                                                              "items": {"type": "string", "enum": list(CHECKS)}}]}},
     "read_chat_turn": {"turn": {"type": "integer", "minimum": 1}, "offset": {"type": "integer", "minimum": 0}},
     "set_parameter": {key: {"type": "string", "minLength": 1}
                       for key in ("target_document_id", "name", "expected_expression", "expression")},
@@ -182,6 +199,8 @@ def valid_result(tool, result, target=None, args=None, *, file_id=None):
                     and (tool == "list_folder" or all(row.kind == "design" for row in page.entries)))
         except (ValueError, KeyError, TypeError):
             return False
+    if tool == "set_component_suppression":
+        return valid_suppression(result, target, args)
     if tool == "set_joint_limits":
         try:
             return LimitEdit.model_validate(result).matches(args)
@@ -203,6 +222,13 @@ def valid_result(tool, result, target=None, args=None, *, file_id=None):
             return False
     if tool == "check_duplicate_placements":
         return valid_duplicate_placements(result, target)
+    if tool == "check_target_interference":
+        try:
+            return TargetInterferenceResult.model_validate(result).matches(target, args)
+        except (ValueError, TypeError, KeyError, RecursionError):
+            return False
+    if tool == "check_assembly":
+        return valid_assembly_result(result, target, args)
     if tool == "set_parameter":
         try:
             EditResult.model_validate(result)
@@ -262,7 +288,7 @@ class ToolError(Exception):
             self.output["result"] = result
 
 
-def validate_call(name, args, documents, refs, parameters, joints=None, versions=None, files=None, file_refs=None):
+def validate_call(name, args, documents, refs, parameters, joints=None, versions=None, files=None, file_refs=None, suppression_refs=None):
     def reject(reason):
         raise ToolError(reason, "rejected_before_execution")
 
@@ -295,6 +321,18 @@ def validate_call(name, args, documents, refs, parameters, joints=None, versions
         if "entity_token" in ref and (target, ref["entity_token"]) not in refs:
             reject("Use an exact occurrence reference returned by a Fusion tool this turn.")
         return target
+    if name == "set_component_suppression":
+        ref = args["ref"]
+        if type(args["suppressed"]) is not bool:
+            reject("Specify suppressed as true or false.")
+        if (not isinstance(ref, dict) or set(ref) not in (set(REF_PROPERTIES), {"document_id", "suppression_id"})
+                or not all(isinstance(v, str) and v.strip() for v in ref.values())
+                or ref["document_id"] not in documents):
+            reject("Use an exact reference in an open design.")
+        key = (ref["document_id"], ref.get("suppression_id", ref.get("entity_token")))
+        if key not in ((suppression_refs or ()) if "suppression_id" in ref else refs):
+            reject("Read the exact occurrence or suppression reference from Fusion this turn.")
+        return ref["document_id"]
     if name == "read_chat_turn":
         if any(type(args[k]) is not int or not minimum <= args[k] <= 2**63-1
                for k, minimum in (("turn", 1), ("offset", 0))):
@@ -340,10 +378,16 @@ def validate_call(name, args, documents, refs, parameters, joints=None, versions
                     for k in ("start", "end", "step")) or args["step"] <= 0):
             reject("Use finite endpoints and a positive step.")
         target = ref["document_id"]
-    if name in ("check_interference", "select_entities"):
+    if name == "check_assembly":
+        checks = args["checks"]
+        if checks is not None and not (isinstance(checks, list) and checks and all(check in CHECKS for check in checks)):
+            reject("Use null for all assembly checks or a nonempty list of supported checks.")
+    if name in ("check_target_interference", "select_entities"):
         key = "refs" if name == "select_entities" else "targets"
         if not isinstance(args[key], list):
             reject(f"{key} must be an array of current-turn entity references.")
+        if name == "check_target_interference" and not args[key]:
+            reject("Provide at least one exact target reference.")
         for ref in args[key]:
             if (not isinstance(ref, dict) or set(ref) != set(REF_PROPERTIES)
                     or ref["document_id"] != target or not isinstance(ref["entity_token"], str)
@@ -387,6 +431,8 @@ def inspection_file_id(name, args):
 
 
 async def execute(store, session, run, name, args, target_name=None, assistant_text=None, joint_read=None):
+    if name == "check_assembly" and args["checks"] is not None:
+        args = {**args, "checks": list(dict.fromkeys(args["checks"]))}
     call = await store.add_call(run, name, args, assistant_text, target_name)
     if call is None:
         raise RunError("run_canceled")
@@ -407,11 +453,15 @@ async def execute(store, session, run, name, args, target_name=None, assistant_t
         arguments["entity_token"] = args["ref"]["entity_token"]
         if name == "set_joint_limits":
             arguments["expected"] = {k: joint_read.get(k) for k in ("minimum", "maximum")}
+    elif name == "set_component_suppression":
+        ref = args["ref"]
+        target = ref["document_id"]
+        arguments = {**{key: value for key, value in ref.items() if key != "document_id"}, "suppressed": args["suppressed"]}
     elif name == "replace_component":
         target = args["occurrence_ref"]["document_id"]
         arguments = {"entity_token": args["occurrence_ref"]["entity_token"],
                      "replacement_version_id": args["replacement_version_id"]}
-    elif name in ("check_interference", "select_entities"):
+    elif name in ("check_target_interference", "select_entities"):
         key = "refs" if name == "select_entities" else "targets"
         target = args["target_document_id"]
         arguments = {"tokens": [ref["entity_token"] for ref in args[key]]}
@@ -588,13 +638,18 @@ async def execute(store, session, run, name, args, target_name=None, assistant_t
                                or (kind == "error" and error in ("unknown_tool", "invalid_arguments")))
                 await store.call_state(call, "failed" if not_started else "unknown", error=error)
                 raise ToolError(error, "not_started" if not_started else "selection_unverified")
-            if name == "replace_component":
+            if (name == "set_component_suppression" and kind == "tool_result"
+                    and message.get("code") == "suppression_rolled_back"):
+                await store.call_state(call, "failed", error=error)
+                raise ToolError(error, "restored")
+            if name in ("replace_component", "set_component_suppression"):
                 if ((kind == "tool_result" and (error.startswith(EDIT_NOT_STARTED[name]) or error == "fusion_event_unavailable"))
                         or (kind == "error" and error in ("unknown_tool", "invalid_arguments"))):
                     await store.call_state(call, "failed", error=error)
                     raise ToolError(error, "not_started")
+                operation = "replacement" if name == "replace_component" else "component suppression edit"
                 await store.finish_edit(run, call, {"status": "inspection_required", "reason": error}, None,
-                    f"Fusion could not verify the replacement in {target_name} ({error}). Inspect the assembly before retrying.",
+                    f"Fusion could not verify the {operation} in {target_name} ({error}). Inspect the assembly before retrying.",
                     uncertain=True)
                 return None
             if name == "set_joint_limits":
@@ -632,6 +687,7 @@ async def run_agent(store, client, model, session, run, prompt, starting_documen
     try:
         known_documents = {}
         known_refs = set()
+        known_suppression_refs = set()
         known_files = {}
         known_file_refs = set()
         known_versions = set()
@@ -686,7 +742,7 @@ async def run_agent(store, client, model, session, run, prompt, starting_documen
                 except (ValueError, RecursionError):
                     raise ToolError("Arguments must be a valid JSON object.", "rejected_before_execution")
                 target = validate_call(proposed.name, args, known_documents, known_refs, parameter_reads,
-                                       known_joints, known_versions, known_files, known_file_refs)
+                                       known_joints, known_versions, known_files, known_file_refs, known_suppression_refs)
                 joint_read = (known_joints[(target, args["ref"]["entity_token"], args["assembly_path"], args["unit"])]
                               if proposed.name == "set_joint_limits" else None)
                 target_names = known_files if inspection_file_id(proposed.name, args) is not None else known_documents
@@ -716,7 +772,7 @@ async def run_agent(store, client, model, session, run, prompt, starting_documen
                     if row["kind"] == "design":
                         known_versions.add(row["version_id"])
                         known_files[row["file_id"]] = row["name"]
-            if proposed.name == "replace_component":
+            if proposed.name in ("replace_component", "set_component_suppression"):
                 known_refs.clear()
                 known_file_refs.clear()
                 known_joints.clear()
@@ -742,7 +798,10 @@ async def run_agent(store, client, model, session, run, prompt, starting_documen
                 if name:
                     target_names[target] = name
             for ref in returned_refs(proposed.name, result):
-                if ref and "file_id" in ref:
+                if ref and "suppression_id" in ref:
+                    if "document_id" in ref:
+                        known_suppression_refs.add((ref["document_id"], ref["suppression_id"]))
+                elif ref and "file_id" in ref:
                     known_file_refs.add((ref["file_id"], ref["entity_token"]))
                 elif ref:
                     known_refs.add((ref["document_id"], ref["entity_token"]))
