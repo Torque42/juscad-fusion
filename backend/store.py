@@ -10,6 +10,7 @@ import asyncpg
 from .diagnostics import event
 from .documents import DOCUMENT_STATUS_FIELDS
 from .assembly_checks import pilot_check_result
+from .body_topology import BODY_TOPOLOGY_PAGES
 from .inspection import pilot_inspection
 from .tool_results import model_json
 
@@ -495,7 +496,7 @@ class RunStore:
                     selection.pop("document_id")
                     for item in selection["items"]:
                         item.pop("ref")
-                if record["name"] in ("get_bounding_boxes", "list_body_faces", "list_body_edges"):
+                if record["name"] == "get_bounding_boxes" or record["name"] in BODY_TOPOLOGY_PAGES:
                     record["arguments"] = {}
                     if record["result"] is not None:
                         record["result"].pop("document_id")

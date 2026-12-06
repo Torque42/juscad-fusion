@@ -36,6 +36,10 @@ class EdgeItem(TopologyItem):
         return self
 
 
+class VertexItem(TopologyItem):
+    position_mm: Point | None
+
+
 class TopologyPage(ToolResultField):
     document_id: str
     coordinate_frame: Literal["design_root"]
@@ -61,7 +65,11 @@ class EdgePage(TopologyPage):
     items: list[EdgeItem] = Field(max_length=100)
 
 
-BODY_TOPOLOGY_PAGES = {"list_body_faces": FacePage, "list_body_edges": EdgePage}
+class VertexPage(TopologyPage):
+    items: list[VertexItem] = Field(max_length=100)
+
+
+BODY_TOPOLOGY_PAGES = {"list_body_faces": FacePage, "list_body_edges": EdgePage, "list_body_vertices": VertexPage}
 
 
 def valid_topology_page(tool, result, target, args):

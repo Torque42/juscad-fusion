@@ -3,7 +3,7 @@ from types import SimpleNamespace as Obj
 
 from adapter.JusCADAdapter.body_edges import list_body_edges
 from adapter.JusCADAdapter.body_faces import list_body_faces
-from adapter.JusCADAdapter.body_topology import PAGE_SIZE, valid_topology_arguments
+from adapter.JusCADAdapter.body_topology import PAGE_SIZE, list_body_vertices, valid_topology_arguments
 from adapter.JusCADAdapter.inspection import InspectionError
 from adapter.JusCADAdapter.result_budget import MAX_BYTES, json_size
 
@@ -191,3 +191,71 @@ class BodyEdgeTests(unittest.TestCase):
         self.assertEqual(row["ref"]["entity_token"], "placed")
         self.assertEqual((row["curve_type"], row["length_mm"], row["radius_mm"]), ("Arc3D", 62.5, 10))
         self.assertTrue(all(row[key] is None for key in ("center_mm", "start_mm", "end_mm")))
+
+
+class BodyVertexTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Obj()
+        self.entities = {}
+        self.design = Obj(rootComponent=self.root, findEntityByToken=lambda token: self.entities.get(token, []))
+        self.doc = Obj(design=self.design)
+
+    def vertex(self, token, *, x=1, placement=None):
+        vertex = Obj(entityToken=token, geometry=Obj(x=x, y=2, z=3), assemblyContext=placement)
+        self.entities[token] = [vertex]
+        return vertex
+
+    def body(self, vertices, placement=None):
+        body = Obj(objectType="BRepBody", assemblyContext=placement, parentComponent=self.root,
+                   vertices=EntityCollection(vertices))
+        self.entities["body"] = [body]
+        return body
+
+    def read(self, offset=0):
+        return list_body_vertices(self.doc, "doc", "body", offset)
+
+    def test_vertex_pages_preserve_order_and_do_not_read_earlier_vertices(self):
+        body = self.body([self.vertex(f"vertex-{i}", x=i) for i in range(PAGE_SIZE + 1)])
+        first = self.read()
+        self.assertEqual((first["total"], first["next_offset"]), (PAGE_SIZE + 1, PAGE_SIZE))
+        body.vertices.reads.clear()
+        last = self.read(first["next_offset"])
+        self.assertEqual(body.vertices.reads, [PAGE_SIZE])
+        self.assertEqual(last["items"], [{"ref": {"document_id": "doc", "entity_token": f"vertex-{PAGE_SIZE}"},
+                                         "position_mm": [10 * PAGE_SIZE, 20, 30]}])
+        self.assertIsNone(last["next_offset"])
+
+    def test_placement_controls_coordinates_and_reference_independently(self):
+        placement = Obj(sourceComponent=self.root)
+        native = self.vertex("native")
+        placed = self.vertex("placed", x=7, placement=placement)
+        native.nativeObject = None
+        native.createForAssemblyContext = lambda context: placed
+        self.body([native], placement)
+        self.assertEqual(self.read()["items"][0], {"ref": {"document_id": "doc", "entity_token": "placed"},
+                                                   "position_mm": [70, 20, 30]})
+        self.entities["placed"].append(native)
+        self.assertEqual(self.read()["items"][0], {"ref": None, "position_mm": [70, 20, 30]})
+        self.entities["placed"] = [placed]
+        placed.geometry.x = float("inf")
+        self.assertEqual(self.read()["items"][0], {"ref": {"document_id": "doc", "entity_token": "placed"},
+                                                   "position_mm": None})
+        placed.assemblyContext = Obj(name="different placement")
+        self.assertEqual(self.read()["items"][0], {"ref": None, "position_mm": None})
+
+    def test_oversized_ref_preserves_coordinates_and_later_vertices(self):
+        self.body([self.vertex("面" * MAX_BYTES), None, self.vertex("end", x=2)])
+        page = self.read()
+        self.assertLessEqual(json_size(page), MAX_BYTES)
+        self.assertEqual(page["items"], [{"ref": None, "position_mm": [10, 20, 30]},
+                                         {"ref": None, "position_mm": None},
+                                         {"ref": {"document_id": "doc", "entity_token": "end"},
+                                          "position_mm": [20, 20, 30]}])
+
+    def test_root_body_with_inconsistent_vertex_context_does_not_expose_the_proxy(self):
+        self.body([self.vertex("wrong", x=150, placement=Obj(name="unrelated occurrence")),
+                   self.vertex("root", x=1)])
+        first, second = self.read()["items"]
+        self.assertEqual(first, {"ref": None, "position_mm": None})
+        self.assertEqual(second, {"ref": {"document_id": "doc", "entity_token": "root"},
+                                  "position_mm": [10, 20, 30]})

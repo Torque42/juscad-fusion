@@ -88,6 +88,24 @@ class DocumentResultTests(unittest.TestCase):
             self.assertFalse(valid_result(tool, result | {"items": [row | invalid]}, "a", args))
         self.assertFalse(valid_result(tool, result | {"next_offset": 2}, "a", args))
 
+    def test_vertex_list_validates_document_scope_and_finite_xyz(self):
+        tool = "list_body_vertices"
+        body = {"document_id": "a", "entity_token": "body"}
+        vertex = {"document_id": "a", "entity_token": "vertex"}
+        args = {"body_ref": body, "offset": 0}
+        self.assertEqual(validate_call(tool, args, {"a": "Assembly"}, {("a", "body")}, {}), "a")
+        with self.assertRaises(ToolError):
+            validate_call(tool, args, {"a": "Assembly"}, set(), {})
+        row = {"ref": vertex, "position_mm": [0, 1, 2]}
+        page = {"document_id": "a", "coordinate_frame": "design_root", "total": 2,
+                "items": [row], "next_offset": 1}
+        self.assertTrue(valid_result(tool, page, "a", args))
+        self.assertEqual(list(returned_refs(tool, page)), [vertex])
+        for bad in ({"position_mm": [False, 1, 2]}, {"position_mm": [0, 1]}, {"position_mm": [0, 1, float("inf")]},
+                    {"ref": vertex | {"document_id": "b"}}):
+            self.assertFalse(valid_result(tool, page | {"items": [row | bad]}, "a", args))
+        self.assertFalse(valid_result(tool, page | {"next_offset": None}, "a", args))
+
     def test_assembly_checks_and_targeted_interference_validate_arguments(self):
         own = {"document_id": "a", "entity_token": "body"}
         foreign = {"document_id": "b", "entity_token": "body"}

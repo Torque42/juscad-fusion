@@ -1347,6 +1347,36 @@ class RunTests(BackendServerCase):
         self.assertEqual(trace["tool_calls"][2]["result"]["items"][0][type_field], kinds[1])
         self.assertNotIn("private-", json.dumps(trace))
 
+    async def test_body_vertex_pages_feed_exact_distance_and_hide_refs_from_pilot(self):
+        ws, _, adapter = await self.connect_design()
+        _, turn = await self.submit(adapter, "measure the corners of the selected body")
+        run = turn["run_id"]
+        command = json.loads(await asyncio.wait_for(ws.recv(), 5))
+        self.assertEqual(command["tool"], "get_selection")
+        await self.send(ws, "tool_result", run_id=run, tool_call_id=command["tool_call_id"],
+                        result={"document_id": "a", "document_name": "Block", "total": 1, "omitted": 0,
+                                "items": [{"label": "Block", "type": "BRepBody",
+                                           "ref": {"document_id": "a", "entity_token": "private-body-token"}}]})
+        for offset, token, position, next_offset in ((0, "private-first", [0, 0, 0], 1),
+                                                      (1, "private-second", [3, 4, 0], None)):
+            command = json.loads(await asyncio.wait_for(ws.recv(), 5))
+            self.assertEqual((command["tool"], command["target_document_id"], command["arguments"]),
+                             ("list_body_vertices", "a", {"entity_token": "private-body-token", "offset": offset}))
+            await self.send(ws, "tool_result", run_id=run, tool_call_id=command["tool_call_id"],
+                            result={"document_id": "a", "coordinate_frame": "design_root", "total": 2,
+                                    "next_offset": next_offset, "items": [
+                                        {"position_mm": position, "ref": {"document_id": "a", "entity_token": token}}]})
+        command = json.loads(await asyncio.wait_for(ws.recv(), 5))
+        self.assertEqual((command["tool"], command["target_document_id"], command["arguments"]),
+                         ("measure_distance", "a", {"first_token": "private-first", "second_token": "private-second"}))
+        await self.send(ws, "tool_result", run_id=run, tool_call_id=command["tool_call_id"],
+                        result={"document_name": "Block", "distance": 5, "unit": "mm", "coordinate_frame": "design_root",
+                                "point_one": [0, 0, 0], "point_two": [3, 4, 0]})
+        trace = await self.state(run, "completed")
+        self.assertEqual(trace["answer"], "Minimum distance: 5 mm.")
+        self.assertEqual(trace["tool_calls"][2]["result"]["items"], [{"position_mm": [3, 4, 0]}])
+        self.assertNotIn("private-", json.dumps(trace))
+
     async def test_physical_properties_routes_named_design_and_selected_occurrence_in_background(self):
         ws, _, adapter = await self.connect_design()
         path = "Frame:2+Bracket:1"

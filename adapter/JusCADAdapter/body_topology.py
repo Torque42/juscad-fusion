@@ -4,12 +4,12 @@ import math
 
 from .bounding_boxes import MAX_OFFSET
 from .distance import root_geometry
-from .inspection import InspectionError, READ_ERRORS, resolve_entity, xyz
+from .inspection import InspectionError, READ_ERRORS, exact_entity_ref, resolve_entity, xyz
 from .result_budget import ResultBudget
 
 
 PAGE_SIZE = 100
-BODY_TOPOLOGY_TOOLS = ("list_body_faces", "list_body_edges")
+BODY_TOPOLOGY_TOOLS = ("list_body_faces", "list_body_edges", "list_body_vertices")
 
 
 def valid_topology_arguments(args):
@@ -24,14 +24,15 @@ def point_mm(point):
 
 
 def placed_entity(source, placement):
-    if source is None or placement is None:
-        return source
+    if source is None:
+        return None
     try:
         if source.assemblyContext == placement:
             return source
-        proxy = (source.nativeObject or source).createForAssemblyContext(placement)
-        if proxy is not None and proxy.assemblyContext == placement:
-            return proxy
+        if placement is not None:
+            proxy = (source.nativeObject or source).createForAssemblyContext(placement)
+            if proxy is not None and proxy.assemblyContext == placement:
+                return proxy
     except READ_ERRORS:
         pass
     return None
@@ -42,7 +43,7 @@ def read_topology_page(doc, document_id, token, offset, collection_name, read_it
     entity = resolve_entity(design, token)
     if entity.objectType.split("::")[-1] != "BRepBody":
         raise InspectionError("expected_body")
-    kind = collection_name[:-1]
+    kind = "vertex" if collection_name == "vertices" else collection_name[:-1]
     try:
         body = root_geometry(entity, design.rootComponent)
         placement = body.assemblyContext
@@ -75,3 +76,18 @@ def read_topology_page(doc, document_id, token, offset, collection_name, read_it
     end = offset + len(items)
     result["next_offset"] = end if end < total else None
     return result
+
+
+def _vertex_row(design, document_id, _source, vertex):
+    row = {"ref": None, "position_mm": None}
+    if vertex is not None:
+        row["ref"] = exact_entity_ref(design, document_id, vertex)
+        try:
+            row["position_mm"] = point_mm(vertex.geometry)
+        except READ_ERRORS:
+            pass
+    return row
+
+
+def list_body_vertices(doc, document_id, token, offset):
+    return read_topology_page(doc, document_id, token, offset, "vertices", _vertex_row)

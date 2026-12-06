@@ -5,6 +5,7 @@ from typing import Literal
 from pydantic import Field, FiniteFloat
 
 from .assembly_checks import assembly_refs
+from .body_topology import BODY_TOPOLOGY_PAGES
 from .tool_results import EntityRef, FileEntityRef, ToolResultField, fits_result_budget, ref_scope_matches
 
 
@@ -65,7 +66,7 @@ def returned_refs(tool, result):
     """Only references actually issued this run can become inspection arguments."""
     if tool == "list_joints":
         yield from (joint.get("ref") for joint in result["joints"])
-    elif tool in ("get_selection", "select_entities", "list_body_faces", "list_body_edges"):
+    elif tool in ("get_selection", "select_entities") or tool in BODY_TOPOLOGY_PAGES:
         yield from (item["ref"] for item in result["items"])
     elif tool == "get_bounding_boxes":
         yield from (item["ref"] for item in result["items"] if item["error"] is None)

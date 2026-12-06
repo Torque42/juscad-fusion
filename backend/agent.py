@@ -125,6 +125,11 @@ TOOL_DESCRIPTIONS = {
                        "and circle or arc centers and radii where available. Units are mm in the design-root "
                        "frame. Endpoints may coincide on a closed edge. Start offset at 0 and follow next_offset "
                        "with the same body. Use returned edge refs for inspection, distance measurement or highlighting.",
+    "list_body_vertices": "List the vertices of one B-Rep body in an open Fusion design. Use its exact "
+                          "current-turn body_ref, including the intended placement. Returns vertex refs and "
+                          "XYZ positions in design-root mm. Null means the field is unavailable. Start offset "
+                          "at 0 and follow next_offset with the same body. Use returned vertex refs for "
+                          "inspection, distance measurement or highlighting.",
     "get_physical_properties": "Measure mass, volume and center of mass of a whole open design (target with document_id) "
                                "or one occurrence and its descendants (target with an exact current-turn occurrence "
                                "ref). Includes every placement, including hidden ones. Returns kg, mm³ and design-root "
