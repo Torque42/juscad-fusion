@@ -69,7 +69,8 @@ export function renderTurn(turn: Turn, previous?: HTMLElement): HTMLElement {
     detail.open = previous?.querySelector("details")?.open ?? false;
     detail.append(node("summary", "", turn.tool_calls.length === 1 ? "1 tool call" : turn.tool_calls.length + " tool calls"));
     for (const tool of turn.tool_calls) {
-      const data = tool.error ?? (tool.result === null ? "" : JSON.stringify(tool.result, null, 2));
+      const showResult = tool.result !== null && (!tool.error || tool.name === "select_entities");
+      const data = [tool.error, showResult ? JSON.stringify(tool.result, null, 2) : null].filter(Boolean).join("\n");
       detail.append(node("pre", "", tool.name + " · " + tool.status + (data ? "\n" + data : "")));
     }
     article.append(detail);

@@ -8,6 +8,7 @@ from uuid import uuid4
 import asyncpg
 
 from .diagnostics import event
+from .documents import DOCUMENT_STATUS_FIELDS
 from .assembly_checks import pilot_check_result
 from .inspection import pilot_inspection
 from .tool_results import model_json
@@ -476,7 +477,8 @@ class RunStore:
                     # The Pilot can distinguish the active row without receiving internal IDs.
                     inventory = record["result"]
                     record["result"] = {"documents": [
-                        {"name": doc["name"], "active": doc["document_id"] == inventory["active_document_id"]}
+                        {"name": doc["name"], "active": doc["document_id"] == inventory["active_document_id"],
+                         **{key: doc[key] for key in DOCUMENT_STATUS_FIELDS if key in doc}}
                         for doc in inventory["documents"]
                     ]}
                 if record["name"] in ("inspect_entity", "measure_distance", "get_physical_properties", "check_interference", "select_entities"):

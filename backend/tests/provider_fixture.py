@@ -67,6 +67,9 @@ async def respond(body: dict, request: Request):
             if prompt == "check selected solids":
                 output = call("check_target_interference", target_document_id=result["document_id"],
                               targets=[item["ref"] for item in result["items"]])
+            elif prompt == "append the second selected entity":
+                output = call("select_entities", target_document_id=result["document_id"],
+                              refs=[result["items"][1]["ref"]], append=True)
             elif prompt == "highlight the second selected entity":
                 output = call("select_entities", target_document_id=result["document_id"], refs=[result["items"][1]["ref"]])
             elif prompt == "measure my selected pair":
@@ -243,7 +246,8 @@ async def respond(body: dict, request: Request):
     elif prompt == "provider failure":
         raise HTTPException(403, "fixture provider rejection " + request.headers["authorization"].removeprefix("Bearer "))
     else:
-        requested = {"highlight the second selected entity": "get_selection", "check selected solids": "get_selection", "repeated invalid call": "unknown_tool", "request unknown tool": "unknown_tool", "list then read active": "list_open_documents",
+        requested = {"highlight the second selected entity": "get_selection", "append the second selected entity": "get_selection",
+                     "check selected solids": "get_selection", "repeated invalid call": "unknown_tool", "request unknown tool": "unknown_tool", "list then read active": "list_open_documents",
                      "list open designs": "list_open_documents", "what is selected?": "get_selection",
                      "summarize the selected design": "get_selection", "inspect my selected face": "get_selection",
                      "inspect its owning body": "get_selection", "measure my selected pair": "get_selection"}

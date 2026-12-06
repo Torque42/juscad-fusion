@@ -9,12 +9,16 @@ def entities(selections):
     return [selections.item(i).entity for i in range(selections.count)]
 
 
-def select_entities(doc, document_id, ui, tokens):
+def require_context(doc, ui):
+    if not doc.isActive:
+        raise ValueError("activate the target design before selecting")
+    if ui.activeCommand != "SelectCommand":
+        raise ValueError("finish the current Fusion command before selecting")
+
+
+def select_entities(doc, document_id, ui, tokens, *, append=False):
     try:
-        if not doc.isActive:
-            raise ValueError("activate the target design before selecting")
-        if ui.activeCommand != "SelectCommand":
-            raise ValueError("finish the current Fusion command before selecting")
+        require_context(doc, ui)
         requested = []
         for token in tokens:
             entity = resolve_entity(doc.design, token)
@@ -23,34 +27,49 @@ def select_entities(doc, document_id, ui, tokens):
             requested.append(entity)
         selections = ui.activeSelections
         previous = entities(selections)
+        additions = [entity for entity in requested if entity not in previous] if append else requested
+        expected = previous + additions if append else requested
     except Exception as exc:
         raise InspectionError(f"Selection did not start: {exc}") from exc
 
+    attempted = []
     try:
-        if previous != requested:
-            event("selection.write", count=len(requested))
-            if previous and not selections.clear():
+        if previous != expected:
+            event("selection.write", count=len(additions), append=append)
+            if not append and previous and not selections.clear():
                 raise ValueError("Clear failed")
-            for entity in requested:
+            for entity in additions:
+                require_context(doc, ui)
+                attempted.append(entity)
                 if not selections.add(entity):
                     raise ValueError("Entity refused")
-            if entities(selections) != requested:
+            require_context(doc, ui)
+            if entities(selections) != expected:
                 raise ValueError("Selection readback differs")
         return read_selection(document_id, doc.name, selections, status="applied")
     except Exception as exc:
         event("selection.restore", error_type=type(exc).__name__)
-        # Even if one previous item can no longer be selected, restore the rest.
-        if not doc.isActive or ui.activeCommand != "SelectCommand":
-            raise InspectionError("Selection could not be verified after the Fusion context changed")
         try:
-            if entities(selections) != previous:
+            require_context(doc, ui)
+            if append:
+                # An original UI selection may be impossible to re-add programmatically.
+                for entity in reversed(attempted):
+                    require_context(doc, ui)
+                    try:
+                        selections.removeByEntity(entity)
+                    except (RuntimeError, ValueError):
+                        continue
+            elif entities(selections) != previous:
                 selections.clear()
                 for entity in previous:
+                    require_context(doc, ui)
                     try:
                         selections.add(entity)
                     except (RuntimeError, ValueError):
                         continue
         except (RuntimeError, ValueError):
             pass
+        if not doc.isActive or ui.activeCommand != "SelectCommand":
+            raise InspectionError("Selection could not be verified after the Fusion context changed") from exc
         status = "restored" if entities(selections) == previous else "partially_restored"
         return read_selection(document_id, doc.name, selections, status=status)

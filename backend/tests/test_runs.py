@@ -213,12 +213,14 @@ class RunTests(BackendServerCase):
         run = first["run_id"]
         inventory = {"documents": [{"document_id": k, "name": "Bracket"} for k in ("one", "two")],
                      "active_document_id": "two"}
+        flags = {"is_saved": True, "is_modified": False, "is_read_only": None}
+        inventory["documents"][1].update(flags)
         await answer(run, "list_open_documents", inventory)
         await answer(run, "get_active_document_name", {"name": "Just opened"})
         record = await self.state(run, "completed")
         calls = record["tool_calls"]
         self.assertEqual(calls[0]["result"], {"documents": [{"name": "Bracket", "active": False},
-                                                            {"name": "Bracket", "active": True}]})
+                                                            {"name": "Bracket", "active": True, **flags}]})
         self.assertEqual(calls[1]["result"], {"name": "Just opened"})
         raw = await self.app.state.store.pool.fetchval(
             "SELECT result FROM tool_calls WHERE tool_call_id=$1", calls[0]["tool_call_id"])
@@ -1031,6 +1033,17 @@ class RunTests(BackendServerCase):
         self.assertEqual(record["answer"], "1 selected.")
         self.assertEqual(record["tool_calls"][-1]["result"]["items"], [{"type": "Occurrence", "label": "Pin:2"}])
         self.assertNotIn("pin-2", json.dumps(record))
+
+        _, turn = await self.submit(adapter, "append the second selected entity")
+        run = turn["run_id"]
+        cmd = json.loads(await asyncio.wait_for(ws.recv(), 4))
+        await self.send(ws, "tool_result", run_id=run, tool_call_id=cmd["tool_call_id"], result=result)
+        cmd = json.loads(await asyncio.wait_for(ws.recv(), 4))
+        self.assertEqual(cmd["arguments"], {"tokens": ["pin-2"], "append": True})
+        await self.send(ws, "tool_result", run_id=run, tool_call_id=cmd["tool_call_id"],
+                        result={**result, "status": "applied"})
+        record = await self.state(run, "completed")
+        self.assertEqual(record["answer"], "2 selected.")
 
     async def test_interference_selection_dispatch_and_result(self):
         ws, _, adapter = await self.connect_design()

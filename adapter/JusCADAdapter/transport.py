@@ -290,8 +290,9 @@ class Adapter:
                 isinstance(arguments, dict) and set(arguments) == {"checks"} and valid_checks(arguments["checks"])):
             reject("invalid_arguments")
         elif tool in ("check_target_interference", "select_entities") and not (
-                isinstance(arguments, dict) and set(arguments) == {"tokens"} and isinstance(arguments["tokens"], list)
-                and (tool == "select_entities" or bool(arguments["tokens"]))
+                isinstance(arguments, dict) and isinstance(arguments.get("tokens"), list)
+                and ((set(arguments) <= {"tokens", "append"} and type(arguments.get("append", False)) is bool)
+                     if tool == "select_entities" else (set(arguments) == {"tokens"} and bool(arguments["tokens"])))
                 and all(isinstance(token, str) and token.strip() for token in arguments["tokens"])):
             reject("invalid_arguments")
         elif tool == "list_timeline" and not (

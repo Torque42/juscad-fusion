@@ -142,7 +142,8 @@ class DocumentResultTests(unittest.TestCase):
             with self.subTest(value=value):
                 self.assertFalse(valid_result("list_open_documents", value))
         for item in ({"id": "a", "name": "wrong wire shape"}, {**doc, "name": None}, {**doc, "name": 2},
-                     {**doc, "extra": 1}, {**doc, "document_id": ""}, {**doc, "document_id": 123}, {}):
+                     {**doc, "extra": 1}, {**doc, "document_id": ""}, {**doc, "document_id": 123},
+                     {**doc, "is_modified": 1}, {**doc, "is_saved": "true"}, {}):
             with self.subTest(item=item):
                 self.assertFalse(valid_result("list_open_documents", {**empty, "documents": [item]}))
         self.assertFalse(valid_result("get_active_document_name", empty))

@@ -21,7 +21,7 @@ from .design_summary import design_summary
 from .distance import measure_distance
 from .assembly_checks import check_assembly
 from .interference import check_target_interference
-from .inspection import InspectionError, inspect_entity
+from .inspection import READ_ERRORS, InspectionError, inspect_entity
 from .parameter_edits import start_edit
 from .joint_limits import set_joint_limits
 from .motion import check_motion
@@ -82,6 +82,24 @@ class FusionCommandActive(Exception):
         self.command_id = command_id
 
 
+def document_flags(doc):
+    flags = {}
+    for key, property_name in (("is_saved", "isSaved"), ("is_modified", "isModified")):
+        try:
+            flags[key] = getattr(doc, property_name)
+        except READ_ERRORS:
+            flags[key] = None
+    flags["is_read_only"] = None
+    if flags["is_saved"] is not False:
+        try:
+            data_file = doc.dataFile
+            if data_file:
+                flags["is_read_only"] = data_file.isReadOnly
+        except READ_ERRORS:
+            pass
+    return flags
+
+
 class Execute(adsk.core.CustomEventHandler):
     def __init__(self, owner):
         super().__init__()
@@ -103,7 +121,8 @@ class Execute(adsk.core.CustomEventHandler):
                 value = owner.edit_tool(session[0], call, tool, target, arguments)
             elif tool == "select_entities":
                 doc = owner.target_document(target)
-                value = select_entities(doc, target, owner.app.userInterface, arguments["tokens"])
+                value = select_entities(doc, target, owner.app.userInterface, arguments["tokens"],
+                                        append=arguments.get("append", False))
             else:
                 value = owner.read_tool(tool, target, arguments)
             result = {"result": value}
@@ -229,9 +248,10 @@ class FusionAdapter:
             return {"name": doc.name if doc else None}
         if tool == "list_open_documents":
             snapshot = self.snapshot()
+            by_id = {key: doc for doc, key in self.open_documents}
             return {
                 "active_document_id": snapshot["active_document_id"],
-                "documents": [{"document_id": doc["id"], "name": doc["name"]}
+                "documents": [{"document_id": doc["id"], "name": doc["name"], **document_flags(by_id[doc["id"]])}
                               for doc in snapshot["documents"]],
             }
         if tool == "get_selection":

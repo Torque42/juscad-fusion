@@ -112,8 +112,9 @@ TOOL_DESCRIPTIONS = {
                       "relationship. Accepts document_id or file_id refs as returned. Saved-file reads use the live design "
                       "if open, including unsaved edits, or the latest saved design in the background. Returns geometry, "
                       "measurements with units, physical properties, and related entities.",
-    "select_entities": "Show or highlight entities by replacing the selection in the specified active design. "
-                       "Use exact current-turn refs in selection order; [] clears. On failure report the observed state.",
+    "select_entities": "Show or highlight exact current-turn refs in the specified active design. Use append=false to "
+                       "replace the selection in the requested order ([] clears). Use append=true to retain the current "
+                       "selection and add missing entities in order ([] makes no change). On failure report the observed state.",
     "get_selection": "Read the current ordinary canvas/browser selection in the active Fusion design. Returns "
                      "document, exact total, ordered objects and omitted count. Command dialog inputs are separate.",
     "get_design_summary": "Read one design's name, length unit, component groups, occurrence placements and B-Rep bodies and reversible JusCAD suppressions. "
@@ -121,8 +122,9 @@ TOOL_DESCRIPTIONS = {
                           "discovery this turn), with null for the other. A file lookup uses live unsaved edits if open or "
                           "the latest saved design in the background. Omission counts report bounded detail.",
     "get_active_document_name": "Read the currently active Fusion design name, or null if no design is active.",
-    "list_open_documents": "List all open, visible Fusion designs with their document IDs and names, "
-                           "and the active design ID (null if none is active). Names can repeat.",
+    "list_open_documents": "List open, visible Fusion designs with IDs, names and the active design ID. Names can repeat. "
+                           "is_saved means the design has been saved at least once. is_modified means Fusion reports pending "
+                           "changes. is_read_only describes the saved file. Null or absent flags mean unavailable or inapplicable.",
 }
 REF_PROPERTIES = {"document_id": {"type": "string"}, "entity_token": {"type": "string"}}
 REF_SCHEMA = {"type": "object", "properties": REF_PROPERTIES,
@@ -153,7 +155,8 @@ PARAMETERS = {
                      **{key: {"type": ["number", "null"]} for key in RANGE_FIELDS},
                      "positions": {"type": ["array", "null"], "items": {"type": "number"},
                                    "minItems": 1, "maxItems": MAX_SAMPLES}},
-    "select_entities": {"target_document_id": {"type": "string"}, "refs": {"type": "array", "items": REF_SCHEMA}},
+    "select_entities": {"target_document_id": {"type": "string"}, "refs": {"type": "array", "items": REF_SCHEMA},
+                        "append": {"type": "boolean"}},
     "check_target_interference": {"target_document_id": {"type": "string"},
                                   "targets": {"type": "array", "minItems": 1, "items": REF_SCHEMA}},
     "check_assembly": {"target_document_id": {"type": "string"},
@@ -255,8 +258,14 @@ def valid_result(tool, result, target=None, args=None, *, file_id=None):
             return False
         snapshot = result.copy()
         status = snapshot.pop("status", None)
-        return (valid_selection(snapshot) and (status in ("restored", "partially_restored")
-                or (status == "applied" and args is not None and snapshot["total"] == len(args["refs"]))))
+        if not valid_selection(snapshot):
+            return False
+        if status in ("restored", "partially_restored"):
+            return True
+        if status != "applied" or args is None:
+            return False
+        requested = len(args["refs"])
+        return snapshot["total"] >= requested if args.get("append", False) else snapshot["total"] == requested
     if tool == "get_selection":
         return valid_selection(result)
     if tool == "get_design_summary":
@@ -325,6 +334,8 @@ def validate_call(name, args, documents, refs, parameters, joints=None, versions
     if name == "check_motion":
         # The provider sends nulls for unused fields. Legacy range calls omit positions.
         argument_shapes += (set(keys) - {"positions"}, set(keys) - set(RANGE_FIELDS))
+    if name == "select_entities":
+        argument_shapes += (set(keys) - {"append"},)
     if not isinstance(args, dict) or set(args) not in argument_shapes:
         reject(f"{name} requires exactly these arguments: {', '.join(keys) or '(none)'}.")
     if name == "get_physical_properties":
@@ -403,6 +414,8 @@ def validate_call(name, args, documents, refs, parameters, joints=None, versions
             reject("Use null for all assembly checks or a nonempty list of supported checks.")
     if name in ("check_target_interference", "select_entities"):
         key = "refs" if name == "select_entities" else "targets"
+        if name == "select_entities" and type(args.get("append", False)) is not bool:
+            reject("append must be true or false.")
         if not isinstance(args[key], list):
             reject(f"{key} must be an array of current-turn entity references.")
         if name == "check_target_interference" and not args[key]:
@@ -490,6 +503,8 @@ async def execute(store, session, run, name, args, target_name=None, assistant_t
         key = "refs" if name == "select_entities" else "targets"
         target = args["target_document_id"]
         arguments = {"tokens": [ref["entity_token"] for ref in args[key]]}
+        if name == "select_entities" and args.get("append", False):
+            arguments["append"] = True
     elif name == "measure_distance":
         target = args["first"]["document_id"]
         arguments = {"first_token": args["first"]["entity_token"], "second_token": args["second"]["entity_token"]}

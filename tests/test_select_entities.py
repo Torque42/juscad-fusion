@@ -10,6 +10,8 @@ class Picks:
         self.values = values
         self.refuse = set()
         self.clears = 0
+        self.on_add = lambda: None
+        self.on_remove = lambda: None
 
     @property
     def count(self):
@@ -27,6 +29,14 @@ class Picks:
         if entity.name in self.refuse:
             return False
         self.values.append(entity)
+        self.on_add()
+        return True
+
+    def removeByEntity(self, entity):
+        if entity not in self.values:
+            return False
+        self.values.remove(entity)
+        self.on_remove()
         return True
 
 
@@ -38,8 +48,43 @@ class SelectionEditTests(unittest.TestCase):
                        design=Obj(findEntityByToken=lambda k: [self.by_id[k]] if k in self.by_id else []))
         self.ui = Obj(activeCommand="SelectCommand", activeSelections=self.picks)
 
-    def select(self, *tokens):
-        return select_entities(self.doc, "assy", self.ui, tokens)
+    def select(self, *tokens, append=False):
+        return select_entities(self.doc, "assy", self.ui, tokens, append=append)
+
+    def test_append_preserves_existing_order_and_skips_existing_entities(self):
+        self.select(append=True)
+        result = self.select("b", "d", "c", append=True)
+        self.assertEqual(result["status"], "applied")
+        self.assertEqual([item["label"] for item in result["items"]], ["a", "b", "d", "c"])
+        self.assertEqual(self.picks.clears, 0)
+
+    def test_append_resolves_all_targets_and_restores_on_partial_failure(self):
+        with self.assertRaises(InspectionError):
+            self.select("c", "missing", append=True)
+        self.assertEqual(self.picks.values, [self.by_id["a"], self.by_id["b"]])
+        self.assertEqual(self.picks.clears, 0)
+        self.picks.refuse.update(("d", "a"))
+        result = self.select("c", "d", append=True)
+        self.assertEqual(result["status"], "restored")
+        self.assertEqual([item["label"] for item in result["items"]], ["a", "b"])
+        self.assertEqual(self.picks.clears, 0)
+
+    def test_append_stops_if_fusion_changes_context(self):
+        self.picks.on_add = lambda: setattr(self.doc, "isActive", False)
+        with self.assertRaisesRegex(InspectionError, "context changed"):
+            self.select("c", "d", append=True)
+        self.assertEqual(self.picks.values, [self.by_id[k] for k in "abc"])
+        self.assertEqual(self.picks.clears, 0)
+
+    def test_append_rollback_preserves_original_entities_after_reorder(self):
+        fifth = Obj(name="e", entityToken="e", objectType="Occurrence")
+        self.by_id["e"] = fifth
+        self.picks.refuse.add("e")
+        self.picks.on_remove = self.picks.values.reverse
+        result = self.select("c", "d", "e", append=True)
+        self.assertIn(result["status"], ("restored", "partially_restored"))
+        self.assertCountEqual(self.picks.values, [self.by_id["a"], self.by_id["b"]])
+        self.assertEqual(self.picks.clears, 0)
 
     def test_partial_failure_restores_previous_order_and_reports_actuals(self):
         self.picks.refuse.add("d")

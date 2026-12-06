@@ -204,6 +204,22 @@ class FusionInventoryTests(unittest.TestCase):
         self.assertIs(self.app.activeDocument, second)
         self.assertIs(self.app.userInterface.activeSelections, selection)
 
+    def test_document_status_is_read_fresh_without_adding_it_to_discovery_events(self):
+        saved, draft = DesignDocument("Saved"), DesignDocument("Draft")
+        saved.isSaved, saved.isModified = True, False
+        saved.dataFile = SimpleNamespace(isReadOnly=True)
+        draft.isSaved, draft.isModified = False, True
+        self.app.documents = [saved, draft]
+        self.app.activeDocument = draft
+        before, unsaved = self.adapter.read_tool("list_open_documents")["documents"]
+        self.assertEqual(tuple(before[k] for k in ("is_saved", "is_modified", "is_read_only")), (True, False, True))
+        self.assertEqual(tuple(unsaved[k] for k in ("is_saved", "is_modified", "is_read_only")), (False, True, None))
+        saved.isModified = True
+        saved.dataFile = None
+        after = self.adapter.read_tool("list_open_documents")["documents"][0]
+        self.assertEqual(after, {**before, "is_modified": True, "is_read_only": None})
+        self.assertNotIn("is_modified", self.adapter.snapshot()["documents"][0])
+
     def test_saved_read_uses_live_edits_and_releases_only_its_background_document(self):
         class Documents(list):
             open = Mock()
