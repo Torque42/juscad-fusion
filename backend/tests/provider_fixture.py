@@ -151,12 +151,14 @@ async def respond(body: dict, request: Request):
         elif inputs[-2]["name"] == "check_assembly":
             if prompt == "check this assembly":
                 assert set(result["checks"]) == {"interference", "duplicate_placements", "joint_health",
-                                                 "suppressed_joints", "unanchored_groups"}
+                                                 "suppressed_joints", "unanchored_groups", "constraint_health"}
                 assert result["checks"]["unanchored_groups"]["findings"][0]["placements"][0]["ref"]["entity_token"] == "panel-exact"
                 issue = result["checks"]["unanchored_groups"]["issues"][0]
                 assert (issue["relationship_type"], issue["relationship_name"], issue["known_placement_paths"]) == (
                     "as_built_joint", "Foot hinge", ["Foot:1"])
-                output = reply("Five checks returned.")
+                constraint = result["checks"]["constraint_health"]["findings"][0]
+                assert constraint["name"] == "Guide alignment" and constraint["diagnostic_source"] == "timeline"
+                output = reply("Six checks returned.")
             elif prompt == "check repeated joint checks":
                 assert set(result["checks"]) == {"suppressed_joints", "joint_health"}
                 output = reply("Two joint checks returned.")

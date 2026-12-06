@@ -8,6 +8,24 @@ from backend.inspection import returned_refs
 
 
 class DocumentResultTests(unittest.TestCase):
+    def test_constraint_health_requires_evidence_for_unreadable_counts(self):
+        issue = {"source": "constraint", "index": 0, "reason": "health_unavailable"}
+        report = {"complete": False, "checked_constraints": 0, "inactive_constraints": 0,
+                  "unreadable_constraints": 1, "findings": [], "total_findings": 0, "omitted_findings": 0,
+                  "issues": [issue], "total_issues": 1, "omitted_issues": 0}
+        args = {"target_document_id": "a", "checks": ["constraint_health"]}
+
+        def accepts(**changes):
+            result = {"document_name": "Assembly", "checks": {"constraint_health": report | changes}}
+            return valid_result("check_assembly", result, "a", args)
+
+        self.assertTrue(accepts())
+        self.assertFalse(accepts(unreadable_constraints=0))
+        self.assertFalse(accepts(unreadable_constraints=99))
+        self.assertFalse(accepts(issues=[{"source": "constraint", "index": None, "reason": "inventory_unavailable"}]))
+        self.assertTrue(accepts(issues=[], omitted_issues=1))
+        self.assertTrue(accepts(issues=[issue, issue | {"reason": "suppression_unavailable"}], total_issues=2))
+
     def test_bounding_box_page_binds_explicit_rows_to_requested_order(self):
         refs = [{"document_id": "a", "entity_token": token} for token in ("first", "second")]
         args = {"target_document_id": "a", "refs": refs, "offset": 0}

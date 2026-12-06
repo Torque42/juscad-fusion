@@ -1216,11 +1216,18 @@ class RunTests(BackendServerCase):
                                    "relationship_type": "as_built_joint", "relationship_name": "Foot hinge",
                                    "known_placement_paths": ["Foot:1"]}],
                        "total_findings": 1, "omitted_placements": 0, "findings": [{"count": 1, "placements": [
-                           {"path": "Panel:1", "ref": {"document_id": "a", "entity_token": "panel-exact"}}]}]}}
+                           {"path": "Panel:1", "ref": {"document_id": "a", "entity_token": "panel-exact"}}]}]},
+                   "constraint_health": empty | {
+                       "checked_constraints": 2, "inactive_constraints": 1, "unreadable_constraints": 0,
+                       "total_findings": 1, "findings": [
+                           {"source": "constraint", "index": 1, "name": "Guide alignment", "severity": "warning",
+                            "assembly_path": None, "known_placement_paths": [], "paths_complete": False,
+                            "diagnostic": "Fusion could not resolve component positions.", "diagnostic_source": "timeline",
+                            "diagnostic_truncated": False}]}}
         await self.send(ws, "tool_result", run_id=run, tool_call_id=command["tool_call_id"],
                         result={"document_name": "Assembly", "checks": reports})
         record = await self.state(run, "completed")
-        self.assertEqual(record["answer"], "Five checks returned.")
+        self.assertEqual(record["answer"], "Six checks returned.")
         display = record["tool_calls"][0]["result"]["checks"]
         self.assertTrue(display["interference"]["complete"])
         self.assertFalse(display["joint_health"]["complete"])
@@ -1230,6 +1237,7 @@ class RunTests(BackendServerCase):
         self.assertEqual(display["unanchored_groups"]["findings"][0]["placements"][0]["path"], "Panel:1")
         self.assertEqual(display["unanchored_groups"]["uncertain_occurrences"], 1)
         self.assertEqual(display["unanchored_groups"]["issues"][0], reports["unanchored_groups"]["issues"][0])
+        self.assertEqual(display["constraint_health"], reports["constraint_health"])
         self.assertNotIn("entity_token", json.dumps(record))
 
     async def test_assembly_deduplicates_a_large_check_list_before_adapter_dispatch(self):

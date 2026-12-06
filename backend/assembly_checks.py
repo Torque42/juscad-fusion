@@ -9,7 +9,8 @@ from .interference import ReferencedPair
 from .tool_results import EntityRef, ToolResultField, fits_result_budget
 
 
-CheckName = Literal["interference", "duplicate_placements", "joint_health", "suppressed_joints", "unanchored_groups"]
+CheckName = Literal["interference", "duplicate_placements", "joint_health", "suppressed_joints",
+                    "unanchored_groups", "constraint_health"]
 CHECKS = CheckName.__args__
 
 
@@ -121,6 +122,60 @@ class SuppressedJoints(Report):
     issues: list[JointIssue]
 
 
+class ConstraintIssue(ToolResultField):
+    source: Literal["constraint", "constraint_set"]
+    index: int | None = Field(ge=0)
+    reason: Literal["inventory_unavailable", "constraint_unavailable", "health_unavailable", "suppression_unavailable",
+                    "name_unavailable", "diagnostic_unavailable"]
+
+    @model_validator(mode="after")
+    def validate_location(self):
+        if (self.index is None) != (self.reason == "inventory_unavailable"):
+            raise ValueError("Inconsistent constraint inventory")
+        return self
+
+
+class ConstraintFinding(ToolResultField):
+    source: Literal["constraint", "constraint_set"]
+    index: int = Field(ge=0)
+    name: str | None = Field(min_length=1)
+    severity: Literal["warning", "error"]
+    assembly_path: str | None = Field(min_length=1)
+    known_placement_paths: list[Annotated[str, Field(min_length=1)]]
+    paths_complete: bool
+    diagnostic: str | None = Field(min_length=1, max_length=1024)
+    diagnostic_source: Literal["constraint", "timeline"] | None
+    diagnostic_truncated: bool
+
+    @model_validator(mode="after")
+    def validate_evidence(self):
+        if (self.diagnostic is None) != (self.diagnostic_source is None) or (
+                self.diagnostic_truncated and (self.diagnostic is None or len(self.diagnostic) != 1024)):
+            raise ValueError("Inconsistent constraint diagnostic")
+        if len(self.known_placement_paths) != len(set(self.known_placement_paths)):
+            raise ValueError("Duplicate constraint placement paths")
+        return self
+
+
+class ConstraintHealth(Report):
+    checked_constraints: int = Field(ge=0)
+    inactive_constraints: int = Field(ge=0)
+    unreadable_constraints: int = Field(ge=0)
+    findings: list[ConstraintFinding]
+    issues: list[ConstraintIssue]
+
+    @model_validator(mode="after")
+    def validate_counts(self):
+        identities = {(finding.source, finding.index) for finding in self.findings}
+        unreadable = {(issue.source, issue.index) for issue in self.issues
+                      if issue.reason in ("constraint_unavailable", "health_unavailable", "suppression_unavailable")}
+        if (len(identities) != len(self.findings)
+                or self.total_findings > self.checked_constraints + self.unreadable_constraints
+                or not len(unreadable) <= self.unreadable_constraints <= len(unreadable) + self.omitted_issues):
+            raise ValueError("Inconsistent constraint coverage")
+        return self
+
+
 class UnanchoredGroup(ToolResultField):
     count: int = Field(ge=1)
     placements: list[Placement] = Field(min_length=1)
@@ -175,7 +230,8 @@ class UnanchoredGroups(Report):
 
 
 REPORTS = {"interference": Interference, "duplicate_placements": Duplicates,
-           "joint_health": JointHealth, "suppressed_joints": SuppressedJoints, "unanchored_groups": UnanchoredGroups}
+           "joint_health": JointHealth, "suppressed_joints": SuppressedJoints, "unanchored_groups": UnanchoredGroups,
+           "constraint_health": ConstraintHealth}
 
 
 def assembly_refs(value):

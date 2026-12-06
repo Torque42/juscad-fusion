@@ -4,13 +4,15 @@ from itertools import zip_longest
 
 from .diagnostics import event
 from .assembly_joints import joint_findings
+from .constraint_health import constraint_health
 from .duplicate_placements import duplicate_placement_findings
 from .grounding import unanchored_groups
 from .interference import interference_findings
 from .result_budget import ResultBudget
 
 
-CHECKS = ("interference", "duplicate_placements", "joint_health", "suppressed_joints", "unanchored_groups")
+CHECKS = ("interference", "duplicate_placements", "joint_health", "suppressed_joints",
+          "unanchored_groups", "constraint_health")
 GROUP_PREVIEW = {"duplicate_placements": 2, "unanchored_groups": 1}
 
 
@@ -45,6 +47,25 @@ def _append_issue(budget, report, issue):
         budget.append(report["issues"], summary, "omitted_issues", counters=report)
 
 
+def _append_constraint_finding(budget, report, finding, extra_paths):
+    # Retain the severity and diagnostic when optional identity or path details
+    # would push an otherwise useful finding outside the reply budget.
+    name = {"name": None}
+    owner = {"assembly_path": None}
+    for changes in ({}, name, owner, name | owner):
+        if changes and all(finding[key] == value for key, value in changes.items()):
+            continue
+        if budget.append(report["findings"], finding | changes, "omitted_findings", counters=report):
+            return
+    if not finding["known_placement_paths"]:
+        return
+    for changes in ({}, name, owner, name | owner):
+        row = finding | changes | {"known_placement_paths": [], "paths_complete": False}
+        if budget.append(report["findings"], row, "omitted_findings", counters=report):
+            extra_paths.append((row["known_placement_paths"], finding["known_placement_paths"]))
+            return
+
+
 def _fill_reports(result, details):
     # Reserve every summary first, then share the remaining byte budget across
     # the requested reports. Empty checks leave more room for larger ones.
@@ -52,6 +73,7 @@ def _fill_reports(result, details):
     reports = result["checks"]
     checks = tuple(reports)
     extras = []
+    extra_constraint_paths = []
     for check, (_, issues) in details.items():
         if issues:
             report = reports[check]
@@ -67,6 +89,8 @@ def _fill_reports(result, details):
                 if budget.append(report["findings"], row, "omitted_findings", counters=report):
                     report["omitted_placements"] -= len(row["placements"])
                     extras.append((report, row["placements"], finding["placements"][preview:]))
+            elif check == "constraint_health":
+                _append_constraint_finding(budget, report, finding, extra_constraint_paths)
             else:
                 budget.append(report["findings"], finding, "omitted_findings", counters=report)
     for check, (_, issues) in details.items():
@@ -76,6 +100,9 @@ def _fill_reports(result, details):
     for report, placements, remaining in extras:
         for placement in remaining:
             budget.append(placements, placement, "omitted_placements", counters=report)
+    for paths, remaining in extra_constraint_paths:
+        for path in remaining:
+            budget.append(paths, path)
 
 
 def check_assembly(doc, document_id, checks):
@@ -95,6 +122,8 @@ def check_assembly(doc, document_id, checks):
             coverage = {"checked_occurrences": count}
         elif check == "unanchored_groups":
             coverage, findings, issues = unanchored_groups(doc, document_id)
+        elif check == "constraint_health":
+            coverage, findings, issues = constraint_health(doc)
         else:
             raw = joint_reports[check]
             coverage = {"checked_joints": raw["checked_joints"]}

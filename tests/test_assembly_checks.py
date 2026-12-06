@@ -49,7 +49,8 @@ class AssemblyChecksTests(unittest.TestCase):
         mock.start()
         self.addCleanup(mock.stop)
         self.by_token = {}
-        self.root = Obj(allJoints=[], allAsBuiltJoints=[], bRepBodies=[], allOccurrences=EmptyOccurrences())
+        self.root = Obj(allJoints=[], allAsBuiltJoints=[], allAssemblyConstraints=[], bRepBodies=[],
+                        allOccurrences=EmptyOccurrences())
         self.doc = Obj(name="Assembly", design=Obj(rootComponent=self.root,
                        findEntityByToken=lambda token: self.by_token.get(token, [])))
 
@@ -197,6 +198,174 @@ class AssemblyChecksTests(unittest.TestCase):
         self.assertEqual(report["checked_joints"], 1)
         self.assertEqual(report["findings"][0]["fusion_health"], "warning")
         self.assertEqual(report["findings"][0]["diagnostic"], "Fusion timeline warning")
+
+    def test_constraint_health_uses_native_severity_and_falls_back_to_timeline_message(self):
+        first = self.placement("Frame:1")
+        second = self.placement("Rail:1")
+        geometry = Obj(entityOne=Obj(isValid=True, assemblyContext=first),
+                       entityTwo=Obj(isValid=True, assemblyContext=second))
+        self.root.allAssemblyConstraints = [
+            Obj(isValid=True, isSuppressed=False, healthState=0),
+            OnlySuppression(isValid=True, isSuppressed=True),
+            Obj(isValid=True, isSuppressed=False, healthState=3),
+            Obj(isValid=True, isSuppressed=False, healthState=4),
+            Obj(isValid=True, isSuppressed=False, healthState=1, name="Conflicting offset", assemblyContext=None,
+                timelineObject=Obj(healthState=1, errorOrWarningMessage="Component positions conflict.")),
+            Obj(isValid=True, isSuppressed=False, name="Lost face", assemblyContext=None,
+                timelineObject=Obj(healthState=2), errorOrWarningMessage="Missing reference", definition=geometry),
+        ]
+        with patch.object(assembly_checks, "unanchored_groups", side_effect=AssertionError("Ran another check")):
+            report = self.check(["constraint_health"])["constraint_health"]
+        self.assertTrue(report["complete"])
+        self.assertEqual((report["checked_constraints"], report["inactive_constraints"],
+                          report["unreadable_constraints"]), (3, 3, 0))
+        warning, error = report["findings"]
+        self.assertEqual((warning["severity"], warning["diagnostic_source"], warning["diagnostic"]),
+                         ("warning", "timeline", "Component positions conflict."))
+        self.assertEqual(warning["known_placement_paths"], [])
+        self.assertFalse(warning["paths_complete"])
+        self.assertEqual((error["severity"], error["diagnostic_source"], error["known_placement_paths"]),
+                         ("error", "constraint", ["Frame:1", "Rail:1"]))
+        self.assertTrue(error["paths_complete"])
+
+    def test_constraint_health_keeps_an_observed_error_when_other_metadata_is_unreadable(self):
+        first = self.placement("Carriage:1")
+        geometry = UnreadableConstraintGeometry(entityTwo=Obj(isValid=True, assemblyContext=first))
+        self.root.allAssemblyConstraints = [None, Obj(isValid=True, isSuppressed=False),
+            Obj(isValid=True, name="Broken guide", healthState=2, assemblyContext=None, definition=geometry)]
+        self.root.allAssemblyConstraintSets = [Obj(
+            isValid=True, isSuppressed=False, healthState=1, assemblyContext=None, name="Guide set",
+            errorOrWarningMessage="長" * 1500, primaryOccurrence=first, secondaryOccurrences=[None])]
+        report = self.check(["constraint_health"])["constraint_health"]
+        self.assertFalse(report["complete"])
+        self.assertEqual(report["checked_constraints"], 1)
+        self.assertEqual(report["unreadable_constraints"], 3)
+        self.assertEqual([entry["reason"] for entry in report["issues"]],
+                         ["constraint_unavailable", "health_unavailable", "suppression_unavailable",
+                          "diagnostic_unavailable"])
+        error, warning = report["findings"]
+        self.assertEqual((error["severity"], error["diagnostic"], error["known_placement_paths"]),
+                         ("error", None, ["Carriage:1"]))
+        self.assertFalse(error["paths_complete"])
+        self.assertEqual(warning["source"], "constraint_set")
+        self.assertEqual(warning["known_placement_paths"], ["Carriage:1"])
+        self.assertFalse(warning["paths_complete"])
+        self.assertTrue(warning["diagnostic_truncated"])
+        self.assertEqual(len(warning["diagnostic"]), 1024)
+
+    def test_constraint_health_reports_missing_inventory_and_size_omissions(self):
+        del self.root.allAssemblyConstraints
+        report = self.check(["constraint_health"])["constraint_health"]
+        self.assertFalse(report["complete"])
+        self.assertEqual(report["issues"], [
+            {"source": "constraint", "index": None, "reason": "inventory_unavailable"}])
+        self.root.assemblyConstraints = [
+            Obj(isValid=True, isSuppressed=False, healthState=1, assemblyContext=None,
+                name="Root guide", errorOrWarningMessage="Root solver warning")]
+        recovered = self.check(["constraint_health"])["constraint_health"]
+        self.assertFalse(recovered["complete"])
+        self.assertEqual(recovered["checked_constraints"], 1)
+        self.assertEqual(recovered["findings"][0]["name"], "Root guide")
+        self.assertEqual(recovered["issues"], report["issues"])
+        self.root.allAssemblyConstraints = [
+            Obj(isValid=True, isSuppressed=False, healthState=2, assemblyContext=None,
+                name=f"Constraint {i}", errorOrWarningMessage="長" * 1024) for i in range(40)]
+        result = assembly_checks.check_assembly(self.doc, "a", ["constraint_health"])
+        report = result["checks"]["constraint_health"]
+        self.assertLessEqual(json_size(result), MAX_BYTES)
+        self.assertTrue(report["complete"])
+        self.assertEqual((report["checked_constraints"], report["total_findings"]), (40, 40))
+        self.assertGreater(report["omitted_findings"], 0)
+        self.assertEqual(len(report["findings"]) + report["omitted_findings"], 40)
+
+    def test_constraint_health_reads_angle_reference_from_a_set_member(self):
+        first = self.placement("Frame:1")
+        second = self.placement("Guide:1")
+        reference = self.placement("Datum:1")
+        geometry = Obj(**{key: Obj(isValid=True, assemblyContext=placement) for key, placement in (
+            ("entityOne", first), ("entityTwo", second), ("angleReferenceEntity", reference))})
+        member = Obj(isValid=True, isSuppressed=False, definition=geometry)
+        group = Obj(isValid=True, isSuppressed=False, healthState=1, name="Angle set", assemblyContext=None,
+                    primaryOccurrence=first, secondaryOccurrences=[second], assemblyConstraints=[member],
+                    errorOrWarningMessage="Angle solver warning")
+        self.root.allAssemblyConstraintSets = [group]
+        finding, = self.check(["constraint_health"])["constraint_health"]["findings"]
+        self.assertTrue(finding["paths_complete"])
+        self.assertEqual(finding["known_placement_paths"], ["Frame:1", "Guide:1", "Datum:1"])
+
+        member.timelineObject = Obj(healthState=4)
+        for direct_health in (None, 5):  # Fusion uses 5 for unknown health.
+            member.healthState = direct_health
+            finding, = self.check(["constraint_health"])["constraint_health"]["findings"]
+            self.assertTrue(finding["paths_complete"])
+            self.assertEqual(finding["known_placement_paths"], ["Frame:1", "Guide:1"])
+
+        group.assemblyConstraints = [Obj(isValid=False)]
+        finding, = self.check(["constraint_health"])["constraint_health"]["findings"]
+        self.assertFalse(finding["paths_complete"])
+        self.assertEqual(finding["known_placement_paths"], ["Frame:1", "Guide:1"])
+
+    def test_constraint_health_keeps_warning_when_optional_fields_exceed_budget(self):
+        huge = "長" * MAX_BYTES
+        first = self.placement(huge)
+        second = self.placement("Guide:1")
+        geometry = Obj(entityOne=Obj(isValid=True, assemblyContext=first),
+                       entityTwo=Obj(isValid=True, assemblyContext=second))
+        row = Obj(isValid=True, isSuppressed=False, healthState=1, assemblyContext=None,
+                  name="Guide constraint", errorOrWarningMessage="Solver warning", definition=geometry)
+        self.root.allAssemblyConstraints = [row]
+        result = assembly_checks.check_assembly(self.doc, "a", ["constraint_health"])
+        self.assertLessEqual(json_size(result), MAX_BYTES)
+        report = result["checks"]["constraint_health"]
+        self.assertEqual(report["omitted_findings"], 0)
+        finding, = report["findings"]
+        self.assertEqual((finding["severity"], finding["name"], finding["diagnostic"]),
+                         ("warning", "Guide constraint", "Solver warning"))
+        self.assertFalse(finding["paths_complete"])
+        self.assertEqual(finding["known_placement_paths"], ["Guide:1"])
+
+        geometry.entityOne.assemblyContext = second
+        row.name = huge
+        finding, = self.check(["constraint_health"])["constraint_health"]["findings"]
+        self.assertIsNone(finding["name"])
+        self.assertTrue(finding["paths_complete"])
+        self.assertEqual(finding["known_placement_paths"], ["Guide:1"])
+
+    def test_constraint_health_recovers_set_paths_when_member_geometry_is_unavailable(self):
+        first, second, third = (self.placement(name) for name in ("A:1", "B:1", "C:1"))
+        parent = Obj(isValid=True, primaryOccurrence=first, secondaryOccurrences=[second])
+        self.root.allAssemblyConstraints = [
+            Obj(isValid=True, isSuppressed=False, healthState=2, name="Broken member",
+                assemblyContext=None, errorOrWarningMessage="Missing reference", parentAssemblyConstraintSet=parent)]
+        row, = self.check(["constraint_health"])["constraint_health"]["findings"]
+        self.assertFalse(row["paths_complete"])
+        self.assertEqual(row["known_placement_paths"], ["A:1", "B:1"])
+
+        parent.secondaryOccurrences = [second, third]
+        row, = self.check(["constraint_health"])["constraint_health"]["findings"]
+        self.assertFalse(row["paths_complete"])
+        self.assertEqual(row["known_placement_paths"], ["A:1"])
+
+    def test_constraint_health_preserves_child_paths_when_owner_path_is_unreadable(self):
+        class UnreadableOwner(Obj):
+            @property
+            def fullPathName(self):
+                raise RuntimeError("Fusion could not read the owner label")
+
+        component = Obj()
+        children = {name: self.placement(f"Sub:2+{name}") for name in ("A:1", "B:1")}
+        parent = UnreadableOwner(isValid=True, component=component,
+                                 childOccurrences=Obj(itemByName=children.get))
+        native = [Obj(name=name, sourceComponent=component, nativeObject=None) for name in children]
+        geometry = Obj(entityOne=Obj(isValid=True, assemblyContext=native[0]),
+                       entityTwo=Obj(isValid=True, assemblyContext=native[1]))
+        self.root.allAssemblyConstraints = [
+            Obj(isValid=True, isSuppressed=False, healthState=1, name="Nested member",
+                assemblyContext=parent, errorOrWarningMessage="Solver warning", nativeObject=Obj(definition=geometry))]
+        row, = self.check(["constraint_health"])["constraint_health"]["findings"]
+        self.assertIsNone(row["assembly_path"])
+        self.assertTrue(row["paths_complete"])
+        self.assertEqual(row["known_placement_paths"], ["Sub:2+A:1", "Sub:2+B:1"])
 
     def grounding_report(self, *placements):
         self.root.allOccurrences = placements

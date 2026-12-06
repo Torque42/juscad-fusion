@@ -20,11 +20,13 @@ class ResultBudget:
             event("result.metadata_over_budget", required_bytes=self.size, limit_bytes=MAX_BYTES)
             raise ValueError("Required metadata exceeds the tool result budget")
 
-    def append(self, items, item, counter, *, counters=None):
+    def append(self, items, item, counter=None, *, counters=None):
         # Account for the comma, the item, and the changing omission-count digits.
         counters = self.result if counters is None else counters
-        old = counters[counter]
-        delta = bool(items) + json_size(item) + len(str(old - 1)) - len(str(old))
+        delta = bool(items) + json_size(item)
+        if counter is not None:
+            old = counters[counter]
+            delta += len(str(old - 1)) - len(str(old))
         if self.size + delta > MAX_BYTES:
             if not self.reported_truncation:
                 event("result.truncated", omission_counter=counter, used_bytes=self.size,
@@ -32,6 +34,7 @@ class ResultBudget:
                 self.reported_truncation = True
             return False
         items.append(item)
-        counters[counter] = old - 1
+        if counter is not None:
+            counters[counter] = old - 1
         self.size += delta
         return True
