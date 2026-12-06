@@ -482,7 +482,8 @@ class RunStore:
                          **{key: doc[key] for key in DOCUMENT_STATUS_FIELDS if key in doc}}
                         for doc in inventory["documents"]
                     ]}
-                if record["name"] in ("inspect_entity", "measure_distance", "get_physical_properties", "check_interference", "select_entities"):
+                if record["name"] in ("inspect_entity", "measure_distance", "measure_angle",
+                                      "get_physical_properties", "check_interference", "select_entities"):
                     record["arguments"] = {}
                     if record["name"] == "inspect_entity" and record["result"] is not None:
                         record["result"] = pilot_inspection(record["result"])

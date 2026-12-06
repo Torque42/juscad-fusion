@@ -22,7 +22,7 @@ def reply(answer):
 
 @app.post("/v1/responses")
 async def respond(body: dict, request: Request):
-    assert {t["name"] for t in body["tools"]} == {"list_timeline", "select_entities", "replace_component", "set_component_suppression", "list_folder", "search_designs", "set_joint_limits", "check_motion", "list_joints", "check_target_interference", "check_assembly", "read_chat_turn", "list_open_documents", "get_active_document_name", "get_design_summary", "get_selection", "inspect_entity", "measure_distance", "get_bounding_boxes", "list_body_faces", "list_body_edges", "list_body_vertices", "get_physical_properties", "list_parameters", "get_fusion_expression_reference", "set_parameter", "save_design"}
+    assert {t["name"] for t in body["tools"]} == {"list_timeline", "select_entities", "replace_component", "set_component_suppression", "list_folder", "search_designs", "set_joint_limits", "check_motion", "list_joints", "check_target_interference", "check_assembly", "read_chat_turn", "list_open_documents", "get_active_document_name", "get_design_summary", "get_selection", "inspect_entity", "measure_distance", "measure_angle", "get_bounding_boxes", "list_body_faces", "list_body_edges", "list_body_vertices", "get_physical_properties", "list_parameters", "get_fusion_expression_reference", "set_parameter", "save_design"}
     inputs = body["input"]
     prompt = next(item["content"] for item in reversed(inputs) if item.get("role") == "user")
     last = inputs[-1]
@@ -98,6 +98,8 @@ async def respond(body: dict, request: Request):
                 output = call("select_entities", target_document_id=result["document_id"], refs=[result["items"][1]["ref"]])
             elif prompt == "measure my selected pair":
                 output = call("measure_distance", first=result["items"][0]["ref"], second=result["items"][1]["ref"])
+            elif prompt == "measure the angle of my selected pair":
+                output = call("measure_angle", first=result["items"][0]["ref"], second=result["items"][1]["ref"])
             elif prompt == "highlight a cylindrical face on the selected body":
                 output = call("list_body_faces", body_ref=result["items"][0]["ref"], offset=0)
             elif prompt == "highlight a circular edge on the selected body":
@@ -195,6 +197,8 @@ async def respond(body: dict, request: Request):
                 output = reply(f'{duplicates["total_findings"]} duplicate placement groups.')
         elif inputs[-2]["name"] == "measure_distance":
             output = reply(f'Minimum distance: {result["distance"]:g} {result["unit"]}.')
+        elif inputs[-2]["name"] == "measure_angle":
+            output = reply(f'Angle: {result["angle"]:g} {result["unit"]}.')
         elif inputs[-2]["name"] == "get_physical_properties":
             scope = result["occurrence_path"] or result["document_name"]
             output = reply(f'{scope} has mass {result["mass"]:g} {result["units"]["mass"]}.')
@@ -293,6 +297,7 @@ async def respond(body: dict, request: Request):
                      "highlight a cylindrical face on the selected body": "get_selection",
                      "highlight a circular edge on the selected body": "get_selection",
                      "measure the corners of the selected body": "get_selection",
+                     "measure the angle of my selected pair": "get_selection",
                      "inspect its owning body": "get_selection", "measure my selected pair": "get_selection"}
         tool = "list_open_documents" if prompt.startswith(("summarize design ", "save design ")) else requested.get(prompt, "get_active_document_name")
         output = call(tool)

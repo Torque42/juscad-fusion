@@ -23,6 +23,7 @@ from .body_edges import list_body_edges
 from .body_faces import list_body_faces
 from .body_topology import list_body_vertices
 from .distance import measure_distance
+from .angle import measure_angle
 from .assembly_checks import check_assembly
 from .interference import check_target_interference
 from .inspection import READ_ERRORS, InspectionError, inspect_entity
@@ -286,7 +287,7 @@ class FusionAdapter:
             return list_body_edges(self.target_document(target), target, arguments["entity_token"], arguments["offset"])
         if tool == "list_body_vertices":
             return list_body_vertices(self.target_document(target), target, arguments["entity_token"], arguments["offset"])
-        if tool in ("measure_distance", "list_parameters", "list_joints", "list_timeline",
+        if tool in ("measure_distance", "measure_angle", "list_parameters", "list_joints", "list_timeline",
                     "check_assembly", "check_target_interference"):
             doc = self.target_document(target)
             if tool == "check_assembly":
@@ -301,6 +302,8 @@ class FusionAdapter:
                 return list_parameters(doc, arguments["offset"])
             if tool == "measure_distance":
                 return measure_distance(doc, self.app.measureManager, arguments["first_token"], arguments["second_token"])
+            if tool == "measure_angle":
+                return measure_angle(doc, self.app.measureManager, arguments["first_token"], arguments["second_token"])
         raise ValueError(f"Unknown Fusion tool: {tool}")
 
     def publish_documents(self):

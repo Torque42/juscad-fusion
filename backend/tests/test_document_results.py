@@ -474,3 +474,19 @@ class DocumentResultTests(unittest.TestCase):
                        {"unit": ""}, {"coordinate_frame": "unknown"}, {"point_two": [0, 0, float("inf")]}):
             with self.subTest(change=change):
                 self.assertFalse(valid_result("measure_distance", result | change))
+
+    def test_angle_result_and_arguments_require_degrees_and_exact_same_design_refs(self):
+        first = {"document_id": "a", "entity_token": "edge"}
+        second = {"document_id": "a", "entity_token": "face"}
+        refs = {("a", "edge"), ("a", "face"), ("b", "face")}
+        tool = "measure_angle"
+        self.assertEqual(validate_call(tool, {"first": first, "second": second}, {"a": "Bracket"}, refs, {}), "a")
+        for bad in (second | {"document_id": "b"}, second | {"entity_token": "other"},
+                    {"file_id": "a", "entity_token": "face"}):
+            with self.subTest(bad=bad), self.assertRaises(ToolError):
+                validate_call(tool, {"first": first, "second": bad}, {"a": "Bracket"}, refs, {})
+        result = {"document_name": "Bracket", "angle": 120, "unit": "deg", "coordinate_frame": "design_root"}
+        self.assertTrue(valid_result(tool, result))
+        for change in ({"angle": -1}, {"angle": float("inf")}, {"angle": True},
+                       {"unit": "rad"}, {"coordinate_frame": "component_definition"}):
+            self.assertFalse(valid_result(tool, result | change))

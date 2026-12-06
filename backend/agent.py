@@ -17,6 +17,7 @@ from .body_topology import BODY_TOPOLOGY_PAGES, valid_topology_page
 from .bounding_boxes import MAX_OFFSET as MAX_BOX_OFFSET, valid_bounding_boxes
 from .design_summary import valid_summary
 from .files import CataloguePage, Replacement
+from .angle import AngleResult
 from .distance import DistanceResult
 from .duplicate_placements import valid_duplicate_placements
 from .interference import InterferenceResult, TargetInterferenceResult
@@ -110,6 +111,9 @@ TOOL_DESCRIPTIONS = {
                        "Start at offset 0. Pass next_offset to read more if needed. Null next_offset ends the list.",
     "measure_distance": "Measure Fusion minimum distance between two exact entity refs from the same open design. "
                         "Returns the design length unit and available closest points in design-root coordinates.",
+    "measure_angle": "Read Fusion's native angle in degrees between two exact current-turn references in the same "
+                     "open design. Both inputs must be planar B-Rep faces or straight B-Rep edges. Mixed pairs are "
+                     "supported. The result may be obtuse. The angular measurement alone does not establish contact.",
     "get_bounding_boxes": "Read axis-aligned XYZ bounds in mm in the root coordinates of an open Fusion design. "
                           "Use refs=null to page through visible solid and surface B-Rep bodies. Otherwise give exact "
                           "current-turn body or occurrence refs in order, including hidden entities if requested. "
@@ -164,7 +168,7 @@ DOCUMENT_TARGET_SCHEMA = {"type": "object", "properties": {"document_id": REF_PR
 FILE_REF_PROPERTIES = {"file_id": {"type": "string"}, "entity_token": {"type": "string"}}
 FILE_REF_SCHEMA = {"type": "object", "properties": FILE_REF_PROPERTIES,
                    "required": list(FILE_REF_PROPERTIES), "additionalProperties": False}
-REF_KEYS = {"inspect_entity": ("ref",), "measure_distance": ("first", "second"),
+REF_KEYS = {"inspect_entity": ("ref",), "measure_distance": ("first", "second"), "measure_angle": ("first", "second"),
             **dict.fromkeys(BODY_TOPOLOGY_PAGES, ("body_ref",))}
 LIMIT_ACTION = {"anyOf": [{"type": "number"}, {"type": "string", "enum": ["keep", "remove"]}]}
 CATALOGUE_SCOPE = {"target_document_id": {"type": ["string", "null"]},
@@ -315,9 +319,10 @@ def valid_result(tool, result, target=None, args=None, *, file_id=None):
                     and (args is None or (parsed.occurrence_path is None) == ("entity_token" not in args["target"])))
         except (ValueError, TypeError, KeyError, RecursionError):
             return False
-    if tool in ("measure_distance", "list_parameters", "list_joints"):
+    if tool in ("measure_distance", "measure_angle", "list_parameters", "list_joints"):
         try:
-            schema = {"measure_distance": DistanceResult, "list_parameters": ParameterPage, "list_joints": JointPage}[tool]
+            schema = {"measure_distance": DistanceResult, "measure_angle": AngleResult,
+                      "list_parameters": ParameterPage, "list_joints": JointPage}[tool]
             parsed = schema.model_validate(result)
             return tool != "list_joints" or all(not j.ref or j.ref.document_id == target for j in parsed.joints)
         except ValidationError:
@@ -556,7 +561,7 @@ async def execute(store, session, run, name, args, target_name=None, assistant_t
         arguments = {"tokens": [ref["entity_token"] for ref in args[key]]}
         if name == "select_entities" and args.get("append", False):
             arguments["append"] = True
-    elif name == "measure_distance":
+    elif name in ("measure_distance", "measure_angle"):
         target = args["first"]["document_id"]
         arguments = {"first_token": args["first"]["entity_token"], "second_token": args["second"]["entity_token"]}
     elif name == "inspect_entity":

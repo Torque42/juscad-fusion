@@ -393,15 +393,17 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_measurement_replay_preserves_input_order(self):
         args = {"first_token": "face:1", "second_token": "face:2"}
-        fields = {"tool": "measure_distance", "target_document_id": "a", "arguments": args}
-        for invalid in ({"arguments": {"first_token": "x"}}, {"arguments": args | {"second_token": ""}},
-                        {"target_document_id": None}):
-            self.assertEqual((await self.call("m", **(fields | invalid)))["code"], "invalid_arguments")
-        await self.call("m", **fields)
-        self.assertEqual(await self.dispatched_call("measure_distance", "a", args), "m")
         reverse = {"first_token": "face:2", "second_token": "face:1"}
-        self.assertEqual((await self.call("m", **(fields | {"arguments": reverse})))["code"], "call_id_conflict")
-        self.adapter.finished("m", {"error": "measurement_unavailable"})
-        outcome = await self.read()
-        self.assertEqual(await self.call("m", **fields), outcome)
-        self.assertTrue(self.dispatched.empty())
+        for tool in ("measure_distance", "measure_angle"):
+            with self.subTest(tool=tool):
+                fields = {"tool": tool, "target_document_id": "a", "arguments": args}
+                for invalid in ({"arguments": {"first_token": "x"}}, {"arguments": args | {"second_token": ""}},
+                                {"target_document_id": None}):
+                    self.assertEqual((await self.call(tool, **(fields | invalid)))["code"], "invalid_arguments")
+                await self.call(tool, **fields)
+                self.assertEqual(await self.dispatched_call(tool, "a", args), tool)
+                self.assertEqual((await self.call(tool, **(fields | {"arguments": reverse})))["code"], "call_id_conflict")
+                self.adapter.finished(tool, {"error": "measurement_unavailable"})
+                outcome = await self.read()
+                self.assertEqual(await self.call(tool, **fields), outcome)
+                self.assertTrue(self.dispatched.empty())

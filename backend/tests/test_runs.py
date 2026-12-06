@@ -1283,6 +1283,28 @@ class RunTests(BackendServerCase):
             "SELECT arguments FROM tool_calls WHERE tool_call_id=$1", call["tool_call_id"])
         self.assertEqual(stored, {"first": refs[0], "second": refs[1]})
 
+    async def test_angle_keeps_order_and_reference_scope_after_tab_switch(self):
+        ws, _, adapter = await self.connect_design()
+        _, turn = await self.submit(adapter, "measure the angle of my selected pair")
+        run = turn["run_id"]
+        command = json.loads(await asyncio.wait_for(ws.recv(), 5))
+        self.assertEqual(command["tool"], "get_selection")
+        await self.snapshot(ws, "b")
+        await self.send(ws, "tool_result", run_id=run, tool_call_id=command["tool_call_id"],
+                        result={"document_id": "a", "document_name": "Bracket", "total": 2, "omitted": 0,
+                                "items": [
+                                    {"type": kind, "label": None, "ref": {"document_id": "a", "entity_token": token}}
+                                    for kind, token in (("BRepEdge", "private-edge"), ("BRepFace", "private-face"))]})
+        command = json.loads(await asyncio.wait_for(ws.recv(), 5))
+        self.assertEqual((command["tool"], command["target_document_id"], command["arguments"]),
+                         ("measure_angle", "a", {"first_token": "private-edge", "second_token": "private-face"}))
+        result = {"document_name": "Bracket", "angle": 120, "unit": "deg", "coordinate_frame": "design_root"}
+        await self.send(ws, "tool_result", run_id=run, tool_call_id=command["tool_call_id"], result=result)
+        trace = await self.state(run, "completed")
+        self.assertEqual(trace["answer"], "Angle: 120 deg.")
+        self.assertEqual(trace["tool_calls"][-1]["result"], result)
+        self.assertNotIn("private-", json.dumps(trace))
+
     async def test_bounding_boxes_reuse_scoped_refs_and_keep_tokens_out_of_pilot(self):
         ws, _, adapter = await self.connect_design()
         _, first = await self.submit(adapter, "measure the first visible body")
