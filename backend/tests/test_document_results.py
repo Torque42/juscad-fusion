@@ -1,4 +1,5 @@
 from copy import deepcopy
+import hashlib
 import math
 import unittest
 
@@ -7,6 +8,26 @@ from backend.inspection import returned_refs
 
 
 class DocumentResultTests(unittest.TestCase):
+    def test_bounding_box_page_binds_explicit_rows_to_requested_order(self):
+        refs = [{"document_id": "a", "entity_token": token} for token in ("first", "second")]
+        args = {"target_document_id": "a", "refs": refs, "offset": 0}
+        self.assertEqual(validate_call("get_bounding_boxes", args, {"a": "Assembly"},
+                                       {("a", "first"), ("a", "second")}, {}), "a")
+        for bad in (args | {"offset": True}, args | {"refs": []}, args | {"refs": [refs[0] | {"document_id": "b"}]}):
+            with self.assertRaises(ToolError):
+                validate_call("get_bounding_boxes", bad, {"a": "Assembly"}, {("a", "first"), ("a", "second")}, {})
+        rows = [{"kind": "body", "label": token, "assembly_path": None,
+                 "ref": {"document_id": "a", "entity_token": "reissued-" + token},
+                 "bounds": {"min": [0, 0, 0], "max": [2, 3, 4]}, "error": None,
+                 "requested_token_hash": hashlib.sha256(token.encode()).hexdigest()}
+                for token in ("first", "second")]
+        result = {"document_id": "a", "document_name": "Assembly", "coordinate_frame": "design_root",
+                  "unit": "mm", "scope": "targets", "items": rows, "next_offset": None}
+        self.assertTrue(valid_result("get_bounding_boxes", result, "a", args))
+        self.assertFalse(valid_result("get_bounding_boxes", result | {"items": rows[::-1]}, "a", args))
+        self.assertFalse(valid_result("get_bounding_boxes", result | {"items": rows[:1]}, "a", args))
+        self.assertTrue(valid_result("get_bounding_boxes", result | {"items": rows[:1], "next_offset": 1}, "a", args))
+
     def test_assembly_checks_and_targeted_interference_validate_arguments(self):
         own = {"document_id": "a", "entity_token": "body"}
         foreign = {"document_id": "b", "entity_token": "body"}

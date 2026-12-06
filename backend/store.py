@@ -495,6 +495,12 @@ class RunStore:
                     selection.pop("document_id")
                     for item in selection["items"]:
                         item.pop("ref")
+                if record["name"] == "get_bounding_boxes":
+                    record["arguments"] = {}
+                    if record["result"] is not None:
+                        record["result"].pop("document_id")
+                        for item in record["result"]["items"]:
+                            item.pop("ref")
                 if record["name"] == "replace_component":
                     record["arguments"] = {}
                 if record["name"] in ("search_designs", "list_folder"):

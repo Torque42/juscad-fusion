@@ -22,7 +22,7 @@ def reply(answer):
 
 @app.post("/v1/responses")
 async def respond(body: dict, request: Request):
-    assert {t["name"] for t in body["tools"]} == {"list_timeline", "select_entities", "replace_component", "set_component_suppression", "list_folder", "search_designs", "set_joint_limits", "check_motion", "list_joints", "check_target_interference", "check_assembly", "read_chat_turn", "list_open_documents", "get_active_document_name", "get_design_summary", "get_selection", "inspect_entity", "measure_distance", "get_physical_properties", "list_parameters", "get_fusion_expression_reference", "set_parameter", "save_design"}
+    assert {t["name"] for t in body["tools"]} == {"list_timeline", "select_entities", "replace_component", "set_component_suppression", "list_folder", "search_designs", "set_joint_limits", "check_motion", "list_joints", "check_target_interference", "check_assembly", "read_chat_turn", "list_open_documents", "get_active_document_name", "get_design_summary", "get_selection", "inspect_entity", "measure_distance", "get_bounding_boxes", "get_physical_properties", "list_parameters", "get_fusion_expression_reference", "set_parameter", "save_design"}
     inputs = body["input"]
     prompt = next(item["content"] for item in reversed(inputs) if item.get("role") == "user")
     last = inputs[-1]
@@ -36,6 +36,13 @@ async def respond(body: dict, request: Request):
                 output = reply(result["execution"] + ": " + result["error"])
         elif inputs[-2]["name"] == "read_chat_turn":
             output = reply(json.loads(result["text"])["prompt"])
+        elif inputs[-2]["name"] == "get_bounding_boxes":
+            if result["scope"] == "visible_bodies":
+                output = call("get_bounding_boxes", target_document_id=result["document_id"],
+                              refs=[result["items"][0]["ref"]], offset=0)
+            else:
+                assert all("requested_token_hash" not in row for row in result["items"])
+                output = reply(f"Maximum X is {result['items'][0]['bounds']['max'][0]} mm.")
         elif inputs[-2]["name"] == "list_open_documents":
             if prompt.startswith(("summarize design ", "save design ")):
                 verb, _, name = prompt.split(" ", 2)
@@ -243,6 +250,9 @@ async def respond(body: dict, request: Request):
                "status": "completed", "output": reply("Recovered."), "fixture_received_sha256": received}
         return Response(json.dumps(obj, indent=3) + "\n", media_type="application/json",
                         headers={"x-request-id": "req-second"})
+    elif prompt == "measure the first visible body":
+        start = json.loads(inputs[-2]["content"])
+        output = call("get_bounding_boxes", target_document_id=start["starting_document_id"], refs=None, offset=0)
     elif prompt == "provider failure":
         raise HTTPException(403, "fixture provider rejection " + request.headers["authorization"].removeprefix("Bearer "))
     else:

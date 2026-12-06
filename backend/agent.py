@@ -13,6 +13,7 @@ from starlette.websockets import WebSocketDisconnect
 from .diagnostics import event, model_evidence
 from .component_suppression import valid_suppression
 from .assembly_checks import CHECKS, valid_assembly_result
+from .bounding_boxes import MAX_OFFSET as MAX_BOX_OFFSET, valid_bounding_boxes
 from .design_summary import valid_summary
 from .files import CataloguePage, Replacement
 from .distance import DistanceResult
@@ -104,6 +105,11 @@ TOOL_DESCRIPTIONS = {
                        "Start at offset 0. Pass next_offset to read more if needed. Null next_offset ends the list.",
     "measure_distance": "Measure Fusion minimum distance between two exact entity refs from the same open design. "
                         "Returns the design length unit and available closest points in design-root coordinates.",
+    "get_bounding_boxes": "Read axis-aligned XYZ bounds in mm in the root coordinates of an open Fusion design. "
+                          "Use refs=null to page through visible solid and surface B-Rep bodies. Otherwise give exact "
+                          "current-turn body or occurrence refs in order, including hidden entities if requested. "
+                          "An occurrence covers its B-Rep bodies and descendants. Start offset at 0 and follow "
+                          "next_offset with the same refs. Bounds enclose geometry and cannot prove contact.",
     "get_physical_properties": "Measure mass, volume and center of mass of a whole open design (target with document_id) "
                                "or one occurrence and its descendants (target with an exact current-turn occurrence "
                                "ref). Includes every placement, including hidden ones. Returns kg, mm³ and design-root "
@@ -172,6 +178,9 @@ PARAMETERS = {
     "list_parameters": {"target_document_id": {"type": "string"}, "offset": {"type": "integer", "minimum": 0}},
     "get_design_summary": {key: {"type": ["string", "null"]} for key in ("target_document_id", "file_id")},
     "get_physical_properties": {"target": {"anyOf": [DOCUMENT_TARGET_SCHEMA, REF_SCHEMA]}},
+    "get_bounding_boxes": {"target_document_id": {"type": "string"},
+                           "refs": {"type": ["array", "null"], "minItems": 1, "items": REF_SCHEMA},
+                           "offset": {"type": "integer", "minimum": 0, "maximum": MAX_BOX_OFFSET}},
     **{tool: {key: REF_SCHEMA for key in keys} for tool, keys in REF_KEYS.items()},
     "inspect_entity": {"ref": {"anyOf": [REF_SCHEMA, FILE_REF_SCHEMA]}},
 }
@@ -187,6 +196,8 @@ EXPRESSION_REFERENCE = (BACKEND_DIR / "references" / "fusion_design_expressions.
 
 
 def valid_result(tool, result, target=None, args=None, *, file_id=None):
+    if tool == "get_bounding_boxes":
+        return valid_bounding_boxes(result, target, args)
     if tool == "save_design":
         if (not isinstance(result, dict) or result.get("document_id") != target
                 or target is None or not isinstance(result.get("document_name"), str)):
@@ -412,13 +423,18 @@ def validate_call(name, args, documents, refs, parameters, joints=None, versions
         checks = args["checks"]
         if checks is not None and not (isinstance(checks, list) and checks and all(check in CHECKS for check in checks)):
             reject("Use null for all assembly checks or a nonempty list of supported checks.")
-    if name in ("check_target_interference", "select_entities"):
-        key = "refs" if name == "select_entities" else "targets"
+    if name in ("check_target_interference", "select_entities", "get_bounding_boxes"):
+        key = "targets" if name == "check_target_interference" else "refs"
+        if name == "get_bounding_boxes":
+            if type(args["offset"]) is not int or not 0 <= args["offset"] <= MAX_BOX_OFFSET:
+                reject("Use a nonnegative page offset within the supported range.")
+            if args[key] is None:
+                return target
         if name == "select_entities" and type(args.get("append", False)) is not bool:
             reject("append must be true or false.")
         if not isinstance(args[key], list):
             reject(f"{key} must be an array of current-turn entity references.")
-        if name == "check_target_interference" and not args[key]:
+        if name != "select_entities" and not args[key]:
             reject("Provide at least one exact target reference.")
         for ref in args[key]:
             if (not isinstance(ref, dict) or set(ref) != set(REF_PROPERTIES)
@@ -499,6 +515,11 @@ async def execute(store, session, run, name, args, target_name=None, assistant_t
         target = args["occurrence_ref"]["document_id"]
         arguments = {"entity_token": args["occurrence_ref"]["entity_token"],
                      "replacement_version_id": args["replacement_version_id"]}
+    elif name == "get_bounding_boxes":
+        target = args["target_document_id"]
+        references = args["refs"]
+        arguments = {"tokens": None if references is None else [ref["entity_token"] for ref in references],
+                     "offset": args["offset"]}
     elif name in ("check_target_interference", "select_entities"):
         key = "refs" if name == "select_entities" else "targets"
         target = args["target_document_id"]
@@ -646,6 +667,9 @@ async def execute(store, session, run, name, args, target_name=None, assistant_t
                             raise ToolError(reason, outcome, result)
                         await store.finish_edit(run, call, result, answer, error)
                         return None
+                    if name == "get_bounding_boxes":
+                        for row in result["items"]:
+                            row.pop("requested_token_hash", None)
                     await store.call_state(call, "completed", result=result)
                     return result
                 event("tool.invalid_result", run_id=run, tool_call_id=call, tool=name,

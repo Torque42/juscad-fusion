@@ -1264,6 +1264,29 @@ class RunTests(BackendServerCase):
             "SELECT arguments FROM tool_calls WHERE tool_call_id=$1", call["tool_call_id"])
         self.assertEqual(stored, {"first": refs[0], "second": refs[1]})
 
+    async def test_bounding_boxes_reuse_scoped_refs_and_keep_tokens_out_of_pilot(self):
+        ws, _, adapter = await self.connect_design()
+        _, first = await self.submit(adapter, "measure the first visible body")
+        run = first["run_id"]
+        command = json.loads(await asyncio.wait_for(ws.recv(), 5))
+        self.assertEqual((command["tool"], command["target_document_id"], command["arguments"]),
+                         ("get_bounding_boxes", "a", {"tokens": None, "offset": 0}))
+        ref = {"document_id": "a", "entity_token": "private-bound-token"}
+        result = {"document_id": "a", "document_name": "Assembly", "coordinate_frame": "design_root",
+                  "unit": "mm", "scope": "visible_bodies", "next_offset": None,
+                  "items": [{"kind": "body", "label": "Pin", "assembly_path": "Pin:1", "ref": ref,
+                             "bounds": {"min": [0, 1, 2], "max": [9, 8, 7]}, "error": None}]}
+        await self.send(ws, "tool_result", run_id=run, tool_call_id=command["tool_call_id"], result=result)
+        command = json.loads(await asyncio.wait_for(ws.recv(), 5))
+        self.assertEqual(command["arguments"], {"tokens": ["private-bound-token"], "offset": 0})
+        targeted_item = result["items"][0] | {"requested_token_hash": hashlib.sha256(b"private-bound-token").hexdigest()}
+        await self.send(ws, "tool_result", run_id=run, tool_call_id=command["tool_call_id"],
+                        result={**result, "scope": "targets", "items": [targeted_item]})
+        record = await self.state(run, "completed")
+        self.assertEqual(record["answer"], "Maximum X is 9 mm.")
+        self.assertNotIn("private-bound-token", json.dumps(record))
+        self.assertEqual(record["tool_calls"][0]["result"]["items"][0]["bounds"]["max"], [9, 8, 7])
+
     async def test_physical_properties_routes_named_design_and_selected_occurrence_in_background(self):
         ws, _, adapter = await self.connect_design()
         path = "Frame:2+Bracket:1"

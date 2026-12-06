@@ -67,6 +67,8 @@ def returned_refs(tool, result):
         yield from (joint.get("ref") for joint in result["joints"])
     elif tool in ("get_selection", "select_entities"):
         yield from (item["ref"] for item in result["items"])
+    elif tool == "get_bounding_boxes":
+        yield from (item["ref"] for item in result["items"] if item["error"] is None)
     elif tool in ("get_design_summary", "check_duplicate_placements"):
         yield from (p["ref"] for group in result["groups"] for p in group["placements"])
         if tool == "get_design_summary":

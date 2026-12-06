@@ -18,6 +18,7 @@ from .component_suppression import SuppressionRolledBack, SuppressionUnverified,
 from .files import catalogue
 from .replacement import replace_component
 from .design_summary import design_summary
+from .bounding_boxes import get_bounding_boxes
 from .distance import measure_distance
 from .assembly_checks import check_assembly
 from .interference import check_target_interference
@@ -274,6 +275,8 @@ class FusionAdapter:
             return inspect(self.target_document(target))
         if tool == "get_physical_properties":
             return get_physical_properties(self.target_document(target), arguments.get("entity_token"))
+        if tool == "get_bounding_boxes":
+            return get_bounding_boxes(self.target_document(target), target, arguments["tokens"], arguments["offset"])
         if tool in ("measure_distance", "list_parameters", "list_joints", "list_timeline",
                     "check_assembly", "check_target_interference"):
             doc = self.target_document(target)
