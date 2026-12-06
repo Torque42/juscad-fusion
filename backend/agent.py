@@ -13,7 +13,7 @@ from starlette.websockets import WebSocketDisconnect
 from .diagnostics import event, model_evidence
 from .component_suppression import valid_suppression
 from .assembly_checks import CHECKS, valid_assembly_result
-from .body_faces import valid_face_page
+from .body_topology import BODY_TOPOLOGY_PAGES, valid_topology_page
 from .bounding_boxes import MAX_OFFSET as MAX_BOX_OFFSET, valid_bounding_boxes
 from .design_summary import valid_summary
 from .files import CataloguePage, Replacement
@@ -120,6 +120,11 @@ TOOL_DESCRIPTIONS = {
                        "centroids in root-assembly mm. Null means a field or exact face reference is unavailable. "
                        "Start offset at 0 and follow next_offset with the same body. Use returned face refs for "
                        "inspection, distance measurement or highlighting.",
+    "list_body_edges": "List the edges of one B-Rep body in an open Fusion design. Use its exact current-turn "
+                       "body_ref, including the intended placement. Returns curve types, lengths, endpoints, "
+                       "and circle or arc centers and radii where available. Units are mm in the design-root "
+                       "frame. Endpoints may coincide on a closed edge. Start offset at 0 and follow next_offset "
+                       "with the same body. Use returned edge refs for inspection, distance measurement or highlighting.",
     "get_physical_properties": "Measure mass, volume and center of mass of a whole open design (target with document_id) "
                                "or one occurrence and its descendants (target with an exact current-turn occurrence "
                                "ref). Includes every placement, including hidden ones. Returns kg, mm³ and design-root "
@@ -154,7 +159,8 @@ DOCUMENT_TARGET_SCHEMA = {"type": "object", "properties": {"document_id": REF_PR
 FILE_REF_PROPERTIES = {"file_id": {"type": "string"}, "entity_token": {"type": "string"}}
 FILE_REF_SCHEMA = {"type": "object", "properties": FILE_REF_PROPERTIES,
                    "required": list(FILE_REF_PROPERTIES), "additionalProperties": False}
-REF_KEYS = {"inspect_entity": ("ref",), "measure_distance": ("first", "second"), "list_body_faces": ("body_ref",)}
+REF_KEYS = {"inspect_entity": ("ref",), "measure_distance": ("first", "second"),
+            **dict.fromkeys(BODY_TOPOLOGY_PAGES, ("body_ref",))}
 LIMIT_ACTION = {"anyOf": [{"type": "number"}, {"type": "string", "enum": ["keep", "remove"]}]}
 CATALOGUE_SCOPE = {"target_document_id": {"type": ["string", "null"]},
                    "project": {"type": ["string", "null"]}, "offset": {"type": "integer", "minimum": 0}}
@@ -192,7 +198,8 @@ PARAMETERS = {
                            "refs": {"type": ["array", "null"], "minItems": 1, "items": REF_SCHEMA},
                            "offset": {"type": "integer", "minimum": 0, "maximum": MAX_BOX_OFFSET}},
     **{tool: {key: REF_SCHEMA for key in keys} for tool, keys in REF_KEYS.items()},
-    "list_body_faces": {"body_ref": REF_SCHEMA, "offset": {"type": "integer", "minimum": 0, "maximum": MAX_BOX_OFFSET}},
+    **{tool: {"body_ref": REF_SCHEMA, "offset": {"type": "integer", "minimum": 0, "maximum": MAX_BOX_OFFSET}}
+       for tool in BODY_TOPOLOGY_PAGES},
     "inspect_entity": {"ref": {"anyOf": [REF_SCHEMA, FILE_REF_SCHEMA]}},
 }
 TOOLS = [
@@ -209,8 +216,8 @@ EXPRESSION_REFERENCE = (BACKEND_DIR / "references" / "fusion_design_expressions.
 def valid_result(tool, result, target=None, args=None, *, file_id=None):
     if tool == "get_bounding_boxes":
         return valid_bounding_boxes(result, target, args)
-    if tool == "list_body_faces":
-        return valid_face_page(result, target, args)
+    if tool in BODY_TOPOLOGY_PAGES:
+        return valid_topology_page(tool, result, target, args)
     if tool == "save_design":
         if (not isinstance(result, dict) or result.get("document_id") != target
                 or target is None or not isinstance(result.get("document_name"), str)):
@@ -396,7 +403,7 @@ def validate_call(name, args, documents, refs, parameters, joints=None, versions
         reject("Use timeline filter all or issues.")
     if name in (*CATALOGUE, "list_parameters", "list_joints", "list_timeline") and (type(args["offset"]) is not int or args["offset"] < 0):
         reject("Page offset must be a nonnegative integer.")
-    if name == "list_body_faces" and (type(args["offset"]) is not int or not 0 <= args["offset"] <= MAX_BOX_OFFSET):
+    if name in BODY_TOPOLOGY_PAGES and (type(args["offset"]) is not int or not 0 <= args["offset"] <= MAX_BOX_OFFSET):
         reject("Use a nonnegative page offset within the supported range.")
     if name in CATALOGUE:
         for key in ("project", "folder_id", "query"):
@@ -535,7 +542,7 @@ async def execute(store, session, run, name, args, target_name=None, assistant_t
         references = args["refs"]
         arguments = {"tokens": None if references is None else [ref["entity_token"] for ref in references],
                      "offset": args["offset"]}
-    elif name == "list_body_faces":
+    elif name in BODY_TOPOLOGY_PAGES:
         target = args["body_ref"]["document_id"]
         arguments = {"entity_token": args["body_ref"]["entity_token"], "offset": args["offset"]}
     elif name in ("check_target_interference", "select_entities"):

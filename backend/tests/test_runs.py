@@ -1307,8 +1307,17 @@ class RunTests(BackendServerCase):
         self.assertEqual(record["tool_calls"][0]["result"]["items"][0]["bounds"]["max"], [9, 8, 7])
 
     async def test_body_face_pages_feed_exact_selection_and_hide_refs_from_pilot(self):
+        await self.check_body_page_selection("list_body_faces", "highlight a cylindrical face on the selected body",
+            "surface_type", ("Plane", "Cylinder"), {"area_mm2": 25, "centroid_mm": [0, 0, 10]}, "BRepFace")
+
+    async def test_body_edge_pages_feed_exact_selection_and_hide_refs_from_pilot(self):
+        await self.check_body_page_selection("list_body_edges", "highlight a circular edge on the selected body",
+            "curve_type", ("Line3D", "Circle3D"),
+            {"length_mm": 25, "start_mm": [1, 0, 10], "end_mm": [1, 0, 10]}, "BRepEdge")
+
+    async def check_body_page_selection(self, tool, prompt, type_field, kinds, geometry, selection_type):
         ws, _, adapter = await self.connect_design()
-        _, turn = await self.submit(adapter, "highlight a cylindrical face on the selected body")
+        _, turn = await self.submit(adapter, prompt)
         run = turn["run_id"]
         body = {"document_id": "a", "entity_token": "private-body-token"}
         selection = {"document_id": "a", "document_name": "Assembly", "total": 1, "omitted": 0,
@@ -1316,23 +1325,26 @@ class RunTests(BackendServerCase):
         command = json.loads(await asyncio.wait_for(ws.recv(), 5))
         self.assertEqual(command["tool"], "get_selection")
         await self.send(ws, "tool_result", run_id=run, tool_call_id=command["tool_call_id"], result=selection)
-        face = {"document_id": "a", "entity_token": "private-cylinder-token"}
-        for offset, kind, ref, next_offset in ((0, "Plane", None, 1), (1, "Cylinder", face, None)):
+        entity = {"document_id": "a", "entity_token": "private-geometry-token"}
+        for offset, (kind, ref, next_offset) in enumerate(((kinds[0], None, 1), (kinds[1], entity, None))):
             command = json.loads(await asyncio.wait_for(ws.recv(), 5))
             self.assertEqual((command["tool"], command["target_document_id"], command["arguments"]),
-                             ("list_body_faces", "a", {"entity_token": body["entity_token"], "offset": offset}))
+                             (tool, "a", {"entity_token": body["entity_token"], "offset": offset}))
+            item = {"ref": ref, type_field: kind, **geometry}
+            if tool == "list_body_edges":
+                item.update(center_mm=[0, 0, 10] if ref else None, radius_mm=1 if ref else None)
             page = {"document_id": "a", "coordinate_frame": "design_root", "total": 2, "next_offset": next_offset,
-                    "items": [{"ref": ref, "surface_type": kind, "area_mm2": 25, "centroid_mm": [0, 0, 10]}]}
+                    "items": [item]}
             await self.send(ws, "tool_result", run_id=run, tool_call_id=command["tool_call_id"], result=page)
         command = json.loads(await asyncio.wait_for(ws.recv(), 5))
         self.assertEqual((command["tool"], command["target_document_id"], command["arguments"]),
-                         ("select_entities", "a", {"tokens": [face["entity_token"]]}))
-        selection["items"] = [{"label": "Cylinder", "type": "BRepFace", "ref": face}]
+                         ("select_entities", "a", {"tokens": [entity["entity_token"]]}))
+        selection["items"] = [{"label": kinds[1], "type": selection_type, "ref": entity}]
         await self.send(ws, "tool_result", run_id=run, tool_call_id=command["tool_call_id"],
                         result=selection | {"status": "applied"})
         trace = await self.state(run, "completed")
         self.assertEqual(trace["answer"], "1 selected.")
-        self.assertEqual(trace["tool_calls"][2]["result"]["items"][0]["surface_type"], "Cylinder")
+        self.assertEqual(trace["tool_calls"][2]["result"]["items"][0][type_field], kinds[1])
         self.assertNotIn("private-", json.dumps(trace))
 
     async def test_physical_properties_routes_named_design_and_selected_occurrence_in_background(self):

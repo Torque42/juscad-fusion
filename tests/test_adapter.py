@@ -75,16 +75,19 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
         await self.call("p", tool=tool, target_document_id="a", arguments={"offset": 100})
         self.assertEqual(await self.dispatched_call(tool, "a", {"offset": 100}), "p")
 
-    async def test_face_page_requires_body_token_offset_and_target(self):
-        tool = "list_body_faces"
+    async def test_topology_pages_require_body_token_offset_and_target(self):
         args = {"entity_token": "body", "offset": 0}
-        for invalid in ({}, args | {"offset": True}, args | {"offset": 2**53}, args | {"entity_token": " "}):
-            reply = await self.call("faces", tool=tool, target_document_id="a", arguments=invalid)
-            self.assertEqual(reply["code"], "invalid_arguments")
-        self.assertEqual((await self.call("faces", tool=tool, arguments=args))["code"], "invalid_arguments")
-        reply = await self.call("faces", tool=tool, target_document_id="a", arguments=args)
-        self.assertEqual(reply["type"], "tool_received")
-        self.assertEqual(await self.dispatched_call(tool, "a", args), "faces")
+        for tool in ("list_body_faces", "list_body_edges"):
+            with self.subTest(tool=tool):
+                for invalid in ({}, args | {"offset": True}, args | {"offset": 2**53}, args | {"entity_token": " "}):
+                    reply = await self.call(tool, tool=tool, target_document_id="a", arguments=invalid)
+                    self.assertEqual(reply["code"], "invalid_arguments")
+                self.assertEqual((await self.call(tool, tool=tool, arguments=args))["code"], "invalid_arguments")
+                reply = await self.call(tool, tool=tool, target_document_id="a", arguments=args)
+                self.assertEqual(reply["type"], "tool_received")
+                self.assertEqual(await self.dispatched_call(tool, "a", args), tool)
+                self.adapter.finished(tool, {"result": {}})
+                self.assertEqual((await self.read())["type"], "tool_result")
 
     async def test_timeline_page_validates_filter_offset_and_target(self):
         tool = "list_timeline"

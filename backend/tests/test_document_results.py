@@ -69,6 +69,25 @@ class DocumentResultTests(unittest.TestCase):
         self.assertTrue(valid_result("list_body_faces", result | {"items": [], "next_offset": None},
                                      "a", args | {"offset": 3}))
 
+    def test_edge_list_validates_circular_measurements_and_only_accepts_current_scope(self):
+        tool = "list_body_edges"
+        body = {"document_id": "a", "entity_token": "body"}
+        edge = {"document_id": "a", "entity_token": "rim"}
+        args = {"body_ref": body, "offset": 1}
+        self.assertEqual(validate_call(tool, args, {"a": "Assembly"}, {("a", "body")}, {}), "a")
+        with self.assertRaises(ToolError):
+            validate_call(tool, args | {"body_ref": {"file_id": "a", "entity_token": "body"}}, {}, set(), {})
+        row = {"ref": edge, "curve_type": "Circle3D", "length_mm": 6.28, "start_mm": [0, 1, 2],
+               "end_mm": [0, 1, 2], "center_mm": [0, 0, 2], "radius_mm": 1}
+        result = {"document_id": "a", "coordinate_frame": "design_root", "total": 2,
+                  "items": [row], "next_offset": None}
+        self.assertTrue(valid_result(tool, result, "a", args))
+        self.assertEqual(list(returned_refs(tool, result)), [edge])
+        for invalid in ({"curve_type": "Line3D"}, {"radius_mm": -1}, {"length_mm": -1},
+                        {"start_mm": [1, 2]}, {"ref": edge | {"document_id": "b"}}):
+            self.assertFalse(valid_result(tool, result | {"items": [row | invalid]}, "a", args))
+        self.assertFalse(valid_result(tool, result | {"next_offset": 2}, "a", args))
+
     def test_assembly_checks_and_targeted_interference_validate_arguments(self):
         own = {"document_id": "a", "entity_token": "body"}
         foreign = {"document_id": "b", "entity_token": "body"}
