@@ -17,6 +17,12 @@ class UnreadableEndpoint(Obj):
         raise RuntimeError("Fusion could not read the second endpoint")
 
 
+class UnreadableConstraintGeometry(Obj):
+    @property
+    def entityOne(self):
+        raise RuntimeError("Fusion could not read the first constraint endpoint")
+
+
 class OnlySuppression(Obj):
     @property
     def healthState(self):
@@ -249,12 +255,105 @@ class AssemblyChecksTests(unittest.TestCase):
                 self.assertFalse(report["complete"])
                 self.assertEqual(report["anchored_occurrences"], 0)
                 self.assertEqual(report["uncertain_occurrences"], 2)
-                self.assertEqual(report["issues"], [{"reason": "rigid_group_unavailable", "path": None}])
+                self.assertEqual(len(report["issues"]), 1)
+                issue = report["issues"][0]
+                self.assertEqual((issue["reason"], issue["path"], issue["relationship_type"]),
+                                 ("rigid_group_unavailable", None, "rigid_group"))
         self.root.allRigidGroups = [Obj(**(active_group | {"isSuppressed": True}))]
         report = self.check(["unanchored_groups"])["unanchored_groups"]
         self.assertTrue(report["complete"])
         self.assertEqual(report["anchored_occurrences"], 0)
         self.assertEqual(report["total_findings"], 2)
+
+    def test_grounding_keeps_named_relationships_and_independently_readable_endpoints(self):
+        frame = self.placement("Frame:1", pinned=True)
+        rail = self.placement("Rail:1")
+        loose = self.placement("Loose:1")
+        self.grounding_report(frame, rail, loose)
+        self.root.allJoints = [UnreadableEndpoint(name="Guide Axis", isValid=True, isSuppressed=False,
+                                                 assemblyContext=None, healthState=0, occurrenceOne=rail)]
+        self.root.allRigidGroups = [Obj(name="Damaged Group", isValid=True, isSuppressed=False,
+                                       timelineObject=Obj(healthState=0), assemblyContext=None,
+                                       occurrences=[None, frame, loose], parentComponent=Obj())]
+        self.root.allTangentRelationships = [
+            Obj(name="Cam Follower", isValid=True, isSuppressed=False, assemblyContext=None, occurrenceTwo=loose)]
+        self.root.allAssemblyConstraints = [
+            Obj(name="Guide Alignment", isValid=True, isSuppressed=False, assemblyContext=None,
+                definition=UnreadableConstraintGeometry(entityTwo=Obj(isValid=True, assemblyContext=rail)))]
+        report = self.check(["unanchored_groups"])["unanchored_groups"]
+        self.assertFalse(report["complete"])
+        self.assertEqual(report["anchored_occurrences"], 1)
+        self.assertEqual(report["uncertain_occurrences"], 2)
+        self.assertEqual(report["findings"], [])
+        self.assertEqual(report["issues"], [
+            {"reason": "joint_endpoints_unavailable", "path": None, "relationship_type": "standard_joint",
+             "relationship_name": "Guide Axis", "known_placement_paths": ["Rail:1"]},
+            {"reason": "rigid_group_unavailable", "path": None, "relationship_type": "rigid_group",
+             "relationship_name": "Damaged Group", "known_placement_paths": ["Frame:1", "Loose:1"]},
+            {"reason": "unsupported_constraints", "path": None, "relationship_type": "assembly_constraint",
+             "relationship_name": "Guide Alignment", "known_placement_paths": ["Rail:1"]},
+            {"reason": "unsupported_constraints", "path": None, "relationship_type": "tangent_relationship",
+             "relationship_name": "Cam Follower", "known_placement_paths": ["Loose:1"]},
+        ])
+
+    def test_grounding_keeps_issue_identity_when_path_details_exceed_the_reply_limit(self):
+        placements = [self.placement(f"{'齒輪' * 400}:{i:03}") for i in range(40)]
+        self.grounding_report(*placements)
+        self.root.allRigidGroups = [Obj(name="Large Group", isValid=True, isSuppressed=False,
+                                       timelineObject=Obj(healthState=1), assemblyContext=None,
+                                       occurrences=placements)]
+        result = assembly_checks.check_assembly(self.doc, "a", ["unanchored_groups"])
+        report = result["checks"]["unanchored_groups"]
+        self.assertLessEqual(json_size(result), MAX_BYTES)
+        self.assertEqual(report["uncertain_occurrences"], 40)
+        self.assertEqual(report["omitted_issues"], 0)
+        self.assertEqual(report["issues"], [
+            {"reason": "rigid_group_connectivity_unverified", "path": placements[0].fullPathName,
+             "relationship_type": "rigid_group", "relationship_name": "Large Group"}])
+
+    def test_grounding_keeps_readable_rigid_members_when_group_metadata_fails(self):
+        class UnreadableGroupOwner(Obj):
+            @property
+            def parentComponent(self):
+                raise RuntimeError("Fusion could not read the group owner")
+
+        class UnreadableSuppression(Obj):
+            @property
+            def isSuppressed(self):
+                raise RuntimeError("Fusion could not read group suppression")
+
+        first = self.placement("Child A:1")
+        second = self.placement("Child B:1")
+        self.grounding_report(first, second)
+        fields = {"name": "Partial group", "isValid": True, "assemblyContext": None,
+                  "timelineObject": Obj(healthState=0)}
+        for group in (UnreadableGroupOwner(**fields, isSuppressed=False, occurrences=[None, first, second]),
+                      UnreadableSuppression(**fields, occurrences=[first, second])):
+            self.root.allRigidGroups = [group]
+            report = self.check(["unanchored_groups"])["unanchored_groups"]
+            self.assertFalse(report["complete"])
+            self.assertEqual(report["uncertain_occurrences"], 2)
+            self.assertEqual(report["issues"], [
+                {"reason": "rigid_group_unavailable", "path": None, "relationship_type": "rigid_group",
+                 "relationship_name": "Partial group", "known_placement_paths": ["Child A:1", "Child B:1"]}])
+
+    def test_grounding_issue_budget_preserves_short_details_independently(self):
+        huge = "長" * MAX_BYTES
+        for path, name, expected in (
+            ("Rail:1", huge, {"path": "Rail:1", "known_placement_paths": ["Rail:1"]}),
+            (huge, "Rail joint", {"path": None, "relationship_name": "Rail joint"}),
+        ):
+            with self.subTest(path_bytes=len(path)):
+                rail = self.placement(path)
+                self.grounding_report(rail)
+                self.root.allJoints = [Obj(name=name, isValid=True, isSuppressed=False, assemblyContext=None,
+                                           healthState=1, occurrenceOne=rail, occurrenceTwo=rail)]
+                result = assembly_checks.check_assembly(self.doc, "a", ["unanchored_groups"])
+                self.assertLessEqual(json_size(result), MAX_BYTES)
+                report = result["checks"]["unanchored_groups"]
+                self.assertEqual(report["omitted_issues"], 0)
+                self.assertEqual(report["issues"], [
+                    {"reason": "joint_connectivity_unverified", "relationship_type": "standard_joint", **expected}])
 
     def test_grounding_marks_only_groups_with_unverified_edges_uncertain(self):
         frame = self.placement("Frame:1", pinned=True)
@@ -287,7 +386,8 @@ class AssemblyChecksTests(unittest.TestCase):
         self.assertEqual(report["anchored_occurrences"], 1)
         self.assertEqual(report["uncertain_occurrences"], 1)
         self.assertEqual(report["findings"], [])
-        self.assertEqual(report["issues"], [{"path": None, "reason": "unsupported_constraints"}])
+        self.assertEqual(report["issues"], [{"path": None, "reason": "unsupported_constraints",
+                                            "relationship_type": "assembly_constraint_set"}])
         self.root.allAssemblyConstraintSets = [Obj(isSuppressed=True)]
         self.assertTrue(self.check(["unanchored_groups"])["unanchored_groups"]["complete"])
 
@@ -326,7 +426,8 @@ class AssemblyChecksTests(unittest.TestCase):
         self.root.allAssemblyConstraintSets = [group]
         orphan = constraint(other)
         first_plane = orphan.definition.entityOne
-        orphan.definition = Obj(componentOneGeometry=Obj(planeOne=first_plane, planeTwo=first_plane),
+        orphan.definition = Obj(entityOne=None, entityTwo=orphan.definition.entityTwo,
+                                componentOneGeometry=Obj(planeOne=first_plane, planeTwo=first_plane),
                                 componentTwoGeometry=orphan.definition.entityTwo)
         member.parentAssemblyConstraintSet = group
         orphan.parentAssemblyConstraintSet = Obj(isValid=True, name="Unlisted")

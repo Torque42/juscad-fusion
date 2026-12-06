@@ -1,6 +1,6 @@
 """Validate independent, bounded assembly-check results from Fusion."""
 
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import Field, model_validator
 
@@ -132,6 +132,20 @@ class GroundingIssue(ToolResultField):
                     "linked_pin_scope_unverified", "joint_unavailable", "joint_endpoints_unavailable",
                     "joint_connectivity_unverified", "rigid_group_unavailable", "rigid_group_connectivity_unverified",
                     "constraint_inventory_unavailable", "unsupported_constraints"]
+    relationship_type: Literal["standard_joint", "as_built_joint", "rigid_group", "assembly_constraint",
+                               "assembly_constraint_set", "tangent_relationship"] | None = None
+    relationship_name: str | None = Field(default=None, min_length=1)
+    known_placement_paths: list[Annotated[str, Field(min_length=1)]] | None = Field(default=None, min_length=1)
+
+    @model_validator(mode="after")
+    def validate_relationship(self):
+        if self.relationship_type is None and (self.relationship_name is not None or self.known_placement_paths is not None):
+            raise ValueError("Missing relationship type")
+        if self.known_placement_paths is not None:
+            paths = set(self.known_placement_paths)
+            if len(paths) != len(self.known_placement_paths) or (self.path is not None and self.path not in paths):
+                raise ValueError("Inconsistent relationship paths")
+        return self
 
 
 class UnanchoredGroups(Report):

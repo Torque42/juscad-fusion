@@ -3,6 +3,15 @@
 from .assembly_joints import geometry_owner, joint_endpoint, joint_readings
 from .inspection import READ_ERRORS, exact_entity_ref
 from .joints import placed_endpoint, read
+from .selection import optional_text
+
+
+UNKNOWN_NODE = object()
+RELATIONSHIP_TYPES = {
+    "allAssemblyConstraintSets": "assembly_constraint_set",
+    "allAssemblyConstraints": "assembly_constraint",
+    "allTangentRelationships": "tangent_relationship",
+}
 
 
 def occurrence_path(occurrence):
@@ -25,12 +34,31 @@ class GroundingGraph:
         self.uncertain_edges = []
         self.global_uncertainty = False
 
-    def issue(self, reason, *, path=None, nodes=None):
-        self.issues.append({"reason": reason, "path": path})
+    def issue(self, reason, *, path=None, nodes=None, **details):
+        self.issues.append({"reason": reason, "path": path, **details})
         if nodes is None:
             self.global_uncertainty = True
         else:
             self.uncertain_edges.append(nodes)
+
+    def relationship_issue(self, reason, kind, relationship, nodes=()):
+        paths = list(dict.fromkeys(node for node in nodes if isinstance(node, str)))
+        verified_scope = bool(nodes) and UNKNOWN_NODE not in nodes
+        details = {"relationship_type": kind}
+        name = read(lambda: optional_text(relationship, "name"))
+        if name and name.strip():
+            details["relationship_name"] = name
+        if paths:
+            details["known_placement_paths"] = paths
+        self.issue(reason, path=paths[0] if paths and verified_scope else None,
+                   nodes=nodes if verified_scope else None, **details)
+
+    @staticmethod
+    def observe_node(get):
+        try:
+            return get()
+        except READ_ERRORS:
+            return UNKNOWN_NODE
 
     def link(self, first, second):
         self.adjacent[first].add(second)
@@ -99,8 +127,9 @@ class GroundingGraph:
 
     def read_joints(self, state):
         for source, _, joint in joint_readings(self.root):
+            kind = f"{source}_joint"
             if read(lambda: joint.isValid) is not True:
-                self.issue("joint_unavailable")
+                self.relationship_issue("joint_unavailable", kind, joint)
                 continue
             suppressed = read(lambda: joint.isSuppressed)
             if suppressed is True:
@@ -115,31 +144,34 @@ class GroundingGraph:
                 definition = joint.nativeObject if placement is not None else joint
                 ends = [joint_endpoint(definition, source, end, placement, self.root, self.design,
                                        self.document_id, placed_joint=joint, include_ref=False) for end in ("One", "Two")]
-                if any(end["state"] not in ("root", "occurrence") or end["path"] not in self.adjacent for end in ends):
-                    raise ValueError("Joint endpoint unavailable")
             except READ_ERRORS:
-                self.issue("joint_endpoints_unavailable")
+                self.relationship_issue("joint_endpoints_unavailable", kind, joint)
                 continue
-            nodes = [end["path"] for end in ends]
+            nodes = [end["path"] if end["state"] in ("root", "occurrence") and end["path"] in self.adjacent
+                     else UNKNOWN_NODE for end in ends]
+            if UNKNOWN_NODE in nodes:
+                self.relationship_issue("joint_endpoints_unavailable", kind, joint, nodes)
+                continue
             if suppressed is not False or health != state.HealthyFeatureHealthState:
-                self.issue("joint_connectivity_unverified", path=next((node for node in nodes if node), None), nodes=nodes)
+                self.relationship_issue("joint_connectivity_unverified", kind, joint, nodes)
                 continue
             self.link(*nodes)
 
     def read_rigid_groups(self, state):
         groups = read(lambda: tuple(self.root.allRigidGroups))
         if groups is None:
-            self.issue("rigid_group_unavailable")
+            self.relationship_issue("rigid_group_unavailable", "rigid_group", None)
             return
         for group in groups:
             try:
                 if not group.isValid:
                     raise ValueError("Invalid rigid group")
-                suppressed = group.isSuppressed
+                suppressed = self.observe_node(lambda: group.isSuppressed)
                 if suppressed is True:
                     continue
                 health = read(lambda: group.timelineObject.healthState)
-                if health in (state.SuppressedFeatureHealthState, state.RolledBackFeatureHealthState):
+                if (suppressed is not UNKNOWN_NODE
+                        and health in (state.SuppressedFeatureHealthState, state.RolledBackFeatureHealthState)):
                     continue
                 placement = group.assemblyContext
                 definition = group.nativeObject if placement is not None else group
@@ -147,18 +179,22 @@ class GroundingGraph:
                 # Fusion emits a leading null for the root selected in the Rigid Group UI.
                 root_member = (len(members) > 1 and members[0] is None and placement is None
                                and suppressed is False and health == state.HealthyFeatureHealthState
-                               and group.parentComponent == self.root)
+                               and read(lambda: group.parentComponent == self.root) is True)
                 placed_members = members[1:] if root_member else members
-                nodes = [self.placement_node(member, placement) for member in placed_members]
+                nodes = [self.observe_node(lambda: self.placement_node(member, placement))
+                         for member in placed_members]
                 if not nodes:
                     raise ValueError("Missing rigid group member")
                 if root_member:
                     nodes.insert(0, None)
             except READ_ERRORS:
-                self.issue("rigid_group_unavailable")
+                self.relationship_issue("rigid_group_unavailable", "rigid_group", group)
+                continue
+            if UNKNOWN_NODE in nodes or suppressed is UNKNOWN_NODE:
+                self.relationship_issue("rigid_group_unavailable", "rigid_group", group, [*nodes, UNKNOWN_NODE])
                 continue
             if suppressed is not False or health != state.HealthyFeatureHealthState:
-                self.issue("rigid_group_connectivity_unverified", path=nodes[0], nodes=nodes)
+                self.relationship_issue("rigid_group_connectivity_unverified", "rigid_group", group, nodes)
                 continue
             for other in nodes[1:]:
                 self.link(nodes[0], other)
@@ -166,7 +202,7 @@ class GroundingGraph:
     def check_other_relationships(self, state):
         constraints_available = False
         sets = ()
-        for attribute in ("allAssemblyConstraintSets", "allAssemblyConstraints", "allTangentRelationships"):
+        for attribute, kind in RELATIONSHIP_TYPES.items():
             try:
                 collection = getattr(self.root, attribute)
             except AttributeError:
@@ -179,7 +215,7 @@ class GroundingGraph:
                 constraints_available = True
             relationships = read(lambda: tuple(collection))
             if relationships is None:
-                self.issue("constraint_inventory_unavailable")
+                self.relationship_issue("constraint_inventory_unavailable", kind, None)
                 continue
             if attribute == "allAssemblyConstraintSets":
                 sets = relationships
@@ -191,11 +227,10 @@ class GroundingGraph:
                     continue
                 edges = read(lambda: self.other_relationship_edges(attribute, relation, state))
                 if edges is None:
-                    self.issue("unsupported_constraints")
+                    self.relationship_issue("unsupported_constraints", kind, relation)
                     continue
-                for nodes in edges:
-                    path = next((node for node in nodes if node is not None), None)
-                    self.issue("unsupported_constraints", path=path, nodes=nodes)
+                for edge_kind, edge_relationship, nodes in edges:
+                    self.relationship_issue("unsupported_constraints", edge_kind, edge_relationship, nodes)
         if not constraints_available:
             self.issue("constraint_inventory_unavailable")
 
@@ -214,15 +249,15 @@ class GroundingGraph:
         placement = relation.assemblyContext
         definition = relation.nativeObject if placement is not None else relation
         if attribute == "allTangentRelationships":
-            edges = [tuple(self.placement_node(end, placement)
-                           for end in (definition.occurrenceOne, definition.occurrenceTwo))]
-        else:
-            # Legacy constraint endpoints can require rolling back the timeline.
-            # Only use geometry the current read-only API makes available.
-            constraints = definition.assemblyConstraints if attribute == "allAssemblyConstraintSets" else (definition,)
-            edges = [self.constraint_edge(constraint.definition, placement)
-                     for constraint in constraints if not self.inactive(constraint, state)]
-        return edges
+            nodes = [self.observe_node(lambda: self.placement_node(getattr(definition, end), placement))
+                     for end in ("occurrenceOne", "occurrenceTwo")]
+            return [("tangent_relationship", relation, nodes)]
+        # Legacy constraint endpoints can require rolling back the timeline.
+        # Only use geometry the current read-only API makes available.
+        if attribute == "allAssemblyConstraints":
+            return [("assembly_constraint", relation, self.constraint_edge(read(lambda: definition.definition), placement))]
+        return [("assembly_constraint", constraint, self.constraint_edge(read(lambda: constraint.definition), placement))
+                for constraint in definition.assemblyConstraints if not self.inactive(constraint, state)]
 
     def placement_node(self, occurrence, placement):
         path = occurrence_path(placed_endpoint(occurrence, placement))
@@ -231,30 +266,43 @@ class GroundingGraph:
         return path
 
     def constraint_edge(self, definition, placement):
-        first = getattr(definition, "entityOne", None)
-        if first is not None:
-            geometry = [first, definition.entityTwo]
+        first = self.observe_node(lambda: getattr(definition, "entityOne", None))
+        if first is None:
+            nodes = self.centered_constraint_nodes(definition, placement)
+            if UNKNOWN_NODE in nodes:
+                # Keep any independently readable direct endpoint. The alternate
+                # geometry still determines whether the full scope was verified.
+                nodes.append(self.observe_node(lambda: self.geometry_node(definition.entityTwo, placement)))
         else:
-            geometry = []
-            for side in (definition.componentOneGeometry, definition.componentTwoGeometry):
-                plane_one = getattr(side, "planeOne", None)
-                geometry.extend((plane_one, side.planeTwo) if plane_one is not None else (side,))
-        reference = getattr(definition, "angleReferenceEntity", None)
+            nodes = [self.observe_node(lambda: self.geometry_node(first, placement)),
+                     self.observe_node(lambda: self.geometry_node(definition.entityTwo, placement))]
+        reference = self.observe_node(lambda: getattr(definition, "angleReferenceEntity", None))
         if reference is not None:
-            geometry.append(reference)
+            nodes.append(self.observe_node(lambda: self.geometry_node(reference, placement)))
+        return nodes
+
+    def centered_constraint_nodes(self, definition, placement):
         nodes = []
-        for entity in geometry:
-            if not entity.isValid:
-                raise ValueError("Relationship geometry unavailable")
-            occurrence = entity.assemblyContext
-            if occurrence is not None:
-                nodes.append(self.placement_node(occurrence, placement))
-                continue
-            owner = self.root if placement is None else placement.component
-            if geometry_owner(entity) != owner:
-                raise ValueError("Relationship geometry owner unavailable")
-            nodes.append(None if placement is None else self.placement_node(placement, None))
-        return tuple(nodes)
+        for end in ("componentOneGeometry", "componentTwoGeometry"):
+            side = self.observe_node(lambda: getattr(definition, end))
+            plane = self.observe_node(lambda: getattr(side, "planeOne", None))
+            if plane is None:
+                nodes.append(self.observe_node(lambda: self.geometry_node(side, placement)))
+            else:
+                nodes.append(self.observe_node(lambda: self.geometry_node(plane, placement)))
+                nodes.append(self.observe_node(lambda: self.geometry_node(side.planeTwo, placement)))
+        return nodes
+
+    def geometry_node(self, entity, placement):
+        if not entity.isValid:
+            raise ValueError("Relationship geometry unavailable")
+        occurrence = entity.assemblyContext
+        if occurrence is not None:
+            return self.placement_node(occurrence, placement)
+        owner = self.root if placement is None else placement.component
+        if geometry_owner(entity) != owner:
+            raise ValueError("Relationship geometry owner unavailable")
+        return None if placement is None else self.placement_node(placement, None)
 
     def component(self, start, visited):
         group = []

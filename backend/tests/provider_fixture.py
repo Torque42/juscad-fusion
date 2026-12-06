@@ -153,6 +153,9 @@ async def respond(body: dict, request: Request):
                 assert set(result["checks"]) == {"interference", "duplicate_placements", "joint_health",
                                                  "suppressed_joints", "unanchored_groups"}
                 assert result["checks"]["unanchored_groups"]["findings"][0]["placements"][0]["ref"]["entity_token"] == "panel-exact"
+                issue = result["checks"]["unanchored_groups"]["issues"][0]
+                assert (issue["relationship_type"], issue["relationship_name"], issue["known_placement_paths"]) == (
+                    "as_built_joint", "Foot hinge", ["Foot:1"])
                 output = reply("Five checks returned.")
             elif prompt == "check repeated joint checks":
                 assert set(result["checks"]) == {"suppressed_joints", "joint_health"}

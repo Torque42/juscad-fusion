@@ -1212,7 +1212,9 @@ class RunTests(BackendServerCase):
                    "unanchored_groups": empty | {
                        "checked_occurrences": 3, "anchored_occurrences": 1, "uncertain_occurrences": 1,
                        "complete": False, "total_issues": 1,
-                       "issues": [{"reason": "joint_connectivity_unverified", "path": "Foot:1"}],
+                       "issues": [{"reason": "joint_connectivity_unverified", "path": "Foot:1",
+                                   "relationship_type": "as_built_joint", "relationship_name": "Foot hinge",
+                                   "known_placement_paths": ["Foot:1"]}],
                        "total_findings": 1, "omitted_placements": 0, "findings": [{"count": 1, "placements": [
                            {"path": "Panel:1", "ref": {"document_id": "a", "entity_token": "panel-exact"}}]}]}}
         await self.send(ws, "tool_result", run_id=run, tool_call_id=command["tool_call_id"],
@@ -1227,6 +1229,7 @@ class RunTests(BackendServerCase):
         self.assertEqual(display["suppressed_joints"]["findings"][0]["endpoints"][0]["state"], "ambiguous")
         self.assertEqual(display["unanchored_groups"]["findings"][0]["placements"][0]["path"], "Panel:1")
         self.assertEqual(display["unanchored_groups"]["uncertain_occurrences"], 1)
+        self.assertEqual(display["unanchored_groups"]["issues"][0], reports["unanchored_groups"]["issues"][0])
         self.assertNotIn("entity_token", json.dumps(record))
 
     async def test_assembly_deduplicates_a_large_check_list_before_adapter_dispatch(self):

@@ -28,6 +28,23 @@ def _empty_report(coverage, findings, issues):
     return report
 
 
+def _append_issue(budget, report, issue):
+    for excluded in ((), ("known_placement_paths",), ("relationship_name",),
+                     ("known_placement_paths", "relationship_name")):
+        if any(key not in issue for key in excluded):
+            continue
+        row = {key: value for key, value in issue.items() if key not in excluded}
+        if budget.append(report["issues"], row, "omitted_issues", counters=report):
+            return
+    if "relationship_type" in issue and issue["path"] is not None:
+        summary = {"reason": issue["reason"], "path": None, "relationship_type": issue["relationship_type"]}
+        if "relationship_name" in issue:
+            named = {**summary, "relationship_name": issue["relationship_name"]}
+            if budget.append(report["issues"], named, "omitted_issues", counters=report):
+                return
+        budget.append(report["issues"], summary, "omitted_issues", counters=report)
+
+
 def _fill_reports(result, details):
     # Reserve every summary first, then share the remaining byte budget across
     # the requested reports. Empty checks leave more room for larger ones.
@@ -38,7 +55,7 @@ def _fill_reports(result, details):
     for check, (_, issues) in details.items():
         if issues:
             report = reports[check]
-            budget.append(report["issues"], issues[0], "omitted_issues", counters=report)
+            _append_issue(budget, report, issues[0])
     for batch in zip_longest(*(details[check][0] for check in checks)):
         for check, finding in zip(checks, batch):
             if finding is None:
@@ -55,7 +72,7 @@ def _fill_reports(result, details):
     for check, (_, issues) in details.items():
         report = reports[check]
         for issue in issues[1:]:
-            budget.append(report["issues"], issue, "omitted_issues", counters=report)
+            _append_issue(budget, report, issue)
     for report, placements, remaining in extras:
         for placement in remaining:
             budget.append(placements, placement, "omitted_placements", counters=report)
