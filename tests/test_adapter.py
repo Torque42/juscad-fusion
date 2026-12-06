@@ -77,7 +77,7 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_topology_pages_require_body_token_offset_and_target(self):
         args = {"entity_token": "body", "offset": 0}
-        for tool in ("list_body_faces", "list_body_edges", "list_body_vertices"):
+        for tool in ("list_body_faces", "list_body_edges", "list_body_vertices", "list_body_holes"):
             with self.subTest(tool=tool):
                 for invalid in ({}, args | {"offset": True}, args | {"offset": 2**53}, args | {"entity_token": " "}):
                     reply = await self.call(tool, tool=tool, target_document_id="a", arguments=invalid)

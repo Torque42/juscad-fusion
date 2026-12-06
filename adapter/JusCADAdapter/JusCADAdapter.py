@@ -21,6 +21,7 @@ from .design_summary import design_summary
 from .bounding_boxes import get_bounding_boxes
 from .body_edges import list_body_edges
 from .body_faces import list_body_faces
+from .body_holes import list_body_holes
 from .body_topology import list_body_vertices
 from .distance import measure_distance
 from .angle import measure_angle
@@ -287,6 +288,8 @@ class FusionAdapter:
             return list_body_edges(self.target_document(target), target, arguments["entity_token"], arguments["offset"])
         if tool == "list_body_vertices":
             return list_body_vertices(self.target_document(target), target, arguments["entity_token"], arguments["offset"])
+        if tool == "list_body_holes":
+            return list_body_holes(self.target_document(target), target, arguments["entity_token"], arguments["offset"])
         if tool in ("measure_distance", "measure_angle", "list_parameters", "list_joints", "list_timeline",
                     "check_assembly", "check_target_interference"):
             doc = self.target_document(target)

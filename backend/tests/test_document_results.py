@@ -69,6 +69,28 @@ class DocumentResultTests(unittest.TestCase):
         self.assertTrue(valid_result("list_body_faces", result | {"items": [], "next_offset": None},
                                      "a", args | {"offset": 3}))
 
+    def test_hole_page_validates_geometry_and_reference_scope(self):
+        body = {"document_id": "a", "entity_token": "body"}
+        wall = {"document_id": "a", "entity_token": "wall"}
+        args = {"body_ref": body, "offset": 0}
+        tool = "list_body_holes"
+        self.assertEqual(validate_call(tool, args, {"a": "Design"}, {("a", "body")}, {}), "a")
+        with self.assertRaises(ToolError):
+            validate_call(tool, args, {"a": "Design"}, set(), {})
+        item = {"type": "through", "opening_centers_mm": [[3, 4, 5], [3, 4, 20]], "axis": [0, 0, 1],
+                "diameter_mm": 14, "depth_mm": 15, "ref": wall}
+        page = {"document_id": "a", "coordinate_frame": "design_root", "total": 1, "items": [item],
+                "unclassified_walls": 2, "unreadable_faces": 0, "next_offset": None}
+        self.assertTrue(valid_result(tool, page, "a", args))
+        self.assertEqual(list(returned_refs(tool, page)), [wall])
+        for change in ({"axis": [0, 0, 0]}, {"axis": [1, 0, 0]}, {"depth_mm": 14}, {"diameter_mm": 0},
+                       {"ref": wall | {"document_id": "b"}}, {"type": "blind"}, {"opening_centers_mm": [[3, 4, 5]]}):
+            self.assertFalse(valid_result(tool, page | {"items": [item | change]}, "a", args), change)
+        self.assertFalse(valid_result(tool, page | {"unclassified_walls": -1}, "a", args))
+        self.assertFalse(valid_result(tool, page | {"unreadable_faces": True}, "a", args))
+        self.assertTrue(valid_result(tool, page | {"items": [item | {"type": "blind", "ref": None,
+                                                                     "opening_centers_mm": [[3, 4, 5]]}]}, "a", args))
+
     def test_edge_list_validates_circular_measurements_and_only_accepts_current_scope(self):
         tool = "list_body_edges"
         body = {"document_id": "a", "entity_token": "body"}

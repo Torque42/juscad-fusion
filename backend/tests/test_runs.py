@@ -1337,7 +1337,12 @@ class RunTests(BackendServerCase):
             "curve_type", ("Line3D", "Circle3D"),
             {"length_mm": 25, "start_mm": [1, 0, 10], "end_mm": [1, 0, 10]}, "BRepEdge")
 
-    async def check_body_page_selection(self, tool, prompt, type_field, kinds, geometry, selection_type):
+    async def test_body_hole_pages_feed_exact_wall_selection_and_hide_refs_from_pilot(self):
+        await self.check_body_page_selection("list_body_holes", "highlight a blind hole on the selected body",
+            "type", ("blind", "blind"), {"axis": [0, 0, -1], "opening_centers_mm": [[0, 0, 10]],
+            "depth_mm": 4, "diameter_mm": 6}, "BRepFace", page_fields={"unreadable_faces": 0, "unclassified_walls": 3})
+
+    async def check_body_page_selection(self, tool, prompt, type_field, kinds, geometry, selection_type, *, page_fields=None):
         ws, _, adapter = await self.connect_design()
         _, turn = await self.submit(adapter, prompt)
         run = turn["run_id"]
@@ -1356,7 +1361,7 @@ class RunTests(BackendServerCase):
             if tool == "list_body_edges":
                 item.update(center_mm=[0, 0, 10] if ref else None, radius_mm=1 if ref else None)
             page = {"document_id": "a", "coordinate_frame": "design_root", "total": 2, "next_offset": next_offset,
-                    "items": [item]}
+                    "items": [item], **(page_fields or {})}
             await self.send(ws, "tool_result", run_id=run, tool_call_id=command["tool_call_id"], result=page)
         command = json.loads(await asyncio.wait_for(ws.recv(), 5))
         self.assertEqual((command["tool"], command["target_document_id"], command["arguments"]),

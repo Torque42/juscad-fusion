@@ -9,7 +9,7 @@ from .result_budget import ResultBudget
 
 
 PAGE_SIZE = 100
-BODY_TOPOLOGY_TOOLS = ("list_body_faces", "list_body_edges", "list_body_vertices")
+BODY_TOPOLOGY_TOOLS = ("list_body_faces", "list_body_edges", "list_body_vertices", "list_body_holes")
 
 
 def valid_topology_arguments(args):

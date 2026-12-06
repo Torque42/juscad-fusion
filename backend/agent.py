@@ -134,6 +134,12 @@ TOOL_DESCRIPTIONS = {
                           "XYZ positions in design-root mm. Null means the field is unavailable. Start offset "
                           "at 0 and follow next_offset with the same body. Use returned vertex refs for "
                           "inspection, distance measurement or highlighting.",
+    "list_body_holes": "List verified simple holes in one solid B-Rep body in an open Fusion design, including imported STEP. "
+                       "Use its exact current-turn body_ref for the intended placement. Covers straight constant-diameter "
+                       "through-holes and flat-bottom blind holes. Returns diameter, axial depth and opening centers in "
+                       "design-root mm, a unit axis from the first opening toward the other opening or floor, and an "
+                       "exact cylindrical wall ref where available. Start offset at 0 and follow next_offset with the same "
+                       "body. Explain limited coverage when unclassified_walls or unreadable_faces are reported.",
     "get_physical_properties": "Measure mass, volume and center of mass of a whole open design (target with document_id) "
                                "or one occurrence and its descendants (target with an exact current-turn occurrence "
                                "ref). Includes every placement, including hidden ones. Returns kg, mm³ and design-root "
