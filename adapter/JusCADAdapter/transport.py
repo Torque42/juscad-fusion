@@ -13,6 +13,7 @@ from .diagnostics import ADAPTER_BUILD, event
 from .component_suppression import valid_arguments as valid_suppression_arguments
 from .assembly_checks import valid_checks
 from .bounding_boxes import valid_box_arguments
+from .body_faces import valid_face_arguments
 from .joint_limits import valid_arguments as valid_limit_arguments
 from .motion import valid_arguments as valid_motion_arguments
 
@@ -29,8 +30,8 @@ LOG = logging.getLogger(__name__)
 VERSION = 1
 CATALOGUE = ("search_designs", "list_folder")
 DESIGN_READS = {"get_design_summary": set(), "inspect_entity": {"entity_token"}}
-TOOLS = (*CATALOGUE, *DESIGN_READS, "replace_component", "get_active_document_name", "list_open_documents", "get_selection", "measure_distance", "get_bounding_boxes", "get_physical_properties", "list_parameters", "set_parameter", "list_joints", "list_timeline", "set_joint_limits", "check_motion", "check_target_interference", "check_assembly", "select_entities", "save_design", "set_component_suppression")
-TARGETED_TOOLS = {"replace_component", "measure_distance", "get_bounding_boxes", "get_physical_properties", "list_parameters", "set_parameter", "list_joints", "list_timeline", "set_joint_limits", "check_motion", "check_target_interference", "check_assembly", "select_entities", "save_design", "set_component_suppression"}
+TOOLS = (*CATALOGUE, *DESIGN_READS, "replace_component", "get_active_document_name", "list_open_documents", "get_selection", "measure_distance", "get_bounding_boxes", "list_body_faces", "get_physical_properties", "list_parameters", "set_parameter", "list_joints", "list_timeline", "set_joint_limits", "check_motion", "check_target_interference", "check_assembly", "select_entities", "save_design", "set_component_suppression")
+TARGETED_TOOLS = {"replace_component", "measure_distance", "get_bounding_boxes", "list_body_faces", "get_physical_properties", "list_parameters", "set_parameter", "list_joints", "list_timeline", "set_joint_limits", "check_motion", "check_target_interference", "check_assembly", "select_entities", "save_design", "set_component_suppression"}
 TOKEN_ARGUMENTS = {"replace_component": {"entity_token", "replacement_version_id"}, "measure_distance": {"first_token", "second_token"}}
 
 
@@ -276,6 +277,8 @@ class Adapter:
             reject("invalid_arguments")
         elif tool == "get_bounding_boxes" and not valid_box_arguments(arguments):
             reject("invalid_arguments")
+        elif tool == "list_body_faces" and not valid_face_arguments(arguments):
+            reject("invalid_arguments")
         elif tool in CATALOGUE and not (
                 isinstance(arguments, dict) and set(arguments) == {"query" if tool == "search_designs" else "folder_id", "project", "offset"}
                 and type(arguments["offset"]) is int and arguments["offset"] >= 0
@@ -311,7 +314,7 @@ class Adapter:
                 isinstance(arguments, dict) and set(arguments) == {"name", "expected_expression", "expression"}
                 and all(isinstance(value, str) and value.strip() for value in arguments.values())):
             reject("invalid_arguments")
-        elif tool not in (*CATALOGUE, *DESIGN_READS, "get_bounding_boxes", "get_physical_properties", "list_parameters", "set_parameter", "list_joints", "list_timeline", "set_joint_limits", "set_component_suppression", "check_motion", "check_target_interference", "check_assembly", "select_entities") and tool not in TOKEN_ARGUMENTS and arguments != {}:
+        elif tool not in (*CATALOGUE, *DESIGN_READS, "get_bounding_boxes", "list_body_faces", "get_physical_properties", "list_parameters", "set_parameter", "list_joints", "list_timeline", "set_joint_limits", "set_component_suppression", "check_motion", "check_target_interference", "check_assembly", "select_entities") and tool not in TOKEN_ARGUMENTS and arguments != {}:
             reject("invalid_arguments")
         elif tool in TARGETED_TOOLS and not (isinstance(target, str) and target.strip()):
             reject("invalid_arguments")

@@ -22,7 +22,7 @@ def reply(answer):
 
 @app.post("/v1/responses")
 async def respond(body: dict, request: Request):
-    assert {t["name"] for t in body["tools"]} == {"list_timeline", "select_entities", "replace_component", "set_component_suppression", "list_folder", "search_designs", "set_joint_limits", "check_motion", "list_joints", "check_target_interference", "check_assembly", "read_chat_turn", "list_open_documents", "get_active_document_name", "get_design_summary", "get_selection", "inspect_entity", "measure_distance", "get_bounding_boxes", "get_physical_properties", "list_parameters", "get_fusion_expression_reference", "set_parameter", "save_design"}
+    assert {t["name"] for t in body["tools"]} == {"list_timeline", "select_entities", "replace_component", "set_component_suppression", "list_folder", "search_designs", "set_joint_limits", "check_motion", "list_joints", "check_target_interference", "check_assembly", "read_chat_turn", "list_open_documents", "get_active_document_name", "get_design_summary", "get_selection", "inspect_entity", "measure_distance", "get_bounding_boxes", "list_body_faces", "get_physical_properties", "list_parameters", "get_fusion_expression_reference", "set_parameter", "save_design"}
     inputs = body["input"]
     prompt = next(item["content"] for item in reversed(inputs) if item.get("role") == "user")
     last = inputs[-1]
@@ -43,6 +43,13 @@ async def respond(body: dict, request: Request):
             else:
                 assert all("requested_token_hash" not in row for row in result["items"])
                 output = reply(f"Maximum X is {result['items'][0]['bounds']['max'][0]} mm.")
+        elif inputs[-2]["name"] == "list_body_faces":
+            previous = json.loads(inputs[-2]["arguments"])
+            if result["next_offset"] is not None:
+                output = call("list_body_faces", body_ref=previous["body_ref"], offset=result["next_offset"])
+            else:
+                face = next(row["ref"] for row in result["items"] if row["surface_type"] == "Cylinder")
+                output = call("select_entities", target_document_id=result["document_id"], refs=[face], append=False)
         elif inputs[-2]["name"] == "list_open_documents":
             if prompt.startswith(("summarize design ", "save design ")):
                 verb, _, name = prompt.split(" ", 2)
@@ -81,6 +88,8 @@ async def respond(body: dict, request: Request):
                 output = call("select_entities", target_document_id=result["document_id"], refs=[result["items"][1]["ref"]])
             elif prompt == "measure my selected pair":
                 output = call("measure_distance", first=result["items"][0]["ref"], second=result["items"][1]["ref"])
+            elif prompt == "highlight a cylindrical face on the selected body":
+                output = call("list_body_faces", body_ref=result["items"][0]["ref"], offset=0)
             elif prompt == "physical properties of my selected occurrence":
                 output = call("get_physical_properties", target=result["items"][0]["ref"])
             elif prompt in ("inspect my selected face", "inspect its owning body"):
@@ -267,6 +276,7 @@ async def respond(body: dict, request: Request):
                      "check selected solids": "get_selection", "repeated invalid call": "unknown_tool", "request unknown tool": "unknown_tool", "list then read active": "list_open_documents",
                      "list open designs": "list_open_documents", "what is selected?": "get_selection",
                      "summarize the selected design": "get_selection", "inspect my selected face": "get_selection",
+                     "highlight a cylindrical face on the selected body": "get_selection",
                      "inspect its owning body": "get_selection", "measure my selected pair": "get_selection"}
         tool = "list_open_documents" if prompt.startswith(("summarize design ", "save design ")) else requested.get(prompt, "get_active_document_name")
         output = call(tool)

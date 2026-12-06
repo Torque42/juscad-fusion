@@ -495,7 +495,7 @@ class RunStore:
                     selection.pop("document_id")
                     for item in selection["items"]:
                         item.pop("ref")
-                if record["name"] == "get_bounding_boxes":
+                if record["name"] in ("get_bounding_boxes", "list_body_faces"):
                     record["arguments"] = {}
                     if record["result"] is not None:
                         record["result"].pop("document_id")

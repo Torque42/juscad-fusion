@@ -1306,6 +1306,35 @@ class RunTests(BackendServerCase):
         self.assertNotIn("private-bound-token", json.dumps(record))
         self.assertEqual(record["tool_calls"][0]["result"]["items"][0]["bounds"]["max"], [9, 8, 7])
 
+    async def test_body_face_pages_feed_exact_selection_and_hide_refs_from_pilot(self):
+        ws, _, adapter = await self.connect_design()
+        _, turn = await self.submit(adapter, "highlight a cylindrical face on the selected body")
+        run = turn["run_id"]
+        body = {"document_id": "a", "entity_token": "private-body-token"}
+        selection = {"document_id": "a", "document_name": "Assembly", "total": 1, "omitted": 0,
+                     "items": [{"label": "Hole block", "type": "BRepBody", "ref": body}]}
+        command = json.loads(await asyncio.wait_for(ws.recv(), 5))
+        self.assertEqual(command["tool"], "get_selection")
+        await self.send(ws, "tool_result", run_id=run, tool_call_id=command["tool_call_id"], result=selection)
+        face = {"document_id": "a", "entity_token": "private-cylinder-token"}
+        for offset, kind, ref, next_offset in ((0, "Plane", None, 1), (1, "Cylinder", face, None)):
+            command = json.loads(await asyncio.wait_for(ws.recv(), 5))
+            self.assertEqual((command["tool"], command["target_document_id"], command["arguments"]),
+                             ("list_body_faces", "a", {"entity_token": body["entity_token"], "offset": offset}))
+            page = {"document_id": "a", "coordinate_frame": "design_root", "total": 2, "next_offset": next_offset,
+                    "items": [{"ref": ref, "surface_type": kind, "area_mm2": 25, "centroid_mm": [0, 0, 10]}]}
+            await self.send(ws, "tool_result", run_id=run, tool_call_id=command["tool_call_id"], result=page)
+        command = json.loads(await asyncio.wait_for(ws.recv(), 5))
+        self.assertEqual((command["tool"], command["target_document_id"], command["arguments"]),
+                         ("select_entities", "a", {"tokens": [face["entity_token"]]}))
+        selection["items"] = [{"label": "Cylinder", "type": "BRepFace", "ref": face}]
+        await self.send(ws, "tool_result", run_id=run, tool_call_id=command["tool_call_id"],
+                        result=selection | {"status": "applied"})
+        trace = await self.state(run, "completed")
+        self.assertEqual(trace["answer"], "1 selected.")
+        self.assertEqual(trace["tool_calls"][2]["result"]["items"][0]["surface_type"], "Cylinder")
+        self.assertNotIn("private-", json.dumps(trace))
+
     async def test_physical_properties_routes_named_design_and_selected_occurrence_in_background(self):
         ws, _, adapter = await self.connect_design()
         path = "Frame:2+Bracket:1"

@@ -46,6 +46,29 @@ class DocumentResultTests(unittest.TestCase):
         self.assertFalse(valid_result("get_bounding_boxes", result | {"items": rows[:1]}, "a", args))
         self.assertTrue(valid_result("get_bounding_boxes", result | {"items": rows[:1], "next_offset": 1}, "a", args))
 
+    def test_face_list_requires_current_ref_and_validates_scope_and_pagination(self):
+        body = {"document_id": "a", "entity_token": "body"}
+        face = {"document_id": "a", "entity_token": "face"}
+        args = {"body_ref": body, "offset": 0}
+        self.assertEqual(validate_call("list_body_faces", args, {"a": "Design"}, {("a", "body")}, {}), "a")
+        for bad in (args | {"offset": True}, args | {"offset": 2**53},
+                    args | {"body_ref": body | {"document_id": "b"}}):
+            with self.subTest(bad=bad), self.assertRaises(ToolError):
+                validate_call("list_body_faces", bad, {"a": "Design"}, {("a", "body")}, {})
+        item = {"ref": face, "surface_type": "Cylinder", "area_mm2": 22, "centroid_mm": [3, 4, 5]}
+        result = {"items": [item], "document_id": "a", "coordinate_frame": "design_root",
+                  "total": 2, "next_offset": 1}
+        self.assertTrue(valid_result("list_body_faces", result, "a", args))
+        self.assertEqual(list(returned_refs("list_body_faces", result)), [face])
+        for invalid in (result | {"next_offset": None}, result | {"next_offset": 2},
+                        result | {"items": [], "next_offset": None},
+                        result | {"items": [item | {"ref": face | {"document_id": "b"}}]},
+                        result | {"items": [item | {"area_mm2": -1}]},
+                        result | {"items": [item | {"centroid_mm": [1, 2]}]}):
+            self.assertFalse(valid_result("list_body_faces", invalid, "a", args))
+        self.assertTrue(valid_result("list_body_faces", result | {"items": [], "next_offset": None},
+                                     "a", args | {"offset": 3}))
+
     def test_assembly_checks_and_targeted_interference_validate_arguments(self):
         own = {"document_id": "a", "entity_token": "body"}
         foreign = {"document_id": "b", "entity_token": "body"}
