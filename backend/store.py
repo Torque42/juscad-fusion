@@ -2,11 +2,12 @@
 
 import asyncio
 import json
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from uuid import uuid4
 
 import asyncpg
 
+from .diagnostics import event
 from .assembly_checks import pilot_check_result
 from .inspection import pilot_inspection
 from .tool_results import model_json
@@ -27,6 +28,31 @@ CREATE TABLE IF NOT EXISTS runs (
     updated_at timestamptz NOT NULL DEFAULT now()
 );
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS conversation_id text;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS diagnostics jsonb;
+CREATE TABLE IF NOT EXISTS model_steps (
+    run_id text NOT NULL REFERENCES runs ON DELETE CASCADE,
+    step integer NOT NULL,
+    started_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    finished_at timestamptz,
+    evidence jsonb,
+    outcome jsonb,
+    PRIMARY KEY(run_id, step)
+);
+CREATE TABLE IF NOT EXISTS provider_attempts (
+    attempt_id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    run_id text NOT NULL,
+    step integer NOT NULL,
+    started_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    finished_at timestamptz,
+    request_body bytea NOT NULL,
+    response_body bytea,
+    http_status integer,
+    provider_request_id text,
+    transport_error text,
+    FOREIGN KEY (run_id, step) REFERENCES model_steps ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS provider_attempts_by_step ON provider_attempts(run_id, step, attempt_id);
+ALTER TABLE provider_attempts ADD COLUMN IF NOT EXISTS destination jsonb;
 UPDATE runs SET conversation_id=run_id WHERE conversation_id IS NULL;
 ALTER TABLE runs ALTER COLUMN conversation_id SET NOT NULL;
 CREATE INDEX IF NOT EXISTS conversation_turns ON runs(conversation_id, created_at, run_id);
@@ -46,12 +72,24 @@ CREATE TABLE IF NOT EXISTS tool_calls (
     created_at timestamptz NOT NULL DEFAULT now(),
     updated_at timestamptz NOT NULL DEFAULT now()
 );
+ALTER TABLE tool_calls ADD COLUMN IF NOT EXISTS model_call_id text;
+ALTER TABLE tool_calls ADD COLUMN IF NOT EXISTS dispatched_at timestamptz;
+ALTER TABLE tool_calls ADD COLUMN IF NOT EXISTS received_at timestamptz;
 ALTER TABLE tool_calls ADD COLUMN IF NOT EXISTS warning jsonb;
 ALTER TABLE tool_calls ADD COLUMN IF NOT EXISTS decision text;
 ALTER TABLE tool_calls ADD COLUMN IF NOT EXISTS assistant_text text;
 ALTER TABLE tool_calls ADD COLUMN IF NOT EXISTS document_name text;
 ALTER TABLE tool_calls ADD COLUMN IF NOT EXISTS events jsonb NOT NULL DEFAULT '[]';
 CREATE INDEX IF NOT EXISTS calls_by_run ON tool_calls(run_id, created_at);
+CREATE TABLE IF NOT EXISTS adapter_messages (
+    message_id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    tool_call_id text NOT NULL REFERENCES tool_calls ON DELETE CASCADE,
+    recorded_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    direction text NOT NULL CHECK (direction IN ('dispatch','reply')),
+    kind text NOT NULL,
+    payload bytea NOT NULL
+);
+CREATE INDEX IF NOT EXISTS adapter_messages_by_call ON adapter_messages(tool_call_id, message_id);
 """
 
 
@@ -80,6 +118,37 @@ class RunStore:
         for changed in self.listeners.get(run, ()):
             changed.set()
 
+    async def model_started(self, run, step, evidence):
+        await self.pool.execute("INSERT INTO model_steps(run_id, step, evidence) VALUES ($1, $2, $3)", run, step, evidence)
+
+    async def model_finished(self, run, step, outcome):
+        await self.pool.execute("""
+            UPDATE model_steps SET finished_at=clock_timestamp(), outcome=$3
+            WHERE run_id=$1 AND step=$2
+        """, run, step, outcome)
+
+    async def start_provider_attempt(self, run, step, destination, body):
+        return await self.pool.fetchval("""
+            INSERT INTO provider_attempts(run_id, step, destination, request_body)
+            VALUES ($1,$2,$3,$4) RETURNING attempt_id
+        """, run, step, destination, body)
+
+    async def finish_provider_attempt(self, attempt, status, request_id, body, error):
+        await self.pool.execute("""
+            UPDATE provider_attempts SET finished_at=clock_timestamp(), http_status=$2,
+                provider_request_id=$3, response_body=$4, transport_error=$5 WHERE attempt_id=$1
+        """, attempt, status, request_id, body, error)
+
+    async def adapter_message(self, direction, message):
+        # Called only for tool commands and matching replies. Handshakes carry credentials.
+        call = message["tool_call_id"]
+        try:
+            await self.pool.execute("""
+                INSERT INTO adapter_messages(tool_call_id,direction,kind,payload) VALUES ($1,$2,$3,$4)
+            """, call, direction, message["type"], json.dumps(message, ensure_ascii=True).encode())
+        except Exception as exc:
+            event("trace.write_failed", boundary="adapter." + direction, tool_call_id=call, error_type=type(exc).__name__)
+
     async def reservations(self):
         rows = await self.pool.fetch("""
             SELECT adapter_session_id, run_id FROM runs WHERE status IN ('running','waiting_for_fusion')
@@ -89,10 +158,15 @@ class RunStore:
     @classmethod
     @asynccontextmanager
     async def open(cls, url):
-        async with asyncpg.create_pool(url, min_size=2, max_size=8, init=codecs) as pool:
-            async with pool.acquire() as owner:
+        async with AsyncExitStack() as resources:
+            phase = "connect"
+            try:
+                pool = await resources.enter_async_context(asyncpg.create_pool(url, min_size=2, max_size=8, init=codecs))
+                phase = "ownership"
+                owner = await resources.enter_async_context(pool.acquire())
                 if not await owner.fetchval("SELECT pg_try_advisory_lock(672896419)"):
                     raise RuntimeError("Another JusCAD backend owns this database")
+                phase = "schema"
                 async with owner.transaction():
                     await owner.execute(SCHEMA)
                     # Upgrade databases created before cancellation support, in the startup transaction.
@@ -107,11 +181,12 @@ class RunStore:
                                 ADD CHECK (status IN ('running','waiting_for_fusion','completed',
                                                       'failed','interrupted','canceled'))
                         """)
-                    await owner.execute("""
+                    phase = "recover_runs"
+                    calls = await owner.execute("""
                         UPDATE tool_calls SET status='unknown', updated_at=now()
                         WHERE status IN ('dispatched','received')
                     """)
-                    await owner.execute("""
+                    runs = await owner.execute("""
                         UPDATE runs r SET status='interrupted', error=COALESCE((
                             SELECT CASE WHEN name='check_motion' THEN 'Backend restarted during a motion sweep'
                                         WHEN name='replace_component' THEN 'Backend restarted during a component replacement'
@@ -124,14 +199,18 @@ class RunStore:
                             LIMIT 1), 'backend_restarted'), updated_at=now()
                         WHERE status IN ('running','waiting_for_fusion')
                     """)
-                yield cls(pool)
+            except Exception as exc:
+                event("database.failed", phase=phase, error_type=type(exc).__name__, sqlstate=getattr(exc, "sqlstate", None))
+                raise
+            event("database.ready", interrupted_runs=int(runs.split()[-1]), uncertain_calls=int(calls.split()[-1]))
+            yield cls(pool)
 
-    async def reserve(self, adapter_id, document_id, prompt, conversation_id=None):
+    async def reserve(self, adapter_id, document_id, prompt, conversation_id=None, *, diagnostics=None):
         run = uuid4().hex
         return await self.pool.fetchval("""
-            INSERT INTO runs(run_id, adapter_session_id, starting_document_id, prompt, conversation_id, status)
-            VALUES ($1,$2,$3,$4,$5,'running') ON CONFLICT DO NOTHING RETURNING run_id
-        """, run, adapter_id, document_id, prompt, conversation_id or run)
+            INSERT INTO runs(run_id, adapter_session_id, starting_document_id, prompt, conversation_id, status, diagnostics)
+            VALUES ($1,$2,$3,$4,$5,'running',$6) ON CONFLICT DO NOTHING RETURNING run_id
+        """, run, adapter_id, document_id, prompt, conversation_id or run, diagnostics)
 
     async def cancel(self, run):
         async with self.pool.acquire() as conn, conn.transaction():
@@ -199,7 +278,7 @@ class RunStore:
                 FROM runs WHERE run_id=$1 FOR UPDATE
             """, run)
             if allowed:
-                await conn.execute("UPDATE tool_calls SET status='dispatched', updated_at=now() WHERE tool_call_id=$1", call)
+                await conn.execute("UPDATE tool_calls SET status='dispatched', dispatched_at=COALESCE(dispatched_at,now()), updated_at=now() WHERE tool_call_id=$1", call)
         self.notify(run)
         return allowed
 
@@ -220,23 +299,24 @@ class RunStore:
                             error=CASE WHEN NOT cancel_requested THEN $4 END, updated_at=now()
             WHERE run_id=$1 AND status IN ('running','waiting_for_fusion')
         """, run, status, answer, error)
+        event("run.transition", run_id=run, requested_status=status)
         self.notify(run)
 
-    async def add_call(self, run, name, args, assistant_text=None, document_name=None):
+    async def add_call(self, run, name, args, assistant_text=None, document_name=None, model_call_id=None):
         call = await self.pool.fetchval("""
-            INSERT INTO tool_calls(tool_call_id, run_id, name, arguments, status, assistant_text, document_name)
-            SELECT $1,run_id,$3,$4,'pending',$5,$6 FROM runs WHERE run_id=$2 AND NOT cancel_requested
+            INSERT INTO tool_calls(tool_call_id, run_id, name, arguments, status, assistant_text, document_name, model_call_id)
+            SELECT $1,run_id,$3,$4,'pending',$5,$6,$7 FROM runs WHERE run_id=$2 AND NOT cancel_requested
                 AND status IN ('running','waiting_for_fusion') FOR UPDATE RETURNING tool_call_id
-        """, uuid4().hex, run, name, args, assistant_text, document_name)
+        """, uuid4().hex, run, name, args, assistant_text, document_name, model_call_id)
         self.notify(run)
         return call
 
-    async def reject_call(self, run, name, raw, reason, assistant_text):
+    async def reject_call(self, run, name, raw, reason, assistant_text, model_call_id=None):
         recorded = await self.pool.fetchval("""
-            INSERT INTO tool_calls(tool_call_id,run_id,name,arguments,status,error,assistant_text)
-            SELECT $1,run_id,$3,$4,'failed',$5,$6 FROM runs WHERE run_id=$2 AND NOT cancel_requested
+            INSERT INTO tool_calls(tool_call_id,run_id,name,arguments,status,error,assistant_text,model_call_id)
+            SELECT $1,run_id,$3,$4,'failed',$5,$6,$7 FROM runs WHERE run_id=$2 AND NOT cancel_requested
                 AND status='running' FOR UPDATE RETURNING true
-        """, uuid4().hex, run, name, {"submitted_arguments": raw}, "Rejected before execution: " + reason, assistant_text)
+        """, uuid4().hex, run, name, {"submitted_arguments": raw}, "Rejected before execution: " + reason, assistant_text, model_call_id)
         self.notify(run)
         return bool(recorded)
 
@@ -250,6 +330,7 @@ class RunStore:
             await conn.execute("""
                 UPDATE tool_calls SET status=$2, result=$3, updated_at=now() WHERE tool_call_id=$1
             """, call, "unknown" if uncertain else ("failed" if error else "completed"), result)
+        event("edit.settled", run_id=run, tool_call_id=call, uncertain=uncertain, error=bool(error))
         self.notify(run)
 
     async def target_closed(self, run, call, name):
@@ -262,13 +343,16 @@ class RunStore:
                 UPDATE tool_calls SET status='failed', error='document_closed', updated_at=now()
                 WHERE tool_call_id=$1 AND run_id=$2
             """, call, run)
+        event("tool.target_closed", run_id=run, tool_call_id=call)
         self.notify(run)
 
     async def call_state(self, call, status, *, result=None, error=None):
         run = await self.pool.fetchval("""
-            UPDATE tool_calls SET status=$2, result=$3, error=$4, updated_at=now()
+            UPDATE tool_calls SET status=$2, result=$3, error=$4, updated_at=now(),
+                received_at=CASE WHEN $2='received' THEN COALESCE(received_at,now()) ELSE received_at END
             WHERE tool_call_id=$1 RETURNING run_id
         """, call, status, result, error)
+        event("tool.state", run_id=run, tool_call_id=call, status=status)
         self.notify(run)
 
     async def conversations(self):
@@ -318,6 +402,7 @@ class RunStore:
     async def history(self, run):
         rows = await self._history_rows(run)
         recent = []
+        compacted = 0
         remaining = 64000
         for row in rows:
             details = {"turn": row["turn"], "status": row["status"], "error": row["error"],
@@ -347,11 +432,14 @@ class RunStore:
                 break
             remaining -= size
             recent.append(messages)
+            compacted += int(details.get("compacted", False))
         messages = []
         if rows:
             messages.append({"role": "assistant", "content":
                 f"Chat archive contains turns 1 through {rows[0]['turn']}. "
                 "Use read_chat_turn for earlier or compacted details."})
+        event("history.loaded", run_id=run, available_turns=rows[0]["turn"] if rows else 0,
+              included_turns=len(recent), compacted_turns=compacted, context_characters=64000 - remaining)
         for group in reversed(recent):
             messages.extend(group)
         return messages

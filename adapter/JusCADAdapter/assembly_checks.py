@@ -2,6 +2,7 @@
 
 from itertools import zip_longest
 
+from .diagnostics import event
 from .assembly_joints import joint_findings
 from .duplicate_placements import duplicate_placement_findings
 from .interference import interference_findings
@@ -78,5 +79,6 @@ def check_assembly(doc, document_id, checks):
             findings, issues = raw["findings"], raw["issues"]
         result["checks"][check] = _empty_report(coverage, findings, issues)
         details[check] = findings, issues
+        event("assembly.check_finished", check=check, findings=len(findings), issues=len(issues))
     _fill_reports(result, details)
     return result

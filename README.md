@@ -125,3 +125,30 @@ To select another endpoint, create `config.json` alongside the manifest with a `
 ## Protocol tests
 
 Run `python3 -m unittest discover -s tests -v` (Windows: `py -3 -m unittest discover -s tests -v`). These tests use real loopback WebSockets and a simulated Fusion event handler. They cover ordered execution, duplicate calls, invalid requests, document changes, reconnects and loss of backend session state. Use the live listener above to test Fusion's main-thread event delivery.
+
+## Diagnose a Pilot run
+
+The backend persists exact tool arguments, results and errors in PostgreSQL. To find a run after the HTTP server stops, run the following from the checkout with the same database configuration the server used. The first command lists recent run IDs. The second shows one run’s metadata, calls, timestamps, result fields and model steps.
+
+```sh
+uv run --project backend --locked --env-file backend/.env python tools/run_trace.py
+uv run --project backend --locked --env-file backend/.env python tools/run_trace.py RUN_ID
+uv run --project backend --locked --env-file backend/.env python tools/run_trace.py RUN_ID --full
+uv run --project backend --locked --env-file backend/.env python tools/run_trace.py --request-id PILOT_REQUEST_ID
+```
+
+Use `--full` to inspect the private payloads. In `provider_attempts`, each `request_body` is the serialized body sent by the SDK. It includes the instructions, tools and schemas, conversation context, tool outputs, and model settings for that attempt. Each `response_body` contains the complete decompressed body returned by the provider, including any error response. Text bodies are UTF-8 strings, so a JSON body can be parsed a second time. Binary bodies use base64. SDK retries appear as separate attempts under the same step. An attempt with a transport error can have no response. An unfinished record means the backend recorded the start and has no recorded completion.
+
+In `adapter_messages`, follow the tool-call ID from the outgoing command through acknowledgment, reconnect/status checks, warning decisions and the incoming result. The trace saves the tool messages before result validation, so a malformed result can be examined. A dispatch record marks the attempt to send. A receipt establishes that the adapter acknowledged it.
+
+The database and full exports can contain proprietary CAD data, prompts and model outputs, and grow with repeated context and retries. They are available to anyone with database read access, including through the local database dashboard. The Pilot API and ordinary logs omit these private exchange bodies. The provider trace omits HTTP headers other than the response request ID and redacts the configured bearer credential if a body contains it. There is no automatic trace expiry. The inspection command uses a read-only transaction, and older runs only show evidence captured at the time.
+
+For new runs, the backend records the requested model, backend source fingerprint, and the adapter fingerprint and Fusion version reported during registration. A missing adapter fingerprint indicates that the adapter did not supply one. The fingerprints identify the source files observed at module load. Restart the backend and reload the Fusion add-in after updating their code.
+
+If a submission never shows an answer, find its `api.start` event in the browser console and copy the request ID. The lookup above finds an accepted run even if the browser missed the acknowledgment. For a rejected submission, search the backend log for that ID to see the HTTP status or validation category. This ID is for diagnostics and does not deduplicate submissions.
+
+The backend writes operational events to `backend-<PID>.jsonl` in `~/Library/Logs/JusCAD` on macOS, `%LOCALAPPDATA%\JusCAD` on Windows, or `$XDG_STATE_HOME/JusCAD` (default `~/.local/state/JusCAD`) on Linux. Set `JUSCAD_LOG_DIR` to override the backend directory. Each file rotates at 2 MB with two backups per process. Startup events identify database connection, ownership, schema or recovery failures. Successful startup reports how many runs were interrupted and calls marked uncertain. Tool-call IDs connect these logs to Fusion's local log, including edit, restoration, and result-size events. Use the full database trace to inspect the actual returned values.
+
+- **Pilot.** Browser developer tools show `JusCAD` events for submissions, backend connectivity, failed requests and live run updates. Use the run ID to look up the persisted trace.
+- **Backend and model.** Uvicorn emits events keyed by run and tool-call ID. PostgreSQL records dispatch and acknowledgment times and each model step’s start, finish, model response or error, provider request ID when available, token counts, and fingerprints of newly supplied tool outputs. An unfinished step can survive a process interruption. The saved arguments and results remain in `tool_calls`.
+- **Fusion adapter.** On macOS, look in `~/Library/Logs/JusCAD/`. On Windows, look in `%LOCALAPPDATA%\JusCAD\`. Files are named `adapter-<process ID>.log` and rotate at 2 MB with two backups per process. Find the tool-call ID and follow `fusion.signal`, `fusion.enter`, `fusion.exit`, and `transport.result`. A signal with no entry means the callback was requested and no entry was recorded. An exit followed by a disconnected transport points to result delivery. The debug events omit tool payloads and credentials.

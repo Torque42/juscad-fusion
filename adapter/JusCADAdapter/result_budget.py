@@ -1,6 +1,7 @@
 """Track the serialized size of a bounded Fusion tool result."""
 
 import json
+from .diagnostics import event
 
 
 MAX_BYTES = 32 * 1024
@@ -14,7 +15,9 @@ class ResultBudget:
     def __init__(self, result):
         self.result = result
         self.size = json_size(result)
+        self.reported_truncation = False
         if self.size > MAX_BYTES:
+            event("result.metadata_over_budget", required_bytes=self.size, limit_bytes=MAX_BYTES)
             raise ValueError("Required metadata exceeds the tool result budget")
 
     def append(self, items, item, counter, *, counters=None):
@@ -23,6 +26,10 @@ class ResultBudget:
         old = counters[counter]
         delta = bool(items) + json_size(item) + len(str(old - 1)) - len(str(old))
         if self.size + delta > MAX_BYTES:
+            if not self.reported_truncation:
+                event("result.truncated", omission_counter=counter, used_bytes=self.size,
+                      next_item_bytes=delta, limit_bytes=MAX_BYTES)
+                self.reported_truncation = True
             return False
         items.append(item)
         counters[counter] = old - 1

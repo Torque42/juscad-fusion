@@ -2,10 +2,12 @@ import asyncio
 import json
 import os
 import socket
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 from urllib.error import HTTPError
-from urllib.request import ProxyHandler, build_opener
+from urllib.request import ProxyHandler, Request, build_opener
 
 import uvicorn
 from websockets.asyncio.client import connect
@@ -16,6 +18,8 @@ from backend.app import create_app
 
 class BackendServerCase(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
+        self.logs = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.dict(os.environ, JUSCAD_LOG_DIR=self.logs))
         self.app = create_app()
         config = uvicorn.Config(self.app, ws="websockets-sansio", ws_ping_interval=0.3,
                                 ws_ping_timeout=0.4, log_level="warning")
@@ -48,9 +52,9 @@ class BackendServerCase(unittest.IsolatedAsyncioTestCase):
     async def send(self, ws, kind, **fields):
         await ws.send(json.dumps({"v": 1, "type": kind, **fields}))
 
-    async def register(self, label="Mac"):
+    async def register(self, label="Mac", **metadata):
         ws = await self.websocket()
-        await self.send(ws, "register", label=label)
+        await self.send(ws, "register", label=label, **metadata)
         reply = json.loads(await ws.recv())
         self.assertEqual(reply.pop("type"), "registered")
         reply.pop("v")
@@ -72,6 +76,27 @@ class ConnectionTests(BackendServerCase):
         env.start()
         self.addCleanup(env.stop)
         await super().asyncSetUp()
+
+    async def test_rejected_pilot_request_is_correlated_without_logging_its_body(self):
+        request_id = "a1" * 16
+        def send():
+            req = Request("http://" + self.address + "/runs", data=b'{"prompt":"private test prompt"}',
+                          headers={"Content-Type": "application/json", "X-Request-ID": request_id})
+            with self.assertRaises(HTTPError) as rejection:
+                build_opener(ProxyHandler({})).open(req, timeout=2)
+            self.assertEqual(rejection.exception.code, 422)
+            self.assertEqual(rejection.exception.headers["x-request-id"], request_id)
+        with self.assertLogs("uvicorn.error.juscad", level="INFO") as log:
+            await asyncio.to_thread(send)
+            await self.wait_for(lambda: any('"http.request"' in r.getMessage() for r in log.records))
+        entries = [json.loads(r.getMessage()) for r in log.records]
+        self.assertEqual([e["event"] for e in entries], ["http.invalid_request", "http.request"])
+        self.assertTrue(all(e["request_id"] == request_id for e in entries))
+        self.assertEqual(entries[-1]["route"], "/runs")
+        self.assertNotIn("private test prompt", str(entries))
+        path, = Path(self.logs).glob("backend-*.jsonl")
+        stored = [json.loads(line) for line in path.read_text().splitlines()]
+        self.assertEqual([r for r in stored if r.get("request_id") == request_id], entries)
 
     async def test_documents_and_discovery(self):
         ws, identity = await self.register()

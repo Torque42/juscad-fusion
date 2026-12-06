@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from itertools import chain
 from uuid import uuid4
 
+from .diagnostics import event
 from .inspection import READ_ERRORS, InspectionError, resolve_entity, xyz
 from .replacement import check_independent, pose, same_pose
 from .select_entities import entities
@@ -494,6 +495,7 @@ def set_component_suppression(doc, document_id, ui, args):
                 # Even if the target's identity cannot be read, preserve known survivors.
                 return survivors
 
+        event("suppression.write", desired=desired, existing_feature=feature is not None)
         with _recover_selection(doc, ui, expected_selection):
             if feature is None:
                 feature = _add_remove(design, root, target, metadata, baseline, timeline_count)
@@ -526,6 +528,7 @@ def set_component_suppression(doc, document_id, ui, args):
                 path = _text(restored.fullPathName)
                 for member in _branch(restored, actual):
                     actual.pop(member)
+            event("suppression.verify", siblings=len(siblings))
             _verify_model(design, actual, siblings, root_bodies, health, omit=feature.timelineObject.index)
 
     ref = ({"document_id": document_id, "suppression_id": metadata["id"]} if metadata is not None else

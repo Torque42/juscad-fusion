@@ -10,6 +10,7 @@ from openai import APIError
 from pydantic import ValidationError
 from starlette.websockets import WebSocketDisconnect
 
+from .diagnostics import event, model_evidence
 from .component_suppression import valid_suppression
 from .assembly_checks import CHECKS, valid_assembly_result
 from .design_summary import valid_summary
@@ -24,6 +25,7 @@ from .motion import MAX_SAMPLES, MotionResult, RANGE_FIELDS, requested_positions
 from .documents import DocumentInventory
 from .inspection import returned_refs, valid_inspection
 from .parameters import EditResult, ParameterPage, edit_message
+from .provider_trace import tracing_step
 from .physical_properties import PhysicalPropertiesResult
 from .selection import valid_selection
 from .tool_results import fits_result_budget, model_json
@@ -447,12 +449,13 @@ def inspection_file_id(name, args):
     return None
 
 
-async def execute(store, session, run, name, args, target_name=None, assistant_text=None, joint_read=None):
+async def execute(store, session, run, name, args, target_name=None, assistant_text=None, joint_read=None, model_call_id=None):
     if name == "check_assembly" and args["checks"] is not None:
         args = {**args, "checks": list(dict.fromkeys(args["checks"]))}
-    call = await store.add_call(run, name, args, assistant_text, target_name)
+    call = await store.add_call(run, name, args, assistant_text, target_name, model_call_id)
     if call is None:
         raise RunError("run_canceled")
+    event("tool.created", run_id=run, tool_call_id=call, tool=name)
     if name in ("get_fusion_expression_reference", "read_chat_turn"):
         if not await store.dispatch(run, call):
             raise RunError("run_canceled")
@@ -534,8 +537,12 @@ async def execute(store, session, run, name, args, target_name=None, assistant_t
                     command = {"type": "get_tool_status"}
                 last_socket = socket
                 try:
-                    await socket.send_json({**ids, **command})
-                except (OSError, WebSocketDisconnect, RuntimeError):
+                    frame = {**ids, **command}
+                    await store.adapter_message("dispatch", frame)
+                    event("adapter.send", run_id=run, tool_call_id=call, kind=command["type"], tool=name)
+                    await socket.send_json(frame)
+                except (OSError, WebSocketDisconnect, RuntimeError) as exc:
+                    event("adapter.send_failed", run_id=run, tool_call_id=call, kind=command["type"], error_type=type(exc).__name__)
                     if session.socket is socket:
                         session.socket = None
                     continue
@@ -544,9 +551,12 @@ async def execute(store, session, run, name, args, target_name=None, assistant_t
                 decision = await store.warning_decision(call)
                 if decision:
                     try:
-                        await socket.send_json({**ids, "type": "resolve_parameter_warning", "decision": decision})
+                        frame = {**ids, "type": "resolve_parameter_warning", "decision": decision}
+                        await store.adapter_message("dispatch", frame)
+                        await socket.send_json(frame)
                         decision_sent = True
-                    except (OSError, WebSocketDisconnect, RuntimeError):
+                    except (OSError, WebSocketDisconnect, RuntimeError) as exc:
+                        event("adapter.send_failed", run_id=run, tool_call_id=call, kind=frame["type"], error_type=type(exc).__name__)
                         if session.socket is socket:
                             session.socket = None
                         continue
@@ -623,6 +633,8 @@ async def execute(store, session, run, name, args, target_name=None, assistant_t
                         return None
                     await store.call_state(call, "completed", result=result)
                     return result
+                event("tool.invalid_result", run_id=run, tool_call_id=call, tool=name,
+                      result_type=type(result).__name__, field_count=len(result) if isinstance(result, dict) else None)
                 error = "invalid_tool_result"
             else:
                 error = message.get("error") or message.get("code") or "invalid_tool_reply"
@@ -726,10 +738,29 @@ async def run_agent(store, client, model, session, run, prompt, starting_documen
         failures = 0
         for step in range(13):
             answer_required = failures >= 3 or step == 12
-            response = await client.responses.create(
-                model=model, instructions=INSTRUCTIONS, input=inputs, tools=TOOLS,
-                tool_choice="none" if answer_required else "auto", parallel_tool_calls=False,
-                store=False, include=["reasoning.encrypted_content"], **reasoning)
+            await store.model_started(run, step, model_evidence(inputs))
+            event("model.request", run_id=run, step=step, model=model)
+            try:
+                with tracing_step(store, run, step):
+                    response = await client.responses.create(
+                        model=model, instructions=INSTRUCTIONS, input=inputs, tools=TOOLS,
+                        tool_choice="none" if answer_required else "auto", parallel_tool_calls=False,
+                        store=False, include=["reasoning.encrypted_content"], **reasoning)
+            except (Exception, asyncio.CancelledError) as exc:
+                outcome = {"error_type": type(exc).__name__, "http_status": getattr(exc, "status_code", None),
+                           "request_id": getattr(exc, "request_id", None)}
+                event("model.error", run_id=run, step=step, **outcome)
+                await store.model_finished(run, step, outcome)
+                raise
+            usage = response.usage
+            outcome = {"response_id": response.id, "request_id": getattr(response, "_request_id", None),
+                       "model": response.model, "status": response.status,
+                       "calls": [{"call_id": item.call_id, "name": item.name}
+                                 for item in response.output if item.type == "function_call"],
+                       "input_tokens": usage.input_tokens if usage else None,
+                       "output_tokens": usage.output_tokens if usage else None}
+            await store.model_finished(run, step, outcome)
+            event("model.response", run_id=run, step=step, **outcome)
             if response.status != "completed":
                 raise RunError("incomplete_model_response")
             calls = [item for item in response.output if item.type == "function_call"]
@@ -746,7 +777,7 @@ async def run_agent(store, client, model, session, run, prompt, starting_documen
             if answer_required or len(calls) != 1:
                 reason = ("A final answer was required." if answer_required else "Parallel tool calls are disabled.")
                 for call in calls:
-                    await store.reject_call(run, call.name, call.arguments, reason, response.output_text or None)
+                    await store.reject_call(run, call.name, call.arguments, reason, response.output_text or None, call.call_id)
                 if answer_required:
                     raise RunError("tool_recovery_limit" if failures >= 3 else "model_turn_limit")
                 inputs.extend(response.output)
@@ -769,10 +800,11 @@ async def run_agent(store, client, model, session, run, prompt, starting_documen
                               if proposed.name == "set_joint_limits" else None)
                 target_names = known_files if inspection_file_id(proposed.name, args) is not None else known_documents
                 result = await execute(store, session, run, proposed.name, args, target_names.get(target),
-                                       response.output_text or None, joint_read)
+                                       response.output_text or None, joint_read, proposed.call_id)
             except ToolError as exc:
+                event("tool.failure", run_id=run, tool=proposed.name, execution=exc.output["execution"])
                 if exc.output["execution"] == "rejected_before_execution":
-                    if not await store.reject_call(run, proposed.name, proposed.arguments, str(exc), response.output_text or None):
+                    if not await store.reject_call(run, proposed.name, proposed.arguments, str(exc), response.output_text or None, proposed.call_id):
                         return
                 if await store.finish_cancellation(run):
                     return
@@ -844,3 +876,4 @@ async def run_agent(store, client, model, session, run, prompt, starting_documen
         log.exception("Run %s failed", run)
         error = "backend_error"
     await store.run_state(run, "failed", error=error)
+    event("run.failed", run_id=run, error_type=error)

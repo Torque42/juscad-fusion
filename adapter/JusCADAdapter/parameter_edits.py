@@ -5,6 +5,7 @@ from dataclasses import dataclass
 
 import adsk.fusion
 
+from .diagnostics import event
 from .parameters import parameter_value
 
 
@@ -54,6 +55,7 @@ class ParameterEdit:
         return {"status": status, "before": self.before, **details}
 
     def restore(self, **details):
+        event("parameter.restore")
         try:
             self.parameter.expression = self.before["expression"]
             if not self.design.computeAll():
@@ -77,6 +79,7 @@ class ParameterEdit:
             return self.reply("restoration_failed", restoration_error=str(exc), **details)
 
     def apply(self, expression):
+        event("parameter.write")
         try:
             self.parameter.expression = expression
         except Exception as exc:
@@ -87,6 +90,7 @@ class ParameterEdit:
                 pass  # The write outcome is uncertain. Attempt a verified restoration.
             return self.restore(reason=str(exc))
         try:
+            event("parameter.rebuild")
             computed = self.design.computeAll()
             self.after = read_parameter(self.design, self.parameter)
             self.issues = new_issues(self.baseline, timeline_health(self.design))

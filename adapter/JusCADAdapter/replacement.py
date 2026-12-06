@@ -2,6 +2,7 @@
 
 import math
 
+from .diagnostics import event
 from .inspection import InspectionError, resolve_entity
 
 
@@ -93,8 +94,10 @@ def replace_component(data, doc, args):
 
     # Fusion may invalidate the original wrapper or change the occurrence name.
     # Identify the new placement by eliminating every verified pre-existing sibling.
+    event("replacement.write")
     if not target.replace(candidate, False) or not design.computeAll():
         raise RuntimeError("Fusion did not confirm replacement and recomputation")
+    event("replacement.verify", sibling_count=len(siblings))
     remaining = {o.fullPathName: o for o in root.occurrences}
     for token, old_ref, old_pose in siblings:
         matches = design.findEntityByToken(token)

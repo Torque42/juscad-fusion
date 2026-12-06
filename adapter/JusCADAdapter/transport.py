@@ -9,6 +9,7 @@ from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 
+from .diagnostics import ADAPTER_BUILD, event
 from .component_suppression import valid_arguments as valid_suppression_arguments
 from .assembly_checks import valid_checks
 from .joint_limits import valid_arguments as valid_limit_arguments
@@ -79,7 +80,8 @@ def encode(message):
 
 
 class Adapter:
-    def __init__(self, url, label, snapshot, wake_fusion):
+    def __init__(self, url, label, snapshot, wake_fusion, *, fusion_version=None):
+        self.fusion_version = fusion_version
         self.url = url
         self.label = label
         self.snapshot = snapshot
@@ -131,10 +133,13 @@ class Adapter:
                 async with connect(self.url, open_timeout=5, close_timeout=1,
                                    max_size=64 * 1024, compression=None, proxy=None) as socket:
                     await self._handshake(socket)
+                    event("transport.connected", adapter_session_id=self.session, build=ADAPTER_BUILD)
                     delay = 0.5
                     await self._connected(socket)
+                    event("transport.disconnected", adapter_session_id=self.session, close_code=socket.close_code)
             except (OSError, ConnectionClosed, InvalidHandshake, ValueError, TimeoutError) as exc:
-                LOG.info("Adapter connection ended (%s)", type(exc).__name__)
+                event("transport.connection_failed", adapter_session_id=self.session, error_type=type(exc).__name__,
+                      retry_seconds=delay)
             finally:
                 self.outbox = None
             await asyncio.sleep(delay)
@@ -142,7 +147,8 @@ class Adapter:
 
     async def _handshake(self, socket):
         if self.session is None:
-            hello = {"type": "register", "label": self.label}
+            hello = {"type": "register", "label": self.label, "adapter_build": ADAPTER_BUILD,
+                     "fusion_version": self.fusion_version}
         else:
             hello = {"type": "reconnect", "adapter_session_id": self.session,
                      "resume_credential": self.credential}
@@ -157,6 +163,8 @@ class Adapter:
             return
         elif self.session and reply["type"] == "error" and reply.get("code") == "unknown_session":
             # Calls accepted on the old connection must settle before fresh registration.
+            event("transport.session_lost", adapter_session_id=self.session, current_call=self.current,
+                  cached_calls=len(self.calls))
             if self.current is None:
                 self.calls.clear()
                 self.session = self.credential = None
@@ -170,13 +178,18 @@ class Adapter:
 
         async def send_messages():
             while True:
-                await socket.send(encode(await self.outbox.get()))
+                message = await self.outbox.get()
+                await socket.send(encode(message))
+                if "tool_call_id" in message:
+                    event("transport.sent", kind=message["type"], run_id=message["run_id"],
+                          tool_call_id=message["tool_call_id"])
 
         async def receive_messages():
             async for frame in socket:
                 try:
                     self._handle(decode(frame))
-                except (ValueError, RecursionError):
+                except (ValueError, RecursionError) as exc:
+                    event("transport.invalid_frame", error_type=type(exc).__name__, adapter_session_id=self.session)
                     await socket.close(1002, "Invalid v1 message")
                     return
 
@@ -200,6 +213,8 @@ class Adapter:
     def _update_documents(self, snapshot):
         if snapshot != self.snapshot:
             self.snapshot = snapshot
+            event("fusion.documents_changed", adapter_session_id=self.session,
+                  active_document_id=snapshot["active_document_id"], open_count=len(snapshot["documents"]))
             self._publish({"type": "documents", **snapshot})
 
     def _handle(self, msg):
@@ -212,7 +227,10 @@ class Adapter:
         tool = msg.get("tool")
         arguments = msg.get("arguments")
 
+        event("transport.receive", kind=kind, run_id=run, tool_call_id=call, known=record is not None)
+
         def reject(code):
+            event("transport.reject", run_id=run, tool_call_id=call, code=code)
             self._publish({"type": "error", **ids, "code": code})
 
         if record is not None and record.reply["run_id"] != run:
@@ -312,6 +330,7 @@ class Adapter:
             self.current = call
             try:
                 record = self.calls[call]
+                event("fusion.signal", run_id=record.reply["run_id"], tool_call_id=call, tool=record.tool)
                 if record.decision is not None:
                     self.wake_fusion(call, "resolve_parameter_warning", record.target, {"decision": record.decision})
                 else:
@@ -343,6 +362,8 @@ class Adapter:
             record.decision = None
         else:
             record.pending_warning = None
+        event("transport.result", run_id=record.reply["run_id"], tool_call_id=call, tool=record.tool,
+              success="result" in result, connected=self.outbox is not None)
         record.reply = message
         self.current = None
         self._publish(message)

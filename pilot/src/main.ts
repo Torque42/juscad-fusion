@@ -17,13 +17,46 @@ let sending = false, stopping = false, stream: EventSource | null = null, watchi
 let discoveryError = "";
 let streamOffline = false, lastList = "", lastOptions = "", loadingHistory = false;
 
+function diagnostic(event: string, fields: Record<string, unknown>) {
+  console.info("JusCAD", {time: new Date().toISOString(), event, ...fields});
+}
+
+window.addEventListener("error", e => {
+  diagnostic("pilot.error", {conversation_id: chat, run_id: latest?.run_id, error_type: e.error?.name,
+    line: e.lineno, column: e.colno});
+});
+window.addEventListener("unhandledrejection", e => {
+  diagnostic("pilot.unhandled_rejection", {conversation_id: chat, run_id: latest?.run_id,
+    error_type: e.reason instanceof Error ? e.reason.name : typeof e.reason});
+});
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch("/api" + path, {cache: "no-store", ...init});
+  const method = init?.method ?? "GET";
+  const polling = path === "/adapters" || path === "/conversations";
+  const headers = new Headers(init?.headers);
+  const request_id = Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, "0")).join("");
+  headers.set("X-Request-ID", request_id);
+  const started = performance.now();
+  if (!polling) diagnostic("api.start", {method, path, request_id});
+  let response: Response;
+  try {
+    response = await fetch("/api" + path, {cache: "no-store", ...init, headers});
+  } catch (failure) {
+    if (!polling) diagnostic("api.unreachable", {method, path, request_id});
+    throw failure;
+  }
+  if (!polling) diagnostic("api.response", {method, path, request_id, status: response.status,
+    duration_ms: Math.round(performance.now() - started)});
   if (!response.ok) {
     const data = await response.json().catch(() => ({}));
     throw new Error(typeof data.detail === "string" ? data.detail : "Backend returned HTTP " + response.status);
   }
-  return response.json();
+  try {
+    return await response.json();
+  } catch (failure) {
+    diagnostic("api.invalid_json", {method, path, request_id, status: response.status});
+    throw failure;
+  }
 }
 
 turns.addEventListener("click", async event => {
@@ -90,15 +123,32 @@ function watch() {
   if (!id) return;
   const source = new EventSource("/api/runs/" + encodeURIComponent(id) + "/events");
   stream = source;
+  source.onopen = () => {
+    if (stream === source) diagnostic("stream.open", {run_id: id});
+  };
   source.onmessage = event => {
     if (stream !== source) return;
+    if (streamOffline) diagnostic("stream.recovered", {run_id: id});
     streamOffline = false;
-    applyTurn(JSON.parse(event.data));
+    let turn: Turn;
+    try {
+      turn = JSON.parse(event.data);
+    } catch {
+      diagnostic("stream.invalid_json", {run_id: id});
+      return;
+    }
+    if (turn.status !== latest?.status) diagnostic("run.state", {run_id: id, status: turn.status});
+    if (!active(turn)) diagnostic("run.finished", {run_id: id, status: turn.status, calls: turn.tool_calls.length});
+    applyTurn(turn);
     watch();
     controls();
   };
   source.onerror = () => {
-    if (stream === source) { streamOffline = true; controls(); }
+    if (stream === source && !streamOffline) {
+      diagnostic("stream.disconnected", {run_id: id});
+      streamOffline = true;
+      controls();
+    }
   };
 }
 function showRecent(list: Recent[]) {
@@ -161,6 +211,7 @@ async function loadChat(id: string) {
     error.textContent = "";
   } catch (failure) {
     if (version !== routeVersion) return;
+    diagnostic("chat.load_failed", {conversation_id: id, error_type: failure instanceof Error ? failure.name : typeof failure});
     if (!loaded) {
       turns.replaceChildren();
       el("empty").hidden = true;
@@ -180,6 +231,7 @@ async function refresh() {
   try {
     const [instances, list] = await Promise.all([request<Adapter[]>("/adapters"), request<Recent[]>("/conversations")]);
     adapters = instances;
+    if (!online) diagnostic("backend.connected", {});
     online = true;
     showAdapters();
     showRecent(list);
@@ -189,6 +241,7 @@ async function refresh() {
       await loadChat(route);
     }
   } catch (failure) {
+    if (online || !discoveryError) diagnostic("backend.unavailable", {});
     online = false;
     discoveryError = failure instanceof TypeError ? "Backend disconnected. Reconnecting…" :
       "Chat service unavailable. " + (failure as Error).message;
@@ -212,6 +265,7 @@ form.onsubmit = async event => {
       method: "POST", headers: {"Content-Type": "application/json"},
       body: JSON.stringify({adapter_session_id: adapter, prompt: text, conversation_id: chat}),
     });
+    diagnostic("run.accepted", {run_id: reply.run_id, conversation_id: reply.conversation_id, adapter_session_id: adapter});
     if (sessionStorage.getItem(key) === text) sessionStorage.removeItem(key);
     if (version !== routeVersion) return;
     if (!chat) {
@@ -246,7 +300,10 @@ stop.onclick = async () => {
   catch { if (version === routeVersion) error.textContent = "Couldn’t confirm the stop request. You can try again."; }
   finally { if (version === routeVersion) { stopping = false; controls(); } }
 };
-select.onchange = controls;
+select.onchange = () => {
+  diagnostic("adapter.selected", {adapter_session_id: select.value, conversation_id: chat});
+  controls();
+};
 prompt.oninput = () => { sessionStorage.setItem(draftKey(), prompt.value); fit(); controls(); };
 prompt.onkeydown = event => {
   if (event.key === "Enter" && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {

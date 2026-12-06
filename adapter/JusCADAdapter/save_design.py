@@ -1,5 +1,6 @@
 """Save one open Fusion design in place."""
 
+from .diagnostics import event
 from .inspection import InspectionError
 
 
@@ -22,6 +23,7 @@ def save_design(doc, document_id, ui):
         raise InspectionError("Save did not start: Fusion could not read the design's save state.") from exc
     if command != "SelectCommand":
         return {**result, "status": "fusion_command_active", "command_id": command}
+    event("save.write")
     if not doc.save("JusCAD"):
         return {**result, "status": "refused"}
     if doc.isModified:

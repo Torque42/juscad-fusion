@@ -1,6 +1,7 @@
 """Set only the requested limits, and verify the joint and assembly after writing."""
 import math
 
+from .diagnostics import event
 from .inspection import InspectionError, resolve_entity
 from .motion import driver, poses, same_pose
 
@@ -122,11 +123,13 @@ def set_joint_limits(doc, args):
 
     result = {"unit": unit, "position": position, "before": bounds, "after": None, "reason": None}
     try:
+        event("joint_limits.write")
         apply(limits, desired, [k for k in BOUNDS if args[k] != "keep"])
         after = finish(desired)
         return dict(result, status="applied", after=after)
     except Exception as exc:
         try:
+            event("joint_limits.restore", error_type=type(exc).__name__)
             apply(limits, before, FIELDS)
             after = finish(before)
             return dict(result, status="restored", after=after, reason=str(exc))

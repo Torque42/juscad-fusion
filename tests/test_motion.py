@@ -1,3 +1,4 @@
+import json
 import math
 import re
 import sys
@@ -6,6 +7,7 @@ from types import SimpleNamespace as Obj
 from unittest.mock import Mock, patch
 
 from adapter.JusCADAdapter import motion
+from adapter.JusCADAdapter import diagnostics
 from adapter.JusCADAdapter.inspection import InspectionError
 from adapter.JusCADAdapter.result_budget import json_size, MAX_BYTES
 
@@ -38,7 +40,12 @@ class SweepTests(unittest.TestCase):
         return motion.check_motion(self.doc, {"unit": "mm", "positions": list(positions)})
 
     def test_samples_restore_and_compare_to_original(self):
-        r = motion.check_motion(self.doc, self.args)
+        with self.assertLogs(diagnostics.LOG, level="INFO") as log, diagnostics.tool_context("sample-call", "check_motion"):
+            r = motion.check_motion(self.doc, self.args)
+        events = [json.loads(record.getMessage()) for record in log.records]
+        self.assertTrue(all(e["tool_call_id"] == "sample-call" for e in events))
+        self.assertEqual([e["event"] for e in events], ["motion.baseline", "motion.restore", "motion.restoration_checked"])
+        self.assertTrue(events[-1]["restored"])
         self.assertEqual([s["position"] for s in r["samples"]], [0, 6, 12, 15])
         self.assertEqual(r["baseline"]["position"], 5)
         self.assertEqual([len(s["pairs"]) for s in r["samples"]], [0, 0, 1, 1])

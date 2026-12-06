@@ -10,14 +10,18 @@ from dataclasses import dataclass
 from typing import Literal
 from uuid import uuid4
 
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.encoders import jsonable_encoder
+from fastapi.exception_handlers import http_exception_handler, request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import StreamingResponse
 from openai import AsyncOpenAI
 from pydantic import BaseModel, ConfigDict, Field
 
 from .agent import PendingCall, run_agent
+from .diagnostics import BACKEND_BUILD, HttpDiagnostics, backend_log, event
 from .documents import DocumentInventory
+from .provider_trace import TracedModelClient
 from .store import RunStore
 
 log = logging.getLogger("uvicorn.error.juscad")
@@ -49,6 +53,8 @@ class Session:
     socket: WebSocket | None = None
     snapshot: DocumentInventory | None = None
 
+    adapter_build: str | None = None
+    fusion_version: str | None = None
     pending: PendingCall | None = None
 
     def connection_changed(self):
@@ -88,24 +94,41 @@ def create_app():
     @asynccontextmanager
     async def lifespan(app):
         async with AsyncExitStack() as resources:
+            resources.enter_context(backend_log())
+            event("backend.starting", build=BACKEND_BUILD)
             url = os.getenv("DATABASE_URL")
             app.state.store = await resources.enter_async_context(RunStore.open(url)) if url else None
             app.state.model = os.getenv("OPENAI_MODEL", "gpt-6.2-sol")
             app.state.provider = None
             if os.getenv("OPENAI_API_KEY"):
                 app.state.provider = await resources.enter_async_context(
-                    AsyncOpenAI(timeout=60.0, max_retries=2))
+                    AsyncOpenAI(timeout=60.0, max_retries=2, http_client=TracedModelClient(timeout=60.0)))
+            event("backend.started", build=BACKEND_BUILD, model=app.state.model, database=bool(url))
             try:
                 yield
             finally:
+                event("backend.stopping", active_runs=len(tasks))
                 for task in tasks.values():
                     task.cancel()
                 await asyncio.gather(*tasks.values(), return_exceptions=True)
 
     app = FastAPI(title="JusCAD Fusion", lifespan=lifespan)
+    app.add_middleware(HttpDiagnostics)
     # Handlers share one event loop. Ownership checks and mutations contain no awaits.
     sessions: dict[str, Session] = {}
     app.state.adapter_sessions = sessions
+
+    @app.exception_handler(HTTPException)
+    async def rejected(http: Request, exc: HTTPException):
+        # API route errors use fixed developer-authored detail strings.
+        event("http.rejected", request_id=http.state.request_id, status=exc.status_code, reason=exc.detail)
+        return await http_exception_handler(http, exc)
+
+    @app.exception_handler(RequestValidationError)
+    async def invalid(http: Request, exc: RequestValidationError):
+        event("http.invalid_request", request_id=http.state.request_id,
+              categories=sorted({issue["type"] for issue in exc.errors()}))
+        return await request_validation_exception_handler(http, exc)
 
     @app.get("/adapters", response_model_exclude_none=True)
     async def list_adapters() -> list[AdapterInfo]:
@@ -121,7 +144,7 @@ def create_app():
         return session.info(active.get(session.id))
 
     @app.post("/runs", status_code=202)
-    async def submit(request: Submission):
+    async def submit(request: Submission, http: Request):
         if not request.prompt.strip():
             raise HTTPException(422, "Prompt is blank")
         if app.state.store is None or app.state.provider is None:
@@ -136,9 +159,14 @@ def create_app():
         snapshot = session.snapshot
         starting = next(((d.id, d.name) for d in snapshot.documents if d.id == snapshot.active_document_id), None)
         run = await app.state.store.reserve(session.id, snapshot.active_document_id,
-                                            request.prompt, request.conversation_id)
+                                            request.prompt, request.conversation_id,
+                                            diagnostics={"pilot_request_id": http.state.request_id,
+                                                         "backend_build": BACKEND_BUILD, "adapter_build": session.adapter_build,
+                                                         "fusion_version": session.fusion_version, "model": app.state.model})
         if run is None:
             raise HTTPException(409, "Conversation or adapter busy" if request.conversation_id else "Adapter busy")
+        event("run.accepted", request_id=http.state.request_id, run_id=run,
+              conversation_id=request.conversation_id or run, adapter_session_id=session.id)
         task = asyncio.create_task(run_agent(app.state.store, app.state.provider, app.state.model,
                                              session, run, request.prompt, starting))
         tasks[run] = task
@@ -172,6 +200,7 @@ def create_app():
             raise HTTPException(503, "Parameter decisions require DATABASE_URL")
         if not await app.state.store.choose_warning(run_id, call_id, decision):
             raise HTTPException(409, "This warning is no longer waiting for that decision.")
+        event("tool.decision", run_id=run_id, tool_call_id=call_id, decision=decision)
         wake_run(run_id)
         return {"decision": decision}
 
@@ -182,6 +211,7 @@ def create_app():
         status = await app.state.store.cancel(run_id)
         if status is None:
             raise HTTPException(404, "Unknown run")
+        event("run.cancel", run_id=run_id, status=status)
         wake_run(run_id)
         if status == "canceled" and (task := tasks.get(run_id)):
             task.cancel()
@@ -228,12 +258,17 @@ def create_app():
             if hello["type"] == "register":
                 label = field(hello, "label")
                 session = Session(uuid4().hex, label, secrets.token_urlsafe(32))
+                for key in ("adapter_build", "fusion_version"):
+                    value = hello.get(key)
+                    if isinstance(value, str) and len(value) <= 80 and value.isprintable():
+                        setattr(session, key, value)
                 sessions[session.id] = session
                 reply = {"type": "registered", "resume_credential": session.credential}
             elif hello["type"] == "reconnect":
                 candidate = sessions.get(field(hello, "adapter_session_id"))
                 token = field(hello, "resume_credential")
                 if candidate is None or not secrets.compare_digest(candidate.credential.encode(), token.encode()):
+                    event("adapter.reconnect_rejected", reason="unknown_session_or_credential")
                     await socket.send_json({"v": 1, "type": "error", "code": "unknown_session"})
                     await socket.close(code=1008)
                     return
@@ -242,6 +277,8 @@ def create_app():
             else:
                 raise ProtocolError("Expected registration or reconnect")
 
+            event("adapter.connected", kind=hello["type"], adapter_session_id=session.id,
+                  adapter_build=session.adapter_build, fusion_version=session.fusion_version)
             previous = session.socket
             session.socket = socket
             session.snapshot = None
@@ -265,7 +302,11 @@ def create_app():
                     run, call = field(message, "run_id"), field(message, "tool_call_id")
                     pending = session.pending
                     if pending and (run, call) == (pending.run, pending.call):
+                        await app.state.store.adapter_message("reply", message)
+                        event("adapter.reply", run_id=run, tool_call_id=call, kind=message["type"])
                         pending.events.put_nowait(message)
+                    else:
+                        event("adapter.unmatched_reply", adapter_session_id=session.id, run_id=run, tool_call_id=call)
                 else:
                     raise ProtocolError("Unexpected adapter message")
                 message = await receive(socket)
@@ -275,12 +316,14 @@ def create_app():
             # A concurrent reconnect may have closed this ASGI connection.
             if session is None or session.socket is socket:
                 raise
-        except (ValueError, RecursionError, TimeoutError):
+        except (ValueError, RecursionError, TimeoutError) as exc:
+            event("adapter.protocol_failure", adapter_session_id=session.id if session else None, error_type=type(exc).__name__)
             if session is None or session.socket is socket:
                 with suppress(WebSocketDisconnect, OSError):
                     await socket.close(code=1002, reason="Invalid or incomplete v1 message")
         finally:
             if session is not None and session.socket is socket:
+                event("adapter.disconnected", adapter_session_id=session.id)
                 session.socket = None
                 session.connection_changed()
 

@@ -3,6 +3,7 @@
 import json
 import os
 import platform
+import time
 import traceback
 import uuid
 from pathlib import Path
@@ -11,6 +12,7 @@ from urllib.parse import urlsplit
 import adsk.core
 import adsk.fusion
 
+from .diagnostics import ADAPTER_BUILD, close_log, event as trace_event, open_log, tool_context
 from .component_suppression import NOT_STARTED as SUPPRESSION_NOT_STARTED
 from .component_suppression import SuppressionRolledBack, SuppressionUnverified, set_component_suppression
 from .files import catalogue
@@ -90,6 +92,12 @@ class Execute(adsk.core.CustomEventHandler):
         if owner.client is None:
             return
         call, tool, target, arguments, *session = json.loads(args.additionalInfo)
+        with tool_context(call, tool):
+            self.execute(owner, call, tool, target, arguments, session)
+
+    def execute(self, owner, call, tool, target, arguments, session):
+        started = time.monotonic()
+        trace_event("fusion.enter", target_document_id=target)
         try:
             if tool in EDIT_TOOLS:
                 value = owner.edit_tool(session[0], call, tool, target, arguments)
@@ -110,15 +118,23 @@ class Execute(adsk.core.CustomEventHandler):
             result = {"error": str(exc)}
         except DocumentClosed:
             result = {"error": "document_closed"}
-        except Exception:
+        except Exception as exc:
             owner.app.log(traceback.format_exc())
+            trace_event("fusion.exception", tool_call_id=call, tool=tool, error_type=type(exc).__name__,
+                        frames=[{"module": Path(f.filename).name, "function": f.name, "line": f.lineno}
+                                for f in traceback.extract_tb(exc.__traceback__)])
             result = {"error": "fusion_edit_unverified" if session or tool == "select_entities" else "fusion_read_failed"}
+        payload = result.get("result")
+        trace_event("fusion.exit", returned_result="result" in result, status=payload.get("status") if isinstance(payload, dict) else None,
+                    error_code=result.get("code"),
+                    duration_ms=round((time.monotonic() - started) * 1000))
         owner.client.finished(call, result)
 
 
 class FusionAdapter:
     def __init__(self, app):
         self.app = app
+        self.log_state = None
         self.event_id = "JusCADAdapterExecute"
         self.custom_event = None
         self.handlers = []
@@ -265,13 +281,15 @@ class FusionAdapter:
         self.handlers.append((event, handler))
 
     def start(self):
+        self.log_state = open_log()
+        trace_event("fusion.start", build=ADAPTER_BUILD, fusion_version=self.app.version)
         url = backend_url()
         self.custom_event = self.app.registerCustomEvent(self.event_id)
         self.subscribe(self.custom_event, Execute(self))
         for event in (self.app.documentActivated, self.app.documentOpened,
                       self.app.documentClosed, self.app.documentSaved):
             self.subscribe(event, DocumentChanged(self))
-        self.client = Adapter(url, platform.node() or "Fusion", self.snapshot(), self.wake)
+        self.client = Adapter(url, platform.node() or "Fusion", self.snapshot(), self.wake, fusion_version=self.app.version)
         self.client.start()
 
     def wake(self, call, tool, target=None, arguments=None):
@@ -283,15 +301,20 @@ class FusionAdapter:
         self.app.fireCustomEvent(self.event_id, json.dumps(payload))
 
     def stop(self):
-        if self.client:
-            self.client.stop()
-            self.client = None
-        for event, handler in reversed(self.handlers):
-            event.remove(handler)
-        self.handlers.clear()
-        if self.custom_event:
-            self.app.unregisterCustomEvent(self.event_id)
-            self.custom_event = None
+        try:
+            if self.client:
+                self.client.stop()
+                self.client = None
+            for event, handler in reversed(self.handlers):
+                event.remove(handler)
+            self.handlers.clear()
+            if self.custom_event:
+                self.app.unregisterCustomEvent(self.event_id)
+                self.custom_event = None
+        finally:
+            trace_event("fusion.stop", build=ADAPTER_BUILD)
+            close_log(self.log_state)
+            self.log_state = None
 
 
 def run(context):
@@ -311,5 +334,7 @@ def run(context):
 def stop(context):
     global _instance
     if _instance is not None:
-        _instance.stop()
-        _instance = None
+        try:
+            _instance.stop()
+        finally:
+            _instance = None

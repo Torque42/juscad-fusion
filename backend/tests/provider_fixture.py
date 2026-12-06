@@ -1,9 +1,10 @@
 """Local Responses API fixture used only by integration tests."""
 
+import hashlib
 import json
 from uuid import uuid4
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request, Response
 
 app = FastAPI()
 
@@ -20,7 +21,7 @@ def reply(answer):
 
 
 @app.post("/v1/responses")
-async def respond(body: dict):
+async def respond(body: dict, request: Request):
     assert {t["name"] for t in body["tools"]} == {"list_timeline", "select_entities", "replace_component", "set_component_suppression", "list_folder", "search_designs", "set_joint_limits", "check_motion", "list_joints", "check_target_interference", "check_assembly", "read_chat_turn", "list_open_documents", "get_active_document_name", "get_design_summary", "get_selection", "inspect_entity", "measure_distance", "get_physical_properties", "list_parameters", "get_fusion_expression_reference", "set_parameter", "save_design"}
     inputs = body["input"]
     prompt = next(item["content"] for item in reversed(inputs) if item.get("role") == "user")
@@ -230,8 +231,17 @@ async def respond(body: dict):
     elif prompt == "repeat previous response":
         prior = [item for item in inputs if item.get("role") == "assistant"]
         output = reply(prior[-1]["content"] if prior else "No previous answer.")
+    elif prompt == "trace retry":
+        if request.headers.get("x-stainless-retry-count") == "0":
+            return Response(b"temporary upstream outage\n", status_code=503,
+                            headers={"x-request-id": "req-first", "retry-after-ms": "10"})
+        received = hashlib.sha256(await request.body()).hexdigest()
+        obj = {"id": "resp_retry", "object": "response", "created_at": 1, "model": body["model"],
+               "status": "completed", "output": reply("Recovered."), "fixture_received_sha256": received}
+        return Response(json.dumps(obj, indent=3) + "\n", media_type="application/json",
+                        headers={"x-request-id": "req-second"})
     elif prompt == "provider failure":
-        raise HTTPException(403, "fixture provider rejection")
+        raise HTTPException(403, "fixture provider rejection " + request.headers["authorization"].removeprefix("Bearer "))
     else:
         requested = {"highlight the second selected entity": "get_selection", "check selected solids": "get_selection", "repeated invalid call": "unknown_tool", "request unknown tool": "unknown_tool", "list then read active": "list_open_documents",
                      "list open designs": "list_open_documents", "what is selected?": "get_selection",

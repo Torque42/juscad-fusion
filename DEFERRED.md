@@ -5,6 +5,7 @@
 - **Adapter selection UX.** Revisit automatic selection when exactly one adapter is connected and a browser control for switching the target of future runs.
 - **Adapter restart recovery.** Consider an on-disk journal for edit outcomes and tool-specific checks that can verify an ambiguous result after restart.
 - **Backend crash recovery.** Consider automatically resuming interrupted runs from persisted state.
+- **Langfuse LLM tracing dashboard.** Add optional backend export of timings, token counts, and outcomes linked to the JusCAD run ID. Trial Langfuse Cloud Hobby. Keep exact model requests and responses, retry attempts, and CAD payloads in PostgreSQL.
 - **Background execution across Fusion tabs.** Continuing a design-specific run against its original document while another document is active.
 - **Edit approvals.** Pausing a proposed CAD edit for the user to approve or deny it in the Pilot, and recording that decision against the tool call. Which edits would require approval remains open.
 - **Replacement of jointed occurrences.** Revisit when the adapter can reliably reattach affected joints or roll back a failed replacement. Rollback must restore the original component reference, placement, and joint function while preserving unrelated edits.

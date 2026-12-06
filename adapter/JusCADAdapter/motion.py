@@ -3,6 +3,7 @@
 import math
 from itertools import zip_longest
 
+from .diagnostics import event
 from .as_built_placements import AsBuiltJointPlacements, REPEATED, UNVERIFIED
 from .inspection import InspectionError, READ_ERRORS, resolve_entity
 from .interference import check_interference
@@ -155,6 +156,7 @@ def check_motion(doc, args):
             raise ValueError("The joint starting position is unavailable")
         original_poses = poses(doc)
         details = []
+        event("motion.baseline", requested_samples=len(samples))
         baseline = record(doc, original_position, details)
     except Exception as exc:
         raise InspectionError(f"Sweep did not start: {exc}") from exc
@@ -192,9 +194,11 @@ def check_motion(doc, args):
             result["samples"].append(row)
             movements.append(moved)
     except Exception as exc:
+        event("motion.sample_failed", sample_index=len(result["samples"]), error_type=type(exc).__name__)
         result.update(error=str(exc)[:400], failed_position=requested)
     finally:
         if attempted:
+            event("motion.restore", completed_samples=len(result["samples"]))
             try:
                 setattr(motion, attribute, original)
                 result["restored"] = (math.isclose(getattr(motion, attribute) * scale, original_position,
@@ -202,6 +206,7 @@ def check_motion(doc, args):
                                       and same_pose(original_poses, poses(doc)))
             except Exception:
                 result["restored"] = False
+            event("motion.restoration_checked", restored=result["restored"])
 
     budget = ResultBudget(result)
     fields = [(row, field, overlap[field]) for row, overlap in details

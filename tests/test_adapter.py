@@ -34,6 +34,8 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
         self.socket = await asyncio.wait_for(self.connections.get(), 5)
         hello = await self.read()
         self.assertEqual(hello["type"], kind)
+        if kind == "register":
+            self.assertRegex(hello["adapter_build"], r"^[0-9a-f]{64}$")
         if kind == "reconnect":
             self.assertEqual(hello["resume_credential"], "test-credential")
             self.assertEqual(hello["adapter_session_id"], "test-session")

@@ -1,8 +1,10 @@
 import asyncio
+import hashlib
 import json
 import os
 import socket
 import unittest
+from argparse import Namespace
 from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
@@ -10,11 +12,14 @@ from urllib.request import Request, urlopen
 from uuid import uuid4
 
 import asyncpg
+import httpx2
 import uvicorn
+from openai import DefaultAsyncHttpxClient
 
 from backend.store import RunStore
 from backend.tests.provider_fixture import app as fixture
 from backend.tests.test_connections import BackendServerCase
+from tools.run_trace import inspect as inspect_trace
 
 
 @unittest.skipUnless(os.getenv("TEST_DATABASE_URL"), "TEST_DATABASE_URL required for PostgreSQL integration")
@@ -58,8 +63,8 @@ class RunTests(BackendServerCase):
                 return exc.code, json.load(exc)
         return await asyncio.to_thread(send)
 
-    async def connect_design(self):
-        ws, identity = await self.register()
+    async def connect_design(self, **metadata):
+        ws, identity = await self.register(**metadata)
         adapter = identity["adapter_session_id"]
         await self.snapshot(ws, "a")
         await self.wait_for(lambda: self.app.state.adapter_sessions[adapter].snapshot)
@@ -111,6 +116,87 @@ class RunTests(BackendServerCase):
         self.assertEqual(record["tool_calls"][0]["result"], {"name": "Gear"})
         self.assertEqual(await self.app.state.store.pool.fetchval(
             "SELECT starting_document_id FROM runs WHERE run_id=$1", run), "a")
+
+        pool = self.app.state.store.pool
+        metadata = await pool.fetchval("SELECT diagnostics FROM runs WHERE run_id=$1", run)
+        self.assertEqual(metadata["model"], self.app.state.model)
+        self.assertRegex(metadata["backend_build"], r"^[0-9a-f]{64}$")
+        self.assertRegex(metadata["pilot_request_id"], r"^[0-9a-f]{32}$")
+        self.assertIsNone(metadata["adapter_build"])  # Legacy registration.
+        steps = await pool.fetch("SELECT * FROM model_steps WHERE run_id=$1 ORDER BY step", run)
+        self.assertEqual(len(steps), 2)
+        self.assertTrue(all(s["finished_at"] >= s["started_at"] for s in steps))
+        proposed = steps[0]["outcome"]["calls"][0]
+        self.assertEqual(proposed["name"], cmd["tool"])
+        data = b'{"name":"Gear"}'
+        self.assertEqual(steps[1]["evidence"], [{"call_id": proposed["call_id"], "bytes": len(data),
+                                                 "sha256": hashlib.sha256(data).hexdigest()}])
+        trace = await inspect_trace(Namespace(run_id=None, request_id=metadata["pilot_request_id"], full=False))
+        self.assertEqual(trace["run_id"], run)
+        self.assertNotIn("prompt", trace)
+        call = trace["tool_calls"][0]
+        self.assertEqual(call["model_call_id"], proposed["call_id"])
+        self.assertEqual(call["tool_call_id"], cmd["tool_call_id"])
+        self.assertGreaterEqual(call["received_at"], call["dispatched_at"])
+        self.assertEqual(call["result_fields"], ["name"])
+        self.assertNotIn("result", call)
+        full = await inspect_trace(Namespace(run_id=run, full=True))
+        self.assertEqual(full["tool_calls"][0]["result"], {"name": "Gear"})
+        first, second = full["provider_attempts"]
+        request = json.loads(first["request_body"])
+        self.assertEqual(request["input"][-1]["content"], "What design is active?")
+        self.assertTrue(request["instructions"])
+        self.assertTrue(any(t["name"] == cmd["tool"] and t["parameters"] for t in request["tools"]))
+        proposal = json.loads(first["response_body"])["output"][0]
+        self.assertEqual(proposal["call_id"], call["model_call_id"])
+        supplied = json.loads(second["request_body"])["input"][-1]
+        self.assertEqual(supplied["call_id"], proposal["call_id"])
+        self.assertEqual(json.loads(supplied["output"]), {"name": "Gear"})
+        self.assertEqual(json.loads(second["response_body"])["output"][0]["content"][0]["text"], record["answer"])
+        frames = full["adapter_messages"]
+        self.assertEqual([f["kind"] for f in frames], ["execute_tool", "tool_received", "get_tool_status", "tool_result"])
+        self.assertEqual(frames[0]["payload"], cmd)
+        self.assertEqual(frames[-1]["payload"]["result"], {"name": "Gear"})
+        self.assertTrue(all("payload" not in f for f in trace["adapter_messages"]))
+        self.assertTrue(all("request_body" not in a and "response_body" not in a for a in trace["provider_attempts"]))
+        self.assertNotIn("provider_attempts", record)
+
+    async def test_provider_trace_records_each_retry_and_exact_unparsed_bodies(self):
+        _, _, adapter = await self.connect_design()
+        _, body = await self.submit(adapter, "trace retry")
+        run = body["run_id"]
+        self.assertEqual((await self.state(run, "completed"))["answer"], "Recovered.")
+        trace = await inspect_trace(Namespace(run_id=run, full=True))
+        first, retry = trace["provider_attempts"]
+        self.assertEqual([first["step"], retry["step"]], [0, 0])
+        self.assertEqual(first["destination"]["host"], "127.0.0.1")
+        self.assertEqual(first["destination"]["method"], "POST")
+        self.assertEqual((first["http_status"], first["response_body"], first["provider_request_id"]),
+                         (503, "temporary upstream outage\n", "req-first"))
+        self.assertEqual(retry["http_status"], 200)
+        self.assertEqual(retry["provider_request_id"], "req-second")
+        self.assertEqual(first["request_body"], retry["request_body"])
+        output = json.loads(retry["response_body"])
+        self.assertEqual(output["fixture_received_sha256"], hashlib.sha256(retry["request_body"].encode()).hexdigest())
+        self.assertEqual(retry["response_body"], json.dumps(output, indent=3) + "\n")
+        self.assertNotIn("local-test-fixture", json.dumps(trace, default=str))
+
+    async def test_connection_failure_preserves_every_attempt_without_inventing_a_response(self):
+        _, _, adapter = await self.connect_design()
+        with patch.object(DefaultAsyncHttpxClient, "send", side_effect=httpx2.ConnectError("connection reset")) as transport:
+            _, body = await self.submit(adapter)
+            run = body["run_id"]
+            self.assertEqual((await self.state(run, "failed"))["error"], "model_provider_error")
+        self.assertEqual(transport.await_count, 3)
+        trace = await inspect_trace(Namespace(run_id=run, full=True))
+        attempts = trace["provider_attempts"]
+        self.assertEqual(len(attempts), 3)
+        for attempt in attempts:
+            self.assertEqual(attempt["transport_error"], "ConnectError")
+            self.assertIsNone(attempt["http_status"])
+            self.assertIsNone(attempt["response_body"])
+            self.assertIsNotNone(attempt["finished_at"])
+            self.assertEqual(attempt["request_body"], attempts[0]["request_body"])
 
     async def test_list_then_active_reads_and_repeated_inventory(self):
         ws, _, adapter = await self.connect_design()
@@ -563,6 +649,11 @@ class RunTests(BackendServerCase):
                         result={"active_document_id": "closed", "documents": []})
         failed = await self.state(first["run_id"], "completed")
         self.assertEqual(failed["answer"], "read_failed: invalid_tool_result")
+        trace = await inspect_trace(Namespace(run_id=first["run_id"], full=True))
+        self.assertEqual(trace["adapter_messages"][-1]["payload"]["result"],
+                         {"active_document_id": "closed", "documents": []})
+        recovery_input = json.loads(trace["provider_attempts"][-1]["request_body"])["input"][-1]
+        self.assertEqual(json.loads(recovery_input["output"])["error"], "invalid_tool_result")
         self.assertEqual(failed["tool_calls"][0]["status"], "failed")
         self.assertNotIn("active_run_id", (await self.get())[0])
 
@@ -663,10 +754,21 @@ class RunTests(BackendServerCase):
         self.assertIn("error", await store.history_page(separate, 1, 0))
 
     async def test_provider_and_adapter_errors_release_reservation(self):
-        ws, _, adapter = await self.connect_design()
+        ws, _, adapter = await self.connect_design(adapter_build="a" * 64, fusion_version="test-version")
         _, body = await self.submit(adapter, "provider failure")
         failed = await self.state(body["run_id"], "failed")
         self.assertEqual(failed["error"], "model_provider_error")
+        trace = await inspect_trace(Namespace(run_id=body["run_id"], full=False))
+        self.assertEqual(trace["diagnostics"]["adapter_build"], "a" * 64)
+        self.assertEqual(trace["diagnostics"]["fusion_version"], "test-version")
+        step, = trace["model_steps"]
+        self.assertIsNotNone(step["finished_at"])
+        self.assertEqual(step["outcome"]["http_status"], 403)
+        self.assertNotIn("fixture provider rejection", json.dumps(step["outcome"]))
+        full = await inspect_trace(Namespace(run_id=body["run_id"], full=True))
+        attempt, = full["provider_attempts"]
+        self.assertEqual(json.loads(attempt["response_body"])["detail"], "fixture provider rejection [REDACTED]")
+        self.assertNotIn("local-test-fixture", json.dumps(full, default=str))
         code, body = await self.submit(adapter)
         self.assertEqual(code, 202)
         run = body["run_id"]
@@ -833,17 +935,24 @@ class RunTests(BackendServerCase):
 
     async def test_restart_preserves_confirmed_results(self):
         store = self.app.state.store
+        with self.assertLogs("uvicorn.error.juscad", level="ERROR") as log, self.assertRaises(RuntimeError):
+            async with RunStore.open(self.url):
+                self.fail("A second backend acquired database ownership.")
+        self.assertEqual(json.loads(log.records[0].getMessage())["phase"], "ownership")
         run = await store.reserve("former-session", None, "test interruption")
         done = await store.add_call(run, "get_active_document_name", {})
         await store.call_state(done, "completed", result={"name": "Fixture"})
         pending = await store.add_call(run, "get_active_document_name", {})
         await store.call_state(pending, "received")
         await self.stop_server()
-        async with RunStore.open(self.url) as restarted:
-            state = await restarted.get(run)
-            self.assertEqual(state["status"], "interrupted")
-            self.assertEqual(state["tool_calls"][0]["result"], {"name": "Fixture"})
-            self.assertEqual(state["tool_calls"][1]["status"], "unknown")
+        with self.assertLogs("uvicorn.error.juscad", level="INFO") as log:
+            async with RunStore.open(self.url) as restarted:
+                state = await restarted.get(run)
+        ready, = [json.loads(r.getMessage()) for r in log.records]
+        self.assertEqual((ready["interrupted_runs"], ready["uncertain_calls"]), (1, 1))
+        self.assertEqual(state["status"], "interrupted")
+        self.assertEqual(state["tool_calls"][0]["result"], {"name": "Fixture"})
+        self.assertEqual(state["tool_calls"][1]["status"], "unknown")
 
     async def dispatch_replacement(self):
         ws, identity, adapter = await self.connect_design()
