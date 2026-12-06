@@ -29,6 +29,13 @@ class UnreadableStandardJoints(Obj):
         raise RuntimeError("Fusion could not read the standard joints")
 
 
+class EmptyOccurrences:
+    count = 0
+
+    def __iter__(self):
+        return iter(())
+
+
 class AssemblyChecksTests(unittest.TestCase):
     def setUp(self):
         fusion = Obj(FeatureHealthStates=HEALTH)
@@ -36,7 +43,7 @@ class AssemblyChecksTests(unittest.TestCase):
         mock.start()
         self.addCleanup(mock.stop)
         self.by_token = {}
-        self.root = Obj(allJoints=[], allAsBuiltJoints=[], bRepBodies=[], allOccurrences=Obj(count=0))
+        self.root = Obj(allJoints=[], allAsBuiltJoints=[], bRepBodies=[], allOccurrences=EmptyOccurrences())
         self.doc = Obj(name="Assembly", design=Obj(rootComponent=self.root,
                        findEntityByToken=lambda token: self.by_token.get(token, [])))
 
@@ -184,6 +191,184 @@ class AssemblyChecksTests(unittest.TestCase):
         self.assertEqual(report["checked_joints"], 1)
         self.assertEqual(report["findings"][0]["fusion_health"], "warning")
         self.assertEqual(report["findings"][0]["diagnostic"], "Fusion timeline warning")
+
+    def grounding_report(self, *placements):
+        self.root.allOccurrences = placements
+        self.root.allRigidGroups = []
+        self.root.allAssemblyConstraints = []
+        self.root.allTangentRelationships = []
+        return self.check(["unanchored_groups"])["unanchored_groups"]
+
+    def placement(self, path, *, parent=None, pinned=False, grounded=False):
+        return self.entry(path, fullPathName=path, assemblyContext=parent, isGrounded=pinned,
+                          isGroundToParent=grounded, isReferencedComponent=False)
+
+    def test_grounding_recognizes_the_live_root_rigid_group_marker(self):
+        first = self.placement("Child A:1")
+        second = self.placement("Child B:1")
+        unrelated = self.placement("Loose:1")
+        self.grounding_report(first, second, unrelated)
+        group = Obj(isValid=True, isSuppressed=False, timelineObject=Obj(healthState=0),
+                    assemblyContext=None, parentComponent=self.root, occurrences=[None, first, second])
+        self.root.allRigidGroups = [group]
+        report = self.check(["unanchored_groups"])["unanchored_groups"]
+        self.assertTrue(report["complete"])
+        self.assertEqual(report["anchored_occurrences"], 2)
+        self.assertEqual(report["uncertain_occurrences"], 0)
+        self.assertEqual(report["total_findings"], 1)
+        self.assertEqual(report["findings"][0]["placements"][0]["path"], "Loose:1")
+
+        # The same two placements can be rigidly grouped while both float.
+        group.occurrences = [first, second]
+        report = self.check(["unanchored_groups"])["unanchored_groups"]
+        self.assertTrue(report["complete"])
+        self.assertEqual(report["anchored_occurrences"], 0)
+        self.assertEqual([row["count"] for row in report["findings"]], [2, 1])
+
+    def test_grounding_leaves_other_rigid_group_nulls_unverified(self):
+        first = self.placement("Child A:1")
+        second = self.placement("Child B:1")
+        absent = self.placement("Removed:1")
+        self.grounding_report(first, second)
+        cases = {
+            "warning": {"timelineObject": Obj(healthState=1)},
+            "unknown suppression": {"isSuppressed": None},
+            "different owner": {"parentComponent": Obj()},
+            "nested": {"assemblyContext": first, "nativeObject": Obj(occurrences=[None, second])},
+            "nonleading null": {"occurrences": [first, None, second]},
+            "second null": {"occurrences": [None, first, None]},
+            "missing member": {"occurrences": [None, first, absent]},
+            "only null": {"occurrences": [None]},
+        }
+        active_group = {"isValid": True, "isSuppressed": False, "timelineObject": Obj(healthState=0),
+                        "assemblyContext": None, "parentComponent": self.root, "occurrences": [None, first, second]}
+        for case, override in cases.items():
+            with self.subTest(case=case):
+                self.root.allRigidGroups = [Obj(**(active_group | override))]
+                report = self.check(["unanchored_groups"])["unanchored_groups"]
+                self.assertFalse(report["complete"])
+                self.assertEqual(report["anchored_occurrences"], 0)
+                self.assertEqual(report["uncertain_occurrences"], 2)
+                self.assertEqual(report["issues"], [{"reason": "rigid_group_unavailable", "path": None}])
+        self.root.allRigidGroups = [Obj(**(active_group | {"isSuppressed": True}))]
+        report = self.check(["unanchored_groups"])["unanchored_groups"]
+        self.assertTrue(report["complete"])
+        self.assertEqual(report["anchored_occurrences"], 0)
+        self.assertEqual(report["total_findings"], 2)
+
+    def test_grounding_marks_only_groups_with_unverified_edges_uncertain(self):
+        frame = self.placement("Frame:1", pinned=True)
+        carrier = self.placement("Carrier:1")
+        child = self.placement("Carrier:1+Child:1", parent=carrier, grounded=True)
+        latch = self.placement("Latch:1")
+        independent = self.placement("Independent:1")
+        self.root.allAsBuiltJoints = [
+            Obj(isValid=True, assemblyContext=None, isSuppressed=False, timelineObject=Obj(healthState=1),
+                occurrenceOne=frame, occurrenceTwo=carrier),
+            Obj(isValid=True, assemblyContext=None, isSuppressed=False, timelineObject=Obj(healthState=0),
+                occurrenceOne=child, occurrenceTwo=latch),
+            Obj(isValid=True, isSuppressed=True),
+        ]
+        report = self.grounding_report(frame, carrier, child, latch, independent)
+        self.assertFalse(report["complete"])
+        self.assertEqual((report["checked_occurrences"], report["anchored_occurrences"],
+                          report["uncertain_occurrences"]), (5, 1, 3))
+        self.assertEqual(report["findings"], [{"count": 1, "placements": [
+            {"path": "Independent:1", "ref": {"document_id": "a", "entity_token": "Independent:1"}}]}])
+        self.assertEqual([issue["reason"] for issue in report["issues"]], ["joint_connectivity_unverified"])
+
+    def test_grounding_keeps_verified_anchors_when_constraint_endpoints_are_unknown(self):
+        frame = self.placement("Frame:1", grounded=True)
+        loose = self.placement("Loose:1")
+        self.grounding_report(frame, loose)
+        self.root.allAssemblyConstraintSets = [Obj(isSuppressed=False)]
+        report = self.check(["unanchored_groups"])["unanchored_groups"]
+        self.assertFalse(report["complete"])
+        self.assertEqual(report["anchored_occurrences"], 1)
+        self.assertEqual(report["uncertain_occurrences"], 1)
+        self.assertEqual(report["findings"], [])
+        self.assertEqual(report["issues"], [{"path": None, "reason": "unsupported_constraints"}])
+        self.root.allAssemblyConstraintSets = [Obj(isSuppressed=True)]
+        self.assertTrue(self.check(["unanchored_groups"])["unanchored_groups"]["complete"])
+
+    def test_grounding_scopes_unsupported_and_redundant_edges(self):
+        frame = self.placement("Frame:1", grounded=True)
+        rail = self.placement("Rail:1")
+        loose = self.placement("Loose:1")
+        attached = self.placement("Attached:1")
+        self.grounding_report(frame, rail, loose, attached)
+        self.root.allTangentRelationships = [Obj(isValid=True, isSuppressed=False, assemblyContext=None,
+                                                  occurrenceOne=frame, occurrenceTwo=rail)]
+        self.root.allAsBuiltJoints = [
+            Obj(isValid=True, assemblyContext=None, isSuppressed=False, timelineObject=Obj(healthState=health),
+                occurrenceOne=loose, occurrenceTwo=attached) for health in (0, 1)
+        ]
+        report = self.check(["unanchored_groups"])["unanchored_groups"]
+        self.assertFalse(report["complete"])
+        self.assertEqual(report["uncertain_occurrences"], 1)
+        self.assertEqual([p["path"] for p in report["findings"][0]["placements"]], ["Attached:1", "Loose:1"])
+
+    def test_grounding_scopes_active_constraints_and_checks_unlisted_sets(self):
+        frame = self.placement("Frame:1", pinned=True)
+        rail = self.placement("Rail:1")
+        loose = self.placement("Loose:1")
+        other = self.placement("Other:1")
+        self.grounding_report(frame, rail, loose, other)
+
+        def constraint(second, *, suppressed=False):
+            definition = Obj(entityOne=Obj(isValid=True, assemblyContext=frame),
+                             entityTwo=Obj(isValid=True, assemblyContext=second))
+            return Obj(isValid=True, isSuppressed=suppressed, assemblyContext=None, definition=definition)
+
+        member = constraint(rail)
+        group = Obj(isValid=True, assemblyContext=None, isSuppressed=False,
+                    assemblyConstraints=[member, constraint(loose, suppressed=True)])
+        self.root.allAssemblyConstraintSets = [group]
+        orphan = constraint(other)
+        first_plane = orphan.definition.entityOne
+        orphan.definition = Obj(componentOneGeometry=Obj(planeOne=first_plane, planeTwo=first_plane),
+                                componentTwoGeometry=orphan.definition.entityTwo)
+        member.parentAssemblyConstraintSet = group
+        orphan.parentAssemblyConstraintSet = Obj(isValid=True, name="Unlisted")
+        self.root.allAssemblyConstraints = [member, orphan]
+        report = self.check(["unanchored_groups"])["unanchored_groups"]
+        self.assertFalse(report["complete"])
+        self.assertEqual(report["uncertain_occurrences"], 2)
+        self.assertEqual(report["total_issues"], 2)
+        self.assertEqual([p["path"] for p in report["findings"][0]["placements"]], ["Loose:1"])
+
+    def test_grounding_quarantines_contradictory_occurrence_identities(self):
+        pinned = self.placement("Part:1", pinned=True)
+        duplicate = self.placement("Part:1")
+        loose = self.placement("Loose:1")
+        self.root.allAsBuiltJoints = [
+            Obj(isValid=True, assemblyContext=None, isSuppressed=False, timelineObject=Obj(healthState=0),
+                occurrenceOne=duplicate, occurrenceTwo=loose)
+        ]
+        report = self.grounding_report(pinned, duplicate, loose)
+        self.assertFalse(report["complete"])
+        self.assertEqual(report["checked_occurrences"], 1)
+        self.assertEqual(report["anchored_occurrences"], 0)
+        self.assertEqual(report["uncertain_occurrences"], 1)
+
+    def test_grounding_large_groups_preserve_counts_within_the_byte_budget(self):
+        count = 80
+        placements = [self.placement(f"{'齒輪' * 300}:{i:03}") for i in range(count)]
+        self.grounding_report(*placements)
+        first, *others = placements
+        self.root.allAsBuiltJoints = [
+            Obj(isValid=True, assemblyContext=None, isSuppressed=False, timelineObject=Obj(healthState=0),
+                occurrenceOne=first, occurrenceTwo=other) for other in others[:count // 2]
+        ]
+        result = assembly_checks.check_assembly(self.doc, "a", ["unanchored_groups"])
+        report = result["checks"]["unanchored_groups"]
+        self.assertTrue(report["complete"])
+        self.assertLessEqual(json_size(result), MAX_BYTES)
+        self.assertEqual(report["total_findings"], count // 2)
+        self.assertGreater(report["omitted_findings"], 0)
+        self.assertEqual(report["findings"][0]["count"], count // 2 + 1)
+        shown = sum(len(group["placements"]) for group in report["findings"])
+        self.assertEqual(shown + report["omitted_placements"], count)
 
     def test_large_preview_preserves_each_summary_and_distinguishes_display_from_execution(self):
         path = "齒輪" * 800

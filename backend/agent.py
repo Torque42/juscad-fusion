@@ -84,10 +84,12 @@ TOOL_DESCRIPTIONS = {
     "check_target_interference": "Check one body or occurrence against the visible remainder, or multiple explicit targets "
                                  "against each other. Use exact current-turn references. Explicit occurrences include hidden "
                                  "solids and descendants. Returns body placements and available positive overlap volumes in mm³.",
-    "check_assembly": "Check an open design. Pass checks=null for all four checks, or a nonempty list of only those requested. "
+    "check_assembly": "Check an open design. Pass checks=null for all five checks, or a nonempty list of only those requested. "
                       "Interference checks visible solids. Duplicate placements include hidden and nested parts, matching part, "
                       "configuration and assembly pose. Joint health reports Fusion warnings, errors and missing or uncertain "
-                      "endpoints for active standard and as-built joints. Suppressed joints are informational. Each check reports "
+                      "endpoints for active standard and as-built joints. Suppressed joints are informational. Unanchored groups "
+                      "reports connected sets without a verified grounding chain and withholds findings affected by unreadable or "
+                      "unsupported relationships. Anchored components may still move on their joints. Each check reports "
                       "its own coverage, findings and omissions.",
     "read_chat_turn": "Read a page of a previous turn in this chat, including tool evidence and outcome. "
                       "Turn numbers start at 1. Start offset at 0 and follow next_offset.",

@@ -150,8 +150,10 @@ async def respond(body: dict, request: Request):
             output = reply(f'{count} overlap{"s" if count != 1 else ""}.')
         elif inputs[-2]["name"] == "check_assembly":
             if prompt == "check this assembly":
-                assert set(result["checks"]) == {"interference", "duplicate_placements", "joint_health", "suppressed_joints"}
-                output = reply("Four checks returned.")
+                assert set(result["checks"]) == {"interference", "duplicate_placements", "joint_health",
+                                                 "suppressed_joints", "unanchored_groups"}
+                assert result["checks"]["unanchored_groups"]["findings"][0]["placements"][0]["ref"]["entity_token"] == "panel-exact"
+                output = reply("Five checks returned.")
             elif prompt == "check repeated joint checks":
                 assert set(result["checks"]) == {"suppressed_joints", "joint_health"}
                 output = reply("Two joint checks returned.")

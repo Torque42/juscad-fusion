@@ -4,12 +4,12 @@ from typing import Literal
 
 from pydantic import Field, model_validator
 
-from .duplicate_placements import Group, Issue, valid_duplicate_placements
+from .duplicate_placements import Group, Issue, Placement, valid_duplicate_placements
 from .interference import ReferencedPair
 from .tool_results import EntityRef, ToolResultField, fits_result_budget
 
 
-CheckName = Literal["interference", "duplicate_placements", "joint_health", "suppressed_joints"]
+CheckName = Literal["interference", "duplicate_placements", "joint_health", "suppressed_joints", "unanchored_groups"]
 CHECKS = CheckName.__args__
 
 
@@ -121,8 +121,47 @@ class SuppressedJoints(Report):
     issues: list[JointIssue]
 
 
+class UnanchoredGroup(ToolResultField):
+    count: int = Field(ge=1)
+    placements: list[Placement] = Field(min_length=1)
+
+
+class GroundingIssue(ToolResultField):
+    path: str | None
+    reason: Literal["occurrence_inventory_unavailable", "occurrence_identity_unavailable", "grounding_unavailable",
+                    "linked_pin_scope_unverified", "joint_unavailable", "joint_endpoints_unavailable",
+                    "joint_connectivity_unverified", "rigid_group_unavailable", "rigid_group_connectivity_unverified",
+                    "constraint_inventory_unavailable", "unsupported_constraints"]
+
+
+class UnanchoredGroups(Report):
+    checked_occurrences: int = Field(ge=0)
+    anchored_occurrences: int = Field(ge=0)
+    uncertain_occurrences: int = Field(ge=0)
+    omitted_placements: int = Field(ge=0)
+    findings: list[UnanchoredGroup]
+    issues: list[GroundingIssue]
+
+    @model_validator(mode="after")
+    def validate_groups(self):
+        placements = [p for group in self.findings for p in group.placements]
+        paths = {p.path for p in placements}
+        tokens = [p.ref.entity_token for p in placements if p.ref is not None]
+        shown = len(placements)
+        if (len(paths) != shown or len(tokens) != len(set(tokens))
+                or any(len(group.placements) > group.count for group in self.findings)):
+            raise ValueError("Inconsistent unanchored groups")
+        unanchored = shown + self.omitted_placements
+        hidden = unanchored - sum(group.count for group in self.findings)
+        if (self.anchored_occurrences + self.uncertain_occurrences + unanchored != self.checked_occurrences
+                or (self.complete and self.uncertain_occurrences)
+                or hidden < self.omitted_findings or (not self.omitted_findings and hidden)):
+            raise ValueError("Inconsistent grounding coverage")
+        return self
+
+
 REPORTS = {"interference": Interference, "duplicate_placements": Duplicates,
-           "joint_health": JointHealth, "suppressed_joints": SuppressedJoints}
+           "joint_health": JointHealth, "suppressed_joints": SuppressedJoints, "unanchored_groups": UnanchoredGroups}
 
 
 def assembly_refs(value):

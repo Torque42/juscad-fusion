@@ -18,7 +18,7 @@
 
 ## Additional static assembly checks
 
-- **Floating or underconstrained components.** Trace connections to ground and determine which degrees of freedom remain. Account for rigid groups, grounding to a parent, and assembly constraints before concluding that a component can move.
+- **Assembly mobility.** Determine which degrees of freedom remain after accounting for joints, rigid groups, grounding, and assembly constraints.
 - **Overconstrained components.** Identify components whose constraints conflict, with the affected connections and supporting Fusion diagnostics where available.
 - **Redundant constraints.** Identify connections that constrain the same relative motion between components, even when the assembly still solves.
 - **Unclassified connections.** Identify connection types the harness cannot interpret and indicate which conclusions about assembly mobility they limit.

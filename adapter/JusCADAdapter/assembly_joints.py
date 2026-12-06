@@ -5,7 +5,7 @@ from .joints import placed_endpoint, read
 from .selection import optional_text
 
 
-def _geometry_owner(entity):
+def geometry_owner(entity):
     if entity is None or not entity.isValid or getattr(entity, "assemblyContext", None) is not None:
         return None
     parent = getattr(entity, "parentComponent", None)
@@ -18,7 +18,7 @@ def _geometry_owner(entity):
     return None
 
 
-def _endpoint(joint, source, end, placement, root, design, document_id):
+def joint_endpoint(joint, source, end, placement, root, design, document_id, *, placed_joint=None, include_ref=True):
     def row(state, path=None, ref=None):
         return {"state": state, "path": path, "ref": ref}
 
@@ -27,13 +27,20 @@ def _endpoint(joint, source, end, placement, root, design, document_id):
         if endpoint is not None:
             if not endpoint.isValid:
                 return row("unreadable")
-            endpoint = placed_endpoint(endpoint, placement)
+            if (placement is not None and placed_joint is not None
+                    and read(lambda: endpoint.component == placement.component) is True
+                    and getattr(placed_joint, "occurrence" + end) == placement):
+                # A definition can return the first copy of its own component.
+                # Only use the proxy getter to corroborate an owning endpoint.
+                endpoint = placement
+            else:
+                endpoint = placed_endpoint(endpoint, placement)
             if endpoint is None:
                 return row("missing")
             path = endpoint.fullPathName
             if not isinstance(path, str) or not path.strip():
                 return row("unreadable")
-            return row("occurrence", path, exact_entity_ref(design, document_id, endpoint))
+            return row("occurrence", path, exact_entity_ref(design, document_id, endpoint) if include_ref else None)
 
         # An as-built joint can connect to its root or parent without an
         # occurrence. Its geometry describes the joint, not an individual end.
@@ -44,10 +51,10 @@ def _endpoint(joint, source, end, placement, root, design, document_id):
         # which has no occurrence within that component. Require live geometry
         # evidence so a null endpoint on a broken joint is not treated as ground.
         geometry = getattr(joint, "geometryOrOrigin" + end)
-        owner = _geometry_owner(geometry)
+        owner = geometry_owner(geometry)
         if owner is None and geometry is not None and geometry.isValid:
             for attribute in ("entityOne", "entityTwo", "planeOne", "planeTwo"):
-                owner = _geometry_owner(getattr(geometry, attribute, None))
+                owner = geometry_owner(getattr(geometry, attribute, None))
                 if owner is not None:
                     break
         if owner is not None:
@@ -57,13 +64,13 @@ def _endpoint(joint, source, end, placement, root, design, document_id):
                 path = optional_text(placement, "fullPathName")
                 if path is None or not path.strip():
                     return row("unreadable")
-                return row("occurrence", path, exact_entity_ref(design, document_id, placement))
+                return row("occurrence", path, exact_entity_ref(design, document_id, placement) if include_ref else None)
         return row("missing")
     except READ_ERRORS:
         return row("unreadable")
 
 
-def _joint_readings(root):
+def joint_readings(root):
     for source, attribute in (("standard", "allJoints"), ("as_built", "allAsBuiltJoints")):
         try:
             joints = getattr(root, attribute)
@@ -84,7 +91,7 @@ def joint_findings(doc, document_id, checks):
     reports = {check: {"checked_joints": 0, "findings": [], "issues": []} for check in checks}
     design = read(lambda: doc.design)
     root = read(lambda: design.rootComponent)
-    for source, index, joint in _joint_readings(root):
+    for source, index, joint in joint_readings(root):
         identity = {"source": source, "index": index}
         if read(lambda: joint.isValid) is not True:
             for report in reports.values():
@@ -129,7 +136,7 @@ def joint_findings(doc, document_id, checks):
                     placement_path = None
                     path_unavailable = True
             definition = joint.nativeObject if placement is not None else joint
-            endpoints = [_endpoint(definition, source, end, placement, root, design, document_id)
+            endpoints = [joint_endpoint(definition, source, end, placement, root, design, document_id, placed_joint=joint)
                          for end in ("One", "Two")]
         except READ_ERRORS:
             pass

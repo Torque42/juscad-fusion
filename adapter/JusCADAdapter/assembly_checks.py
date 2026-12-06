@@ -1,15 +1,17 @@
-"""Coordinate the four read-only assembly checks."""
+"""Coordinate read-only assembly checks."""
 
 from itertools import zip_longest
 
 from .diagnostics import event
 from .assembly_joints import joint_findings
 from .duplicate_placements import duplicate_placement_findings
+from .grounding import unanchored_groups
 from .interference import interference_findings
 from .result_budget import ResultBudget
 
 
-CHECKS = ("interference", "duplicate_placements", "joint_health", "suppressed_joints")
+CHECKS = ("interference", "duplicate_placements", "joint_health", "suppressed_joints", "unanchored_groups")
+GROUP_PREVIEW = {"duplicate_placements": 2, "unanchored_groups": 1}
 
 
 def valid_checks(checks):
@@ -42,11 +44,12 @@ def _fill_reports(result, details):
             if finding is None:
                 continue
             report = reports[check]
-            if check == "duplicate_placements":
-                row = {**finding, "placements": finding["placements"][:2]}
+            if check in GROUP_PREVIEW:
+                preview = GROUP_PREVIEW[check]
+                row = {**finding, "placements": finding["placements"][:preview]}
                 if budget.append(report["findings"], row, "omitted_findings", counters=report):
-                    report["omitted_placements"] -= 2
-                    extras.append((report, row["placements"], finding["placements"][2:]))
+                    report["omitted_placements"] -= len(row["placements"])
+                    extras.append((report, row["placements"], finding["placements"][preview:]))
             else:
                 budget.append(report["findings"], finding, "omitted_findings", counters=report)
     for check, (_, issues) in details.items():
@@ -73,6 +76,8 @@ def check_assembly(doc, document_id, checks):
         elif check == "duplicate_placements":
             count, findings, issues = duplicate_placement_findings(doc, document_id)
             coverage = {"checked_occurrences": count}
+        elif check == "unanchored_groups":
+            coverage, findings, issues = unanchored_groups(doc, document_id)
         else:
             raw = joint_reports[check]
             coverage = {"checked_joints": raw["checked_joints"]}
