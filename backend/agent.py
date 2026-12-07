@@ -796,7 +796,8 @@ async def execute(store, session, run, name, args, target_name=None, assistant_t
                         return None
                     if name == "set_parameter" and result["status"] == "warning_pending":
                         warning = {**result, "document_name": target_name}
-                        blocked = result.get("reason") in ("fusion_command_active", "fusion_event_unavailable")
+                        blocked = result.get("reason") in ("fusion_command_active", "fusion_event_unavailable",
+                                                          "document_unavailable")
                         await store.record_warning(run, call, warning, retry=blocked and decision_sent)
                         # On reconnection a pending reply means Fusion still needs the decision.
                         decision_sent = decision_sent and warning_ready and not blocked
@@ -829,6 +830,10 @@ async def execute(store, session, run, name, args, target_name=None, assistant_t
             if target is not None and kind == "tool_result" and error == "document_closed":
                 await store.target_closed(run, call, target_name)
                 return None
+            if target is not None and kind == "tool_result" and error == "document_unavailable":
+                reason = "Fusion could not verify the target tab. Try again once the tab is available."
+                await store.call_state(call, "failed", error=reason)
+                raise ToolError(reason, "not_started")
             if name in EDIT_NOT_STARTED and kind == "tool_result" and "result" not in message:
                 command_id = None
                 if message.get("code") == "fusion_command_active":

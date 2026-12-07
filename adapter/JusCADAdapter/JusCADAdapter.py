@@ -39,7 +39,7 @@ from .timeline import list_timeline
 from .parameters import list_parameters
 from .physical_properties import get_physical_properties
 from .save_design import save_design
-from .saved_design import OPEN_NOT_STARTED, open_saved_design, saved_design
+from .saved_design import OPEN_NOT_STARTED, is_standalone_design, open_saved_design, saved_design
 from .select_entities import select_entities
 from .selection import read_selection
 from .transport import Adapter
@@ -86,6 +86,10 @@ class DocumentChanged(adsk.core.DocumentEventHandler):
 
 
 class DocumentClosed(Exception):
+    pass
+
+
+class DocumentUnavailable(Exception):
     pass
 
 
@@ -150,6 +154,8 @@ class Execute(adsk.core.CustomEventHandler):
             result = {"error": str(exc)}
         except DocumentClosed:
             result = {"error": "document_closed"}
+        except DocumentUnavailable:
+            result = {"error": "document_unavailable"}
         except Exception as exc:
             owner.app.log(traceback.format_exc())
             trace_event("fusion.exception", tool_call_id=call, tool=tool, error_type=type(exc).__name__,
@@ -171,32 +177,61 @@ class FusionAdapter:
         self.custom_event = None
         self.handlers = []
         self.open_documents = []
+        self.unavailable_documents = []
         self.background_documents = {}
         self.pending_edit = None
         self.edit_session = None
         self.client = None
 
     def active_design_document(self):
-        doc = self.app.activeDocument
-        return adsk.fusion.FusionDocument.cast(doc) if doc and doc.isValid else None
+        try:
+            doc = adsk.fusion.FusionDocument.cast(self.app.activeDocument)
+            return doc if is_standalone_design(doc) else None
+        except READ_ERRORS as exc:
+            trace_event("fusion.document_classification_failed", error_type=type(exc).__name__)
+            return None
+
+    @staticmethod
+    def same_document(first, second, *, require_valid=True):
+        if first is second:
+            return first is not None
+        try:
+            return bool(first and (not require_valid or first.isValid) and first == second)
+        except READ_ERRORS:
+            return False
 
     def snapshot(self):
-        active = self.active_design_document()
+        active = self.app.activeDocument
+        previous = self.open_documents + self.unavailable_documents
         current = []
+        unavailable = []
         documents = []
         active_id = None
+
+        def existing_id(doc, *, require_valid=True):
+            return next((key for old, key in previous if self.same_document(old, doc, require_valid=require_valid)), None)
+
         for item in self.app.documents:
-            doc = adsk.fusion.FusionDocument.cast(item)
-            if not doc or not doc.isValid or not doc.isVisible:
+            doc = item
+            try:
+                doc = adsk.fusion.FusionDocument.cast(item)
+                if not is_standalone_design(doc):
+                    continue
+                name = doc.name
+            except READ_ERRORS as exc:
+                trace_event("fusion.document_classification_failed", error_type=type(exc).__name__)
+                if (key := existing_id(doc, require_valid=False)) is not None:
+                    unavailable.append((doc, key))
                 continue
-            doc_id = next((key for old, key in self.open_documents if old.isValid and old == doc), None)
+            doc_id = existing_id(doc)
             if doc_id is None:
                 doc_id = uuid.uuid4().hex
             current.append((doc, doc_id))
-            documents.append({"id": doc_id, "name": doc.name})
-            if active and doc == active:
+            documents.append({"id": doc_id, "name": name})
+            if self.same_document(active, doc):
                 active_id = doc_id
         self.open_documents = current
+        self.unavailable_documents = unavailable
         return {"active_document_id": active_id, "documents": documents}
 
     def target_document(self, target):
@@ -204,13 +239,21 @@ class FusionAdapter:
         for doc, key in self.open_documents:
             if key == target:
                 return doc
+        if any(key == target for _, key in self.unavailable_documents):
+            raise DocumentUnavailable()
         raise DocumentClosed()
 
     def edit_tool(self, session, call, tool, target, arguments):
         if self.edit_session != session:
             self.pending_edit = None
             self.edit_session = session
-        doc = None if tool == "open_saved_design" else self.target_document(target)
+        try:
+            doc = None if tool == "open_saved_design" else self.target_document(target)
+        except DocumentUnavailable:
+            if tool == "resolve_parameter_warning" and self.pending_edit and self.pending_edit[:2] == (call, target):
+                edit = self.pending_edit[2]
+                return edit.reply("warning_pending", current=edit.after, issues=edit.issues, reason="document_unavailable")
+            raise
         if tool == "open_saved_design" and self.pending_edit:
             self.snapshot()
         if tool == "resolve_parameter_warning":
@@ -227,7 +270,7 @@ class FusionAdapter:
             return result
         if self.pending_edit:
             _, pending_target, _ = self.pending_edit
-            if any(key == pending_target for _, key in self.open_documents):
+            if any(key == pending_target for _, key in self.open_documents + self.unavailable_documents):
                 if tool in EDIT_NOT_STARTED:
                     raise InspectionError(f"{EDIT_NOT_STARTED[tool]}: a parameter edit is awaiting a decision")
                 if tool == "save_design":
@@ -279,7 +322,11 @@ class FusionAdapter:
             return list_design_configurations(self.app.data, **arguments)
         if tool == "get_active_document_name":
             doc = self.active_design_document()
-            return {"name": doc.name if doc else None}
+            try:
+                return {"name": doc.name if doc else None}
+            except READ_ERRORS as exc:
+                trace_event("fusion.document_name_unavailable", error_type=type(exc).__name__)
+                return {"name": None}
         if tool == "list_open_documents":
             snapshot = self.snapshot()
             by_id = {key: doc for doc, key in self.open_documents}

@@ -15,7 +15,7 @@ def file_for(doc):
     return doc.dataFile if doc and doc.isValid else None
 
 
-def _standalone(doc):
+def is_standalone_design(doc):
     if not doc or not doc.isValid or not doc.isVisible:
         return False
     try:
@@ -37,7 +37,7 @@ def open_saved_design(app, file_id):
             if not existing or not existing.isValid or not existing.isVisible:
                 continue
             file = file_for(existing)
-            if file and file.id == file_id and _standalone(existing) and existing not in matches:
+            if file and file.id == file_id and is_standalone_design(existing) and existing not in matches:
                 matches.append(existing)
         if len(matches) > 1:
             raise InspectionError("Multiple standalone tabs show this file. Choose a tab in Fusion.")
@@ -62,7 +62,7 @@ def open_saved_design(app, file_id):
         doc = adsk.fusion.FusionDocument.cast(app.documents.open(latest, True))
         status = "opened"
     file = file_for(doc)
-    if (not file or file.id != file_id or not _standalone(doc)
+    if (not file or file.id != file_id or not is_standalone_design(doc)
             or (status == "opened" and file.versionId != expected_version)):
         raise RuntimeError("Fusion did not open the requested design as a standalone tab.")
     if app.activeDocument != doc:
@@ -103,7 +103,7 @@ def saved_design(app, file_id, background_documents):
     if len(matches) > 1:
         # Opening a linked source by name can leave the assembly's loaded
         # document beside the engineer's standalone tab.
-        matches = [doc for doc in matches if _standalone(doc)]
+        matches = [doc for doc in matches if is_standalone_design(doc)]
         if len(matches) != 1:
             raise InspectionError("Multiple open designs share this saved file ID. Choose an open design.")
     if matches:

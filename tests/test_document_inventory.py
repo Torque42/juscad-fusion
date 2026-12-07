@@ -9,6 +9,8 @@ from unittest.mock import MagicMock, Mock, patch
 
 
 class DesignDocument:
+    documentReferences = SimpleNamespace(count=0)
+
     def __init__(self, name, *, visible=True):
         self.name = name
         self.isValid = True
@@ -18,6 +20,12 @@ class DesignDocument:
     @staticmethod
     def cast(item):
         return item if isinstance(item, DesignDocument) else None
+
+
+class LoadedReference(DesignDocument):
+    @property
+    def documentReferences(self):
+        raise RuntimeError("Cannot get documentReferences of a non-top-level document.")
 
 
 class FusionInventoryTests(unittest.TestCase):
@@ -206,6 +214,129 @@ class FusionInventoryTests(unittest.TestCase):
         self.assertIs(self.app.activeDocument, second)
         self.assertIs(self.app.userInterface.activeSelections, selection)
 
+    def test_linked_reference_is_not_a_target_until_a_standalone_tab_opens(self):
+        file_id, _, _, target = self.open_fixture()
+        assembly, linked = self.app.documents
+        before = self.adapter.snapshot()
+        assembly_id = before["active_document_id"]
+        self.assertEqual(before["documents"], [{"id": assembly_id, "name": assembly.name}])
+        self.adapter.open_documents.append((linked, "stale-linked-target"))
+        with self.assertRaises(self.module.DocumentClosed):
+            self.adapter.target_document("stale-linked-target")
+        self.app.activeDocument = linked
+        self.assertIsNone(self.adapter.snapshot()["active_document_id"])
+        self.assertEqual(self.adapter.read_tool("get_active_document_name"), {"name": None})
+        result = self.run_open(file_id)["result"]
+        self.assertNotEqual(result["document_id"], "stale-linked-target")
+        after = self.adapter.snapshot()
+        self.assertEqual(after["documents"], [*before["documents"],
+                                              {"id": result["document_id"], "name": target.name}])
+        self.assertEqual(after["active_document_id"], result["document_id"])
+        self.assertIs(self.adapter.target_document(result["document_id"]), target)
+        self.assertIs(self.adapter.target_document(assembly_id), assembly)
+        self.adapter.publish_documents()
+        self.adapter.client.documents_changed.assert_called_once_with(after)
+
+    def test_bad_document_handle_does_not_hide_other_open_tabs(self):
+        class Unreadable(DesignDocument):
+            @property
+            def documentReferences(self):
+                raise RuntimeError("Transient failure")
+
+        unreadable = Unreadable("Unreadable")
+        good = DesignDocument("Good")
+        self.app.documents = [unreadable, good]
+        self.app.activeDocument = good
+        page = self.adapter.read_tool("list_open_documents")
+        self.assertEqual([doc["name"] for doc in page["documents"]], ["Good"])
+        self.assertEqual(page["active_document_id"], page["documents"][0]["document_id"])
+
+    def test_stale_cached_handle_and_unreadable_name_do_not_break_snapshot(self):
+        class Stale(DesignDocument):
+            @property
+            def isValid(self):
+                raise RuntimeError("The native handle is stale")
+
+        class Unnamed(DesignDocument):
+            @property
+            def name(self):
+                raise RuntimeError("Name unavailable")
+
+        good = DesignDocument("Good")
+        self.app.documents = [good]
+        self.app.activeDocument = good
+        before = self.adapter.snapshot()
+        good_id = before["active_document_id"]
+        self.adapter.open_documents.insert(0, (object.__new__(Stale), "stale"))
+        unnamed = object.__new__(Unnamed)
+        unnamed.isValid = unnamed.isVisible = True
+        self.app.documents.insert(0, unnamed)
+        self.assertIs(self.adapter.target_document(good_id), good)
+        self.adapter.publish_documents()
+        self.adapter.client.documents_changed.assert_called_once_with(before)
+        self.app.activeDocument = unnamed
+        self.assertEqual(self.adapter.read_tool("get_active_document_name"), {"name": None})
+        self.assertIsNone(self.adapter.snapshot()["active_document_id"])
+
+    def test_temporary_classification_failure_keeps_the_document_id_and_pending_warning(self):
+        class Recovering(DesignDocument):
+            unavailable = False
+
+            @property
+            def documentReferences(self):
+                if self.unavailable:
+                    raise RuntimeError("Reference check temporarily failed")
+                return SimpleNamespace(count=0)
+
+        doc = Recovering("Assembly")
+        self.app.documents = [doc]
+        self.app.activeDocument = doc
+        initial = self.adapter.snapshot()
+        target = initial["active_document_id"]
+        doc.unavailable = True
+        self.assertEqual(self.adapter.snapshot(), {"active_document_id": None, "documents": []})
+        with self.assertRaises(self.module.DocumentUnavailable):
+            self.adapter.target_document(target)
+        self.adapter.edit_session = "session"
+        edit = Mock(after={"value": 2}, issues=[{"severity": "warning"}])
+        edit.reply.return_value = {"status": "warning_pending", "reason": "document_unavailable"}
+        self.adapter.pending_edit = ("call", target, edit)
+        reply = self.adapter.edit_tool("session", "call", "resolve_parameter_warning", target, {"decision": "restore"})
+        self.assertEqual(reply["reason"], "document_unavailable")
+        edit.resolve.assert_not_called()
+        self.assertEqual(self.adapter.pending_edit, ("call", target, edit))
+        doc.unavailable = False
+        self.assertEqual(self.adapter.snapshot(), initial)
+        self.assertIs(self.adapter.target_document(target), doc)
+
+    def test_unreadable_validity_preserves_identity_across_native_wrappers(self):
+        class NativeWrapper(DesignDocument):
+            def __init__(self, native):
+                self.native = native
+                self.isVisible = True
+                self.name = "Assembly"
+
+            @property
+            def isValid(self):
+                if self.native.unavailable:
+                    raise RuntimeError("Validity temporarily unreadable")
+                return True
+
+            def __eq__(self, other):
+                return isinstance(other, NativeWrapper) and self.native is other.native
+
+        native = SimpleNamespace(unavailable=False)
+        self.app.documents = [NativeWrapper(native)]
+        initial = self.adapter.snapshot()
+        target = initial["documents"][0]["id"]
+        native.unavailable = True
+        self.app.documents = [NativeWrapper(native)]
+        with self.assertRaises(self.module.DocumentUnavailable):
+            self.adapter.target_document(target)
+        native.unavailable = False
+        self.app.documents = [NativeWrapper(native)]
+        self.assertEqual(self.adapter.snapshot(), initial)
+
     def test_document_status_is_read_fresh_without_adding_it_to_discovery_events(self):
         saved, draft = DesignDocument("Saved"), DesignDocument("Draft")
         saved.isSaved, saved.isModified = True, False
@@ -226,16 +357,11 @@ class FusionInventoryTests(unittest.TestCase):
         class Documents(list):
             open = Mock()
 
-        class ReferenceDocument(DesignDocument):
-            @property
-            def documentReferences(self):
-                raise RuntimeError("Cannot get documentReferences of a non-top-level document.")
-
         file_id = "saved-file"
         latest = SimpleNamespace(id=file_id, versionId="v2", versionNumber=2, isComplete=True)
         older = SimpleNamespace(id=file_id, fileExtension="f3d", versionId="v1", versionNumber=1, latestVersion=latest)
         parent = DesignDocument("Assembly")
-        linked = ReferenceDocument("Linked source")
+        linked = LoadedReference("Linked source")
         linked.dataFile = older
         target = DesignDocument("Saved part")
         target.dataFile = latest

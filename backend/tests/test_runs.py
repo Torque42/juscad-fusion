@@ -591,6 +591,14 @@ class RunTests(BackendServerCase):
         self.assertEqual([c["status"] for c in record["tool_calls"]], ["completed", "failed"])
         self.assertNotIn("active_run_id", (await self.get())[0])
 
+    async def test_unavailable_summary_target_does_not_cancel_as_closed(self):
+        ws, _, adapter = await self.connect_design()
+        ids = await self.dispatch_summary(ws, adapter)
+        await self.send(ws, "tool_result", **ids, error="document_unavailable")
+        record = await self.state(ids["run_id"], "completed")
+        self.assertIn("not_started: Fusion could not verify the target tab", record["answer"])
+        self.assertEqual([call["status"] for call in record["tool_calls"]], ["completed", "failed"])
+
     async def test_summary_keeps_full_refs_in_store_and_internal_ids_out_of_pilot(self):
         ws, _, adapter = await self.connect_design()
         ids = await self.dispatch_summary(ws, adapter)
@@ -970,6 +978,41 @@ class RunTests(BackendServerCase):
         self.assertIn("12 mm", state["error"])
         self.assertIsNone(state["answer"])
         self.assertEqual(state["tool_calls"][-1]["decision"], "cancel")
+
+    async def test_warning_decision_can_be_retried_after_temporary_target_unavailability(self):
+        async def wait_for_warning(run, reason):
+            async with asyncio.timeout(4):
+                while True:
+                    pending = (await self.get("/runs/" + run))["tool_calls"][-1]
+                    if pending["warning"] and pending["warning"].get("reason") == reason and not pending["decision"]:
+                        return
+                    await asyncio.sleep(.01)
+
+        def restore(run, call):
+            request = Request(f"http://{self.address}/runs/{run}/calls/{call}/decisions/restore", method="POST")
+            with urlopen(request, timeout=2) as response:
+                return response.status
+
+        for decision in ("restore", "cancel"):
+            with self.subTest(decision=decision):
+                ws, _, adapter = await self.connect_design()
+                ids, warning = await self.start_edit(ws, adapter)
+                run, call = ids["run_id"], ids["tool_call_id"]
+                await self.send(ws, "tool_result", **ids, result=warning)
+                await wait_for_warning(run, None)
+                for attempt in range(2):
+                    if decision == "restore":
+                        self.assertEqual(await asyncio.to_thread(restore, run, call), 200)
+                    else:
+                        self.assertEqual(await self.cancel(run), "canceling")
+                    self.assertEqual(json.loads(await asyncio.wait_for(ws.recv(), 3))["decision"], decision)
+                    if attempt == 0:
+                        await self.send(ws, "tool_result", **ids, result={**warning, "reason": "document_unavailable"})
+                        await wait_for_warning(run, "document_unavailable")
+                await self.send(ws, "tool_result", **ids,
+                                result={**warning, "status": "restored", "current": warning["before"], "decision": decision})
+                final = await self.state(run, "canceled" if decision == "cancel" else "completed")
+                self.assertIn("Restored", final["answer"])
 
     async def test_unknown_write_after_reconnect_is_never_redispatched(self):
         ws, identity, adapter = await self.connect_design()

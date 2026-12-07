@@ -38,6 +38,8 @@ function warningCard(turn: Turn, call: ToolCall, warning: EditWarning) {
     card.append(node("p", "", `Finish the active Fusion command (${warning.command_id}) and retry.`));
   if (warning.reason === "fusion_event_unavailable")
     card.append(node("p", "", "Fusion could not receive the decision. Retry when Fusion is ready."));
+  if (warning.reason === "document_unavailable")
+    card.append(node("p", "", "Fusion could not verify the target tab. Try again once the tab is available."));
   if (call.decision) {
     card.append(node("p", "", call.decision === "keep" ? "Keeping the edit…" : "Restoring the previous expression…"));
   } else {
