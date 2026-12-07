@@ -780,6 +780,43 @@ class RunTests(BackendServerCase):
                                                         "already_isolated": f"{path} is already isolated.",
                                                         "not_isolated": "No component placement is isolated."}[expected])
 
+    async def test_body_material_previews_all_placements_before_confirmed_assignment(self):
+        ws, _, adapter = await self.connect_design()
+        ref = {"document_id": "a", "entity_token": "private-body"}
+        material_ref = {"library_id": "private-library", "material_id": "private-material"}
+        material = material_ref | {"library_name": "Fusion Materials", "material_name": "Aluminum 6061", "exact": True}
+        change_id = "b" * 64
+        plan = material_ref | {"status": "preview", "document_name": "Assembly", "body_name": "Bracket",
+                               "material_name": "Aluminum 6061", "previous_material_name": "Steel",
+                               "library_name": "Fusion Materials", "affected_placements": ["Bracket:1", "Bracket:2"],
+                               "previous_mass_kg": 0.00785, "mass_kg": 0.00785, "change_id": change_id}
+        conversation = None
+        for apply in (False, True):
+            prompt = "yes, assign it to both placements" if apply else "assign the selected body to Aluminum 6061"
+            _, turn = await self.submit(adapter, prompt, conversation)
+            run, conversation = turn["run_id"], turn["conversation_id"]
+            selection = json.loads(await asyncio.wait_for(ws.recv(), 5))
+            self.assertEqual(selection["tool"], "get_selection")
+            await self.send(ws, "tool_result", run_id=run, tool_call_id=selection["tool_call_id"],
+                            result={"document_id": "a", "document_name": "Assembly", "total": 1, "omitted": 0,
+                                    "items": [{"label": "Bracket", "type": "BRepBody", "ref": ref}]})
+            search = json.loads(await asyncio.wait_for(ws.recv(), 5))
+            self.assertEqual(search["tool"], "search_materials")
+            self.assertNotIn("target_document_id", search)
+            await self.send(ws, "tool_result", run_id=run, tool_call_id=search["tool_call_id"],
+                            result={"entries": [material], "total": 1, "unreadable": 0, "next_offset": None})
+            command = json.loads(await asyncio.wait_for(ws.recv(), 5))
+            self.assertEqual((command["tool"], command["target_document_id"], command["arguments"]), (
+                "set_body_material", "a", material_ref | {"entity_token": "private-body",
+                                                         "expected_change_id": change_id if apply else None}))
+            outcome = plan | {"status": "assigned", "mass_kg": 0.0027} if apply else plan
+            await self.send(ws, "tool_result", run_id=run, tool_call_id=command["tool_call_id"], result=outcome)
+            trace = await self.state(run, "completed")
+            self.assertEqual(trace["answer"], "Aluminum 6061, 0.0027 kg per body." if apply else
+                             "Apply to Bracket:1, Bracket:2?")
+            self.assertNotIn("private-", json.dumps(trace))
+            self.assertNotIn(change_id, json.dumps(trace))
+
     async def test_component_link_update_preview_then_confirm_across_turns(self):
         ws, _, adapter = await self.connect_design()
         update_id = "a" * 64

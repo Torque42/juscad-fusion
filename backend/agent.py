@@ -11,7 +11,7 @@ from pydantic import ValidationError
 from starlette.websockets import WebSocketDisconnect
 
 from .diagnostics import event, model_evidence
-from .component_link_update import valid_link_update, valid_update_id
+from .component_link_update import valid_link_update
 from .component_links import FILTERS as LINK_FILTERS, valid_link_page
 from .component_suppression import valid_suppression
 from .assembly_checks import CHECKS, valid_assembly_result
@@ -30,13 +30,14 @@ from .joint_limits import LimitEdit
 from .joints import JointPage
 from .timeline import TimelinePage
 from .motion import MAX_SAMPLES, MotionResult, RANGE_FIELDS, requested_positions
+from .materials import MaterialRef, valid_material_assignment, valid_material_search
 from .documents import DocumentInventory
 from .inspection import returned_refs, valid_inspection
 from .parameters import EditResult, ParameterPage, edit_message
 from .provider_trace import tracing_step
 from .physical_properties import PhysicalPropertiesResult
 from .selection import valid_selection
-from .tool_results import fits_result_budget, model_json
+from .tool_results import fits_result_budget, model_json, valid_preview_id
 
 log = logging.getLogger("uvicorn.error.juscad")
 CATALOGUE = ("search_designs", "list_folder")
@@ -49,6 +50,7 @@ EDIT_NOT_STARTED = {
     "set_component_suppression": "Component suppression did not start:",
     "set_component_visibility": "Component visibility change did not start:",
     "set_component_isolation": "Component isolation change did not start:",
+    "set_body_material": "Material assignment did not start:",
     "set_joint_limits": "Joint limits were not edited:",
     "check_motion": "Sweep did not start:",
 }
@@ -100,6 +102,15 @@ TOOL_DESCRIPTIONS = {
                                "active Fusion design. Use target with document_id and an exact current-turn entity_token "
                                "to isolate. For an explicit exit, supply only document_id. Exit uses Fusion's native visibility "
                                "restoration. A different active component isolation must be exited first.",
+    "search_materials": "Find physical materials by name in Fusion's loaded material libraries. Start offset at 0 "
+                        "and follow next_offset. Exact names precede partial matches. Ask when multiple materials "
+                        "match the requested grade or the intended library is ambiguous.",
+    "set_body_material": "Assign an exact discovered material to one solid body owned by the active Fusion design. "
+                         "First pass expected_change_id=null to preview its current mass and every affected placement. "
+                         "An empty placement list means a root body. If the engineer named one placement and more "
+                         "would change, name the other placements and ask before applying. On explicit approval "
+                         "apply with the preview's change_id. Report verified material and before/after mass "
+                         "for one copy of the body, and leave saving separate.",
     "set_joint_limits": "Edit travel limits only when the engineer explicitly requests a limit change. "
                         "Read list_joints this turn. For each bound provide a number in the joint's unit, "
                         "'keep' to preserve it, or 'remove' to disable it. Preserve every unspecified bound. "
@@ -229,10 +240,14 @@ REF_KEYS = {"inspect_entity": ("ref",), "measure_distance": ("first", "second"),
             "switch_component_configuration": ("occurrence_ref",),
             "update_component_link": ("occurrence_ref",),
             "set_component_visibility": ("occurrence_ref",),
+            "set_body_material": ("body_ref",),
             **dict.fromkeys(BODY_TOPOLOGY_PAGES, ("body_ref",))}
 CONFIGURATION_REF_PROPERTIES = {key: {"type": "string", "minLength": 1} for key in ("file_id", "version_id", "row_id")}
 CONFIGURATION_REF_SCHEMA = {"type": "object", "properties": CONFIGURATION_REF_PROPERTIES,
                             "required": list(CONFIGURATION_REF_PROPERTIES), "additionalProperties": False}
+MATERIAL_REF_PROPERTIES = {key: {"type": "string", "minLength": 1} for key in ("library_id", "material_id")}
+MATERIAL_REF_SCHEMA = {"type": "object", "properties": MATERIAL_REF_PROPERTIES,
+                       "required": list(MATERIAL_REF_PROPERTIES), "additionalProperties": False}
 LIMIT_ACTION = {"anyOf": [{"type": "number"}, {"type": "string", "enum": ["keep", "remove"]}]}
 CATALOGUE_SCOPE = {"target_document_id": {"type": ["string", "null"]},
                    "project": {"type": ["string", "null"]}, "offset": {"type": "integer", "minimum": 0}}
@@ -271,6 +286,8 @@ PARAMETERS = {
     "list_component_links": {"target_document_id": {"type": "string"},
                              "filter": {"type": ["string", "null"], "enum": [*LINK_FILTERS, None]},
                              "offset": {"type": "integer", "minimum": 0, "maximum": MAX_BOX_OFFSET}},
+    "search_materials": {"query": {"type": "string", "minLength": 1, "maxLength": 200},
+                         "offset": {"type": "integer", "minimum": 0, "maximum": MAX_BOX_OFFSET}},
     "list_joints": {"target_document_id": {"type": "string"}, "offset": {"type": "integer", "minimum": 0}},
     "list_parameters": {"target_document_id": {"type": "string"}, "offset": {"type": "integer", "minimum": 0}},
     "get_design_summary": {key: {"type": ["string", "null"]} for key in ("target_document_id", "file_id")},
@@ -284,6 +301,8 @@ PARAMETERS = {
     "update_component_link": {"occurrence_ref": REF_SCHEMA,
                               "expected_update_id": {"type": ["string", "null"], "pattern": "^[0-9a-f]{64}$"}},
     "set_component_visibility": {"occurrence_ref": REF_SCHEMA, "visible": {"type": "boolean"}},
+    "set_body_material": {"body_ref": REF_SCHEMA, "material_ref": MATERIAL_REF_SCHEMA,
+                          "expected_change_id": {"type": ["string", "null"], "pattern": "^[0-9a-f]{64}$"}},
     **{tool: {"body_ref": REF_SCHEMA, "offset": {"type": "integer", "minimum": 0, "maximum": MAX_BOX_OFFSET}}
        for tool in BODY_TOPOLOGY_PAGES},
     "inspect_entity": {"ref": {"anyOf": [REF_SCHEMA, FILE_REF_SCHEMA]}},
@@ -337,6 +356,10 @@ def valid_result(tool, result, target=None, args=None, *, file_id=None):
             return False
     if tool == "list_component_links":
         return valid_link_page(result, args)
+    if tool == "search_materials":
+        return valid_material_search(result, args)
+    if tool == "set_body_material":
+        return valid_material_assignment(result, args)
     if tool == "update_component_link":
         return valid_link_update(result, args["expected_update_id"])
     if tool in (*CATALOGUE, "replace_component", "insert_linked_component"):
@@ -465,7 +488,7 @@ class ToolError(Exception):
 
 
 def validate_call(name, args, documents, refs, parameters, joints=None, versions=None, files=None, file_refs=None,
-                  suppression_refs=None, *, configuration_rows=None, catalogue_files=None):
+                  suppression_refs=None, *, configuration_rows=None, catalogue_files=None, materials=None):
     def reject(reason):
         raise ToolError(reason, "rejected_before_execution")
 
@@ -538,6 +561,11 @@ def validate_call(name, args, documents, refs, parameters, joints=None, versions
             reject("Use link filter attention or all, or null for attention.")
         if type(args["offset"]) is not int or not 0 <= args["offset"] <= MAX_BOX_OFFSET:
             reject("Use a nonnegative page offset within the supported range.")
+    if name == "search_materials":
+        if not isinstance(args["query"], str) or not args["query"].strip() or len(args["query"]) > 200:
+            reject("Use a material name or grade up to 200 characters.")
+        if type(args["offset"]) is not int or not 0 <= args["offset"] <= MAX_BOX_OFFSET:
+            reject("Use a nonnegative page offset within the supported range.")
     if name in (*CATALOGUE, "list_parameters", "list_joints", "list_timeline") and (type(args["offset"]) is not int or args["offset"] < 0):
         reject("Page offset must be a nonnegative integer.")
     if name in BODY_TOPOLOGY_PAGES and (type(args["offset"]) is not int or not 0 <= args["offset"] <= MAX_BOX_OFFSET):
@@ -565,10 +593,19 @@ def validate_call(name, args, documents, refs, parameters, joints=None, versions
         seen = (configuration_rows or {}).get(configuration["file_id"])
         if seen is None or seen[0] != configuration["version_id"] or configuration["row_id"] not in seen[1]:
             reject("Use an exact row returned by configuration discovery this turn.")
-    if name == "update_component_link" and not valid_update_id(args["expected_update_id"]):
+    if name == "update_component_link" and not valid_preview_id(args["expected_update_id"]):
         reject("Use null to preview or use the exact update ID returned by the preview.")
     if name == "set_component_visibility" and type(args["visible"]) is not bool:
         reject("Specify visible as true or false.")
+    if name == "set_body_material":
+        try:
+            material = MaterialRef.model_validate(args["material_ref"])
+        except ValidationError:
+            reject("Use an exact material reference from search_materials this turn.")
+        if (material.library_id, material.material_id) not in (materials or ()):
+            reject("Use an exact material reference from search_materials this turn.")
+        if not valid_preview_id(args["expected_change_id"]):
+            reject("Use null to preview or use the exact change ID returned by the preview.")
     if name == "set_parameter":
         if not all(isinstance(v, str) and v.strip() for v in args.values()):
             reject("The parameter name and both expressions must be nonempty strings.")
@@ -705,6 +742,10 @@ async def execute(store, session, run, name, args, target_name=None, assistant_t
     elif name == "set_component_visibility":
         target = args["occurrence_ref"]["document_id"]
         arguments = {"entity_token": args["occurrence_ref"]["entity_token"], "visible": args["visible"]}
+    elif name == "set_body_material":
+        target = args["body_ref"]["document_id"]
+        arguments = {"entity_token": args["body_ref"]["entity_token"],
+                     "expected_change_id": args["expected_change_id"], **args["material_ref"]}
     elif name == "get_bounding_boxes":
         target = args["target_document_id"]
         references = args["refs"]
@@ -954,12 +995,13 @@ async def execute(store, session, run, name, args, target_name=None, assistant_t
                 raise ToolError(error, "restored")
             if name in ("replace_component", "set_component_suppression", "switch_component_configuration",
                         "insert_linked_component", "update_component_link", "set_component_visibility",
-                        "set_component_isolation"):
+                        "set_component_isolation", "set_body_material"):
                 if ((kind == "tool_result" and (error.startswith(EDIT_NOT_STARTED[name]) or error == "fusion_event_unavailable"))
                         or (kind == "error" and error in ("unknown_tool", "invalid_arguments"))):
                     await store.call_state(call, "failed", error=error)
                     raise ToolError(error, "not_started")
-                if name == "update_component_link" and args["expected_update_id"] is None:
+                if (name == "update_component_link" and args["expected_update_id"] is None
+                        or name == "set_body_material" and args["expected_change_id"] is None):
                     await store.call_state(call, "failed", error=error)
                     raise ToolError(error, "read_failed")
                 operation = {"replace_component": "replacement",
@@ -968,6 +1010,7 @@ async def execute(store, session, run, name, args, target_name=None, assistant_t
                              "switch_component_configuration": "configuration switch",
                              "set_component_visibility": "component visibility change",
                              "set_component_isolation": "component isolation change",
+                             "set_body_material": "material assignment",
                              "update_component_link": "component link update"}[name]
                 await store.finish_edit(run, call, {"status": "inspection_required", "reason": error}, None,
                     f"Fusion could not verify the {operation} in {target_name} ({error}). Inspect the assembly before retrying.",
@@ -1010,6 +1053,7 @@ async def run_agent(store, client, model, session, run, prompt, starting_documen
         known_refs = set()
         known_suppression_refs = set()
         known_files = {}
+        known_materials = set()
         catalogue_files = set()
         configuration_pages = {}
         configuration_rows = {}
@@ -1086,7 +1130,8 @@ async def run_agent(store, client, model, session, run, prompt, starting_documen
                     raise ToolError("Arguments must be a valid JSON object.", "rejected_before_execution")
                 target = validate_call(proposed.name, args, known_documents, known_refs, parameter_reads,
                                        known_joints, known_versions, known_files, known_file_refs, known_suppression_refs,
-                                       configuration_rows=configuration_rows, catalogue_files=catalogue_files)
+                                       configuration_rows=configuration_rows, catalogue_files=catalogue_files,
+                                       materials=known_materials)
                 joint_read = (known_joints[(target, args["ref"]["entity_token"], args["assembly_path"], args["unit"])]
                               if proposed.name == "set_joint_limits" else None)
                 target_names = known_files if inspection_file_id(proposed.name, args) is not None else known_documents
@@ -1128,6 +1173,8 @@ async def run_agent(store, client, model, session, run, prompt, starting_documen
                         known_versions.add(row["version_id"])
                         known_files[row["file_id"]] = row["name"]
                         catalogue_files.add(row["file_id"])
+            if proposed.name == "search_materials":
+                known_materials.update((row["library_id"], row["material_id"]) for row in result["entries"])
             if proposed.name == "list_design_configurations":
                 configuration_pages[target] = {key: result[key] for key in ("version_id", "version", "total", "next_offset")}
                 version = result["version_id"]

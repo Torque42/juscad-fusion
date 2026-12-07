@@ -195,6 +195,7 @@ class RunStore:
                                         WHEN name='insert_linked_component' THEN 'Backend restarted during a linked component insertion'
                                         WHEN name='switch_component_configuration' THEN 'Backend restarted during a configuration switch'
                                         WHEN name='update_component_link' THEN 'Backend restarted during a component link update'
+                                        WHEN name='set_body_material' THEN 'Backend restarted during a material assignment'
                                         WHEN name='set_component_isolation' THEN 'Backend restarted during a component isolation change'
                                         WHEN name='set_component_visibility' THEN 'Backend restarted during a component visibility change'
                                         WHEN name='set_component_suppression' THEN 'Backend restarted during a component suppression edit'
@@ -203,8 +204,9 @@ class RunStore:
                                         WHEN name='open_saved_design' THEN 'Backend restarted while opening a saved design'
                                         ELSE 'Backend restarted during an edit to ' || (arguments->>'name') END ||
                                    COALESCE(' in ' || document_name, '') || '. Inspect the design before retrying.'
-                            FROM tool_calls WHERE run_id=r.run_id AND name IN ('set_parameter','check_motion','set_joint_limits','replace_component','insert_linked_component','switch_component_configuration','update_component_link','save_design','open_saved_design','set_component_suppression','set_component_visibility','set_component_isolation') AND status='unknown'
+                            FROM tool_calls WHERE run_id=r.run_id AND name IN ('set_parameter','check_motion','set_joint_limits','replace_component','insert_linked_component','switch_component_configuration','update_component_link','save_design','open_saved_design','set_component_suppression','set_component_visibility','set_component_isolation','set_body_material') AND status='unknown'
                                 AND (name != 'update_component_link' OR arguments->>'expected_update_id' IS NOT NULL)
+                                AND (name != 'set_body_material' OR arguments->>'expected_change_id' IS NOT NULL)
                             LIMIT 1), 'backend_restarted'), updated_at=now()
                         WHERE status IN ('running','waiting_for_fusion')
                     """)
@@ -432,6 +434,11 @@ class RunStore:
                         if plan.get("status") == "preview":
                             summary["update_preview"] = {key: plan[key] for key in (
                                 "update_id", "source_name", "configuration", "from_version", "to_version")}
+                    if call["name"] == "set_body_material" and isinstance(call["result"], dict):
+                        plan = call["result"]
+                        if plan.get("status") == "preview":
+                            summary["material_preview"] = {key: plan[key] for key in (
+                                "change_id", "material_name", "library_name", "body_name")}
                     summaries.append(summary)
                 details["calls"] = summaries
                 details["compacted"] = True
@@ -531,6 +538,15 @@ class RunStore:
                     record["arguments"] = {"apply": record["arguments"].get("expected_update_id") is not None}
                     if record["result"] is not None:
                         record["result"].pop("update_id", None)
+                if record["name"] == "search_materials" and record["result"] is not None:
+                    for row in record["result"]["entries"]:
+                        row.pop("library_id", None)
+                        row.pop("material_id", None)
+                if record["name"] == "set_body_material":
+                    record["arguments"] = {"apply": record["arguments"].get("expected_change_id") is not None}
+                    if record["result"] is not None:
+                        for key in ("library_id", "material_id", "change_id"):
+                            record["result"].pop(key, None)
                 if record["name"] in ("search_designs", "list_folder"):
                     record["arguments"].pop("target_document_id", None)
                 if record["name"] == "list_design_configurations":

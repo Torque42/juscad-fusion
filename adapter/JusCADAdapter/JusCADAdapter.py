@@ -21,7 +21,9 @@ from .files import catalogue, list_design_configurations
 from .configuration_switch import SWITCH_NOT_STARTED, switch_component_configuration
 from .component_insertion import NOT_STARTED as INSERT_NOT_STARTED, insert_linked_component
 from .component_links import list_component_links
-from .component_link_update import NOT_STARTED as LINK_UPDATE_NOT_STARTED, LinkUpdatePlans, update_component_link
+from .component_link_update import NOT_STARTED as LINK_UPDATE_NOT_STARTED, update_component_link
+from .edit_previews import EditPreviews
+from .materials import NOT_STARTED as MATERIAL_NOT_STARTED, assign_material, search_materials
 from .replacement import replace_component
 from .design_summary import design_summary
 from .bounding_boxes import get_bounding_boxes
@@ -51,7 +53,8 @@ from .transport import Adapter
 _instance = None
 EDIT_TOOLS = {"set_parameter", "set_joint_limits", "replace_component", "switch_component_configuration", "check_motion",
               "resolve_parameter_warning", "save_design", "open_saved_design", "set_component_suppression",
-              "insert_linked_component", "update_component_link", "set_component_visibility", "set_component_isolation"}
+              "insert_linked_component", "update_component_link", "set_component_visibility", "set_component_isolation",
+              "set_body_material"}
 EDIT_NOT_STARTED = {
     "open_saved_design": OPEN_NOT_STARTED,
     "insert_linked_component": INSERT_NOT_STARTED,
@@ -61,6 +64,7 @@ EDIT_NOT_STARTED = {
     "set_component_suppression": SUPPRESSION_NOT_STARTED,
     "set_component_visibility": VISIBILITY_NOT_STARTED,
     "set_component_isolation": ISOLATION_NOT_STARTED,
+    "set_body_material": MATERIAL_NOT_STARTED,
     "set_joint_limits": "Joint limits were not edited",
     "check_motion": "Sweep did not start",
 }
@@ -80,7 +84,8 @@ def backend_url():
 
 
 def is_edit_tool(tool, arguments):
-    return tool in EDIT_TOOLS and (tool != "update_component_link" or arguments["expected_update_id"] is not None)
+    confirmation_key = {"update_component_link": "expected_update_id", "set_body_material": "expected_change_id"}.get(tool)
+    return tool in EDIT_TOOLS and (confirmation_key is None or arguments[confirmation_key] is not None)
 
 
 class DocumentChanged(adsk.core.DocumentEventHandler):
@@ -189,7 +194,8 @@ class FusionAdapter:
         self.open_documents = []
         self.unavailable_documents = []
         self.background_documents = {}
-        self.link_update_plans = LinkUpdatePlans()
+        self.link_update_plans = EditPreviews()
+        self.material_plans = EditPreviews()
         self.pending_edit = None
         self.edit_session = None
         self.client = None
@@ -323,6 +329,8 @@ class FusionAdapter:
             return switch_component_configuration(doc, arguments)
         if tool == "update_component_link":
             return update_component_link(self.app, doc, target, arguments, self.link_update_plans)
+        if tool == "set_body_material":
+            return assign_material(self.app, doc, target, arguments, self.material_plans)
         if tool == "set_joint_limits":
             return set_joint_limits(doc, arguments)
         if tool == "check_motion":
@@ -333,6 +341,10 @@ class FusionAdapter:
         return result
 
     def read_tool(self, tool, target=None, arguments=None):
+        if tool == "search_materials":
+            return search_materials(self.app, arguments["query"], arguments["offset"])
+        if tool == "set_body_material":
+            return assign_material(self.app, self.target_document(target), target, arguments, self.material_plans)
         if tool == "update_component_link":
             return update_component_link(self.app, self.target_document(target), target, arguments, self.link_update_plans)
         if tool in ("search_designs", "list_folder"):

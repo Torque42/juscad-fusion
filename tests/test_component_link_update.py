@@ -3,7 +3,8 @@ import unittest
 from types import SimpleNamespace as Obj
 from unittest.mock import Mock, patch
 
-from adapter.JusCADAdapter.component_link_update import LinkUpdatePlans, update_component_link
+from adapter.JusCADAdapter.component_link_update import update_component_link
+from adapter.JusCADAdapter.edit_previews import EditPreviews
 from adapter.JusCADAdapter.inspection import InspectionError
 
 
@@ -42,7 +43,7 @@ class ComponentLinkUpdateTests(unittest.TestCase):
         self.old.latestVersion = self.latest
         self.latest.latestVersion = self.latest
         self.ref = self.Reference(parentDocument=self.doc, dataFile=self.old, write=Mock(side_effect=self.advance))
-        self.plans = LinkUpdatePlans()
+        self.plans = EditPreviews()
         self.first = self.placement("Block:1")
         self.second = self.placement("Block:2")
         self.local = self.placement("Anchor:1", ref=False)

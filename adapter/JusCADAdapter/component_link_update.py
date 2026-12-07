@@ -1,11 +1,9 @@
 """Plan and verify an in-place update of an assembly-owned Fusion reference."""
 
-import re
-from collections import OrderedDict
 from dataclasses import dataclass
-from secrets import token_hex
 
 from .diagnostics import event
+from .edit_previews import valid_preview_id
 from .inspection import InspectionError, READ_ERRORS, resolve_entity
 from .replacement import pose, same_pose
 from .result_budget import MAX_BYTES, ResultBudget, json_size
@@ -14,40 +12,10 @@ from .result_budget import MAX_BYTES, ResultBudget, json_size
 NOT_STARTED = "Component link update did not start"
 
 
-def valid_update_id(value):
-    return value is None or isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
-
-
 def valid_arguments(args):
     return (isinstance(args, dict) and set(args) == {"entity_token", "expected_update_id"}
             and isinstance(args["entity_token"], str) and bool(args["entity_token"].strip())
-            and valid_update_id(args["expected_update_id"]))
-
-
-class LinkUpdatePlans:
-    def __init__(self):
-        self.plans = OrderedDict()
-
-    def matches(self, update_id, signature, design, placements):
-        plan = self.plans.get(update_id)
-        if plan is None or plan[0] != signature:
-            return False
-        try:
-            return all(resolve_entity(design, token) == placements[path].occurrence
-                       for path, token in plan[1].items())
-        except InspectionError:
-            return False
-
-    def remember(self, signature, design, placements, affected):
-        for update_id in reversed(self.plans):
-            if self.matches(update_id, signature, design, placements):
-                self.plans.move_to_end(update_id)
-                return update_id
-        update_id = token_hex(32)
-        self.plans[update_id] = (signature, {path: placements[path].token for path in affected})
-        if len(self.plans) > 64:
-            self.plans.popitem(last=False)
-        return update_id
+            and valid_preview_id(args["expected_update_id"]))
 
 
 @dataclass
@@ -299,12 +267,13 @@ def update_component_link(app, doc, document_id, args, plans):
         target_placement = before[target.fullPathName]
         latest, row, result, signature = _preview(doc, document_id, target_placement, before)
         source_id, version_id = latest.id, latest.versionId
+        scope = {path: before[path].occurrence for path in result["affected_placements"]}
         expected = args["expected_update_id"]
         if expected is None:
             if result["status"] == "preview":
-                result["update_id"] = plans.remember(signature, design, before, result["affected_placements"])
+                result["update_id"] = plans.remember(signature, design, scope)
             return result
-        if result["status"] != "preview" or not plans.matches(expected, signature, design, before):
+        if result["status"] != "preview" or not plans.matches(expected, signature, design, scope):
             raise ValueError("The reference, latest version, or affected placements changed. Preview again before updating.")
         _check_write_context(app, doc)
         variant_version_id, variant_version = version_id, result["to_version"]
@@ -315,7 +284,8 @@ def update_component_link(app, doc, document_id, args, plans):
             before, components = _placements(doc, design)
             target_placement = before[resolve_entity(design, args["entity_token"]).fullPathName]
             _, _, result, observed = _preview(doc, document_id, target_placement, before)
-            if observed != signature or not plans.matches(expected, observed, design, before):
+            scope = {path: before[path].occurrence for path in result["affected_placements"]}
+            if observed != signature or not plans.matches(expected, observed, design, scope):
                 raise ValueError("The reference, latest version, or affected placements changed. Preview again before updating.")
         result["update_id"] = expected
         joints_before = _joint_inventory(design, components)

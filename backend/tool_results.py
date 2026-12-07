@@ -1,12 +1,17 @@
 """Common wire types and encoding for Fusion tool results."""
 
 import json
+import re
 
 from pydantic import BaseModel, ConfigDict, Field
 
 
 def model_json(value):
     return json.dumps(value, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+
+
+def valid_preview_id(value):
+    return value is None or isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
 
 
 class ToolResultField(BaseModel):

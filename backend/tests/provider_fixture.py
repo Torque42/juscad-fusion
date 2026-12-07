@@ -22,7 +22,7 @@ def reply(answer):
 
 @app.post("/v1/responses")
 async def respond(body: dict, request: Request):
-    assert {t["name"] for t in body["tools"]} == {"list_timeline", "open_saved_design", "list_component_links", "update_component_link", "select_entities", "replace_component", "switch_component_configuration", "insert_linked_component", "set_component_suppression", "set_component_visibility", "set_component_isolation", "list_folder", "search_designs", "list_design_configurations", "set_joint_limits", "check_motion", "list_joints", "check_target_interference", "check_assembly", "read_chat_turn", "list_open_documents", "get_active_document_name", "get_design_summary", "get_selection", "inspect_entity", "measure_distance", "measure_angle", "get_bounding_boxes", "list_body_faces", "list_body_edges", "list_body_vertices", "list_body_holes", "get_physical_properties", "list_parameters", "get_fusion_expression_reference", "set_parameter", "save_design"}
+    assert {t["name"] for t in body["tools"]} == {"list_timeline", "open_saved_design", "list_component_links", "update_component_link", "select_entities", "replace_component", "switch_component_configuration", "insert_linked_component", "set_component_suppression", "set_component_visibility", "set_component_isolation", "search_materials", "set_body_material", "list_folder", "search_designs", "list_design_configurations", "set_joint_limits", "check_motion", "list_joints", "check_target_interference", "check_assembly", "read_chat_turn", "list_open_documents", "get_active_document_name", "get_design_summary", "get_selection", "inspect_entity", "measure_distance", "measure_angle", "get_bounding_boxes", "list_body_faces", "list_body_edges", "list_body_vertices", "list_body_holes", "get_physical_properties", "list_parameters", "get_fusion_expression_reference", "set_parameter", "save_design"}
     visibility = next(tool["parameters"] for tool in body["tools"] if tool["name"] == "set_component_visibility")
     assert set(visibility["required"]) == {"occurrence_ref", "visible"}
     assert visibility["properties"]["visible"] == {"type": "boolean"}
@@ -31,6 +31,8 @@ async def respond(body: dict, request: Request):
     assert {tuple(branch["required"]) for branch in isolation["properties"]["target"]["anyOf"]} == {
         ("document_id",), ("document_id", "entity_token"),
     }
+    assignment = next(tool["parameters"] for tool in body["tools"] if tool["name"] == "set_body_material")
+    assert set(assignment["required"]) == {"body_ref", "material_ref", "expected_change_id"}
     inputs = body["input"]
     prompt = next(item["content"] for item in reversed(inputs) if item.get("role") == "user")
     last = inputs[-1]
@@ -124,6 +126,19 @@ async def respond(body: dict, request: Request):
                             "already_isolated": f'{result["occurrence_path"]} is already isolated.',
                             "exited": "Exited isolation.",
                             "not_isolated": "No component placement is isolated."}[result["status"]])
+        elif inputs[-2]["name"] == "search_materials":
+            candidate = next(entry for entry in result["entries"] if entry["exact"])
+            selection = json.loads(inputs[-3]["output"])["items"][0]["ref"]
+            change_id = None
+            if prompt == "yes, assign it to both placements":
+                recorded = next(i["content"] for i in reversed(inputs)
+                                if i.get("content", "").startswith("Recorded turn: "))
+                change_id = json.loads(recorded.removeprefix("Recorded turn: "))["calls"][-1]["result"]["change_id"]
+            output = call("set_body_material", body_ref=selection, expected_change_id=change_id,
+                          material_ref={key: candidate[key] for key in ("library_id", "material_id")})
+        elif inputs[-2]["name"] == "set_body_material":
+            output = (reply("Apply to " + ", ".join(result["affected_placements"]) + "?") if result["status"] == "preview"
+                      else reply(f'{result["material_name"]}, {result["mass_kg"]:g} kg per body.'))
         elif inputs[-2]["name"] == "replace_component":
             output = reply("Replaced " + result["before"] + " with " + result["after"])
         elif inputs[-2]["name"] == "insert_linked_component":
@@ -149,6 +164,8 @@ async def respond(body: dict, request: Request):
                               visible=prompt.startswith("show"))
             elif prompt == "isolate the selected component":
                 output = call("set_component_isolation", target=result["items"][0]["ref"])
+            elif prompt in ("assign the selected body to Aluminum 6061", "yes, assign it to both placements"):
+                output = call("search_materials", query="Aluminum 6061", offset=0)
             elif prompt in ("update the selected link", "yes, update both copies"):
                 expected = None
                 if prompt == "yes, update both copies":
@@ -318,7 +335,8 @@ async def respond(body: dict, request: Request):
         output = call("list_open_documents")
     elif prompt in ("physical properties of my selected occurrence", "switch selected component to 40 mm",
                     "update the selected link", "yes, update both copies",
-                    "hide the selected component", "show the selected component", "isolate the selected component"):
+                    "hide the selected component", "show the selected component", "isolate the selected component",
+                    "assign the selected body to Aluminum 6061", "yes, assign it to both placements"):
         output = call("get_selection")
     elif prompt == "exit isolation":
         start = json.loads(inputs[-2]["content"])

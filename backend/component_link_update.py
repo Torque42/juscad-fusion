@@ -1,15 +1,10 @@
 """Validate Fusion reference update plans and verified outcomes."""
 
-import re
 from typing import Literal
 
 from pydantic import Field
 
-from .tool_results import ToolResultField, fits_result_budget
-
-
-def valid_update_id(value):
-    return value is None or isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+from .tool_results import ToolResultField, fits_result_budget, valid_preview_id
 
 
 class LinkUpdatePlan(ToolResultField):
@@ -44,7 +39,7 @@ def valid_link_update(result, expected):
             return False
         schema = LinkUpdatePlan if expected is None else LinkUpdateOutcome
         row = schema.model_validate(result)
-        if (not valid_update_id(row.update_id) or not all(row.affected_placements)
+        if (not valid_preview_id(row.update_id) or not all(row.affected_placements)
                 or len(set(row.affected_placements)) != len(row.affected_placements)):
             return False
         if row.status == "already_current":

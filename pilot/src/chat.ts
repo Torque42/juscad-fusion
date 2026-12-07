@@ -93,9 +93,9 @@ export function renderTurn(turn: Turn, previous?: HTMLElement): HTMLElement {
   if (turn.status !== "completed" && !(pending && turn.status === "running")) {
     const lastCall = turn.tool_calls.at(-1);
     const tool = lastCall?.name ?? "";
-    const updatingLink = tool === "update_component_link" && lastCall?.arguments.apply;
+    const applyingPreview = ["update_component_link", "set_body_material"].includes(tool) && lastCall?.arguments.apply;
     const fusionPhase = tool === "open_saved_design" ? "Opening in Fusion…" :
-      (updatingLink || ["set_parameter", "set_joint_limits", "replace_component", "insert_linked_component", "switch_component_configuration", "set_component_suppression", "set_component_visibility", "set_component_isolation", "check_motion", "save_design"].includes(tool)
+      (applyingPreview || ["set_parameter", "set_joint_limits", "replace_component", "insert_linked_component", "switch_component_configuration", "set_component_suppression", "set_component_visibility", "set_component_isolation", "check_motion", "save_design"].includes(tool)
         ? "Updating Fusion…" : "Reading from Fusion…");
     const phase = turn.status === "running" && turn.tool_calls.some(c => ["dispatched","received"].includes(c.status))
       ? fusionPhase : phases[turn.status] ?? turn.status;
