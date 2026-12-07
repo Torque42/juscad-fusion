@@ -16,7 +16,7 @@ from .assembly_checks import CHECKS, valid_assembly_result
 from .body_topology import BODY_TOPOLOGY_PAGES, valid_topology_page
 from .bounding_boxes import MAX_OFFSET as MAX_BOX_OFFSET, valid_bounding_boxes
 from .design_summary import valid_summary
-from .files import CataloguePage, Replacement
+from .files import CataloguePage, Replacement, valid_configuration_page
 from .angle import AngleResult
 from .distance import DistanceResult
 from .duplicate_placements import valid_duplicate_placements
@@ -48,6 +48,10 @@ TOOL_DESCRIPTIONS = {
                       "Follow next_offset. Nonzero unreadable_collections means coverage was incomplete.",
     "list_folder": "Browse immediate folders and saved designs. Use null folder_id for the project root or a returned folder ID. "
                    "Use the same target_document_id and project scope as search_designs. Start at offset 0 and follow next_offset.",
+    "list_design_configurations": "Read configuration names and row IDs from the latest saved source version reported "
+                                  "by Fusion. Use a file_id from saved design discovery this turn. Start at offset 0 and "
+                                  "follow next_offset. Restart at 0 if the saved version changes. The version ID "
+                                  "identifies the source design containing the table.",
     "replace_component": "Replace one independent top-level external occurrence on explicit request. Use its exact current-turn "
                          "occurrence_ref and a replacement_version_id returned by saved design discovery this turn. "
                          "Resolve ambiguity with the engineer. Joints and pattern membership block replacement.",
@@ -182,6 +186,8 @@ CATALOGUE_SCOPE = {"target_document_id": {"type": ["string", "null"]},
 PARAMETERS = {
     "search_designs": {**CATALOGUE_SCOPE, "query": {"type": "string", "minLength": 1}},
     "list_folder": {**CATALOGUE_SCOPE, "folder_id": {"type": ["string", "null"]}},
+    "list_design_configurations": {"file_id": {"type": "string", "minLength": 1},
+                                   "offset": {"type": "integer", "minimum": 0, "maximum": MAX_BOX_OFFSET}},
     "replace_component": {"occurrence_ref": REF_SCHEMA, "replacement_version_id": {"type": "string"}},
     "set_component_suppression": {"ref": {"anyOf": [REF_SCHEMA, SUPPRESSION_REF_SCHEMA]}, "suppressed": {"type": "boolean"}},
     "set_joint_limits": {"ref": REF_SCHEMA, "assembly_path": {"type": ["string", "null"]},
@@ -229,6 +235,8 @@ EXPRESSION_REFERENCE = (BACKEND_DIR / "references" / "fusion_design_expressions.
 
 
 def valid_result(tool, result, target=None, args=None, *, file_id=None):
+    if tool == "list_design_configurations":
+        return valid_configuration_page(result, args)
     if tool == "get_bounding_boxes":
         return valid_bounding_boxes(result, target, args)
     if tool in BODY_TOPOLOGY_PAGES:
@@ -385,6 +393,13 @@ def validate_call(name, args, documents, refs, parameters, joints=None, versions
         argument_shapes += (set(keys) - {"append"},)
     if not isinstance(args, dict) or set(args) not in argument_shapes:
         reject(f"{name} requires exactly these arguments: {', '.join(keys) or '(none)'}.")
+    if name == "list_design_configurations":
+        file_id = args["file_id"]
+        if not isinstance(file_id, str) or file_id not in (files or ()):
+            reject("Use a saved design's file_id from discovery this turn.")
+        if type(args["offset"]) is not int or not 0 <= args["offset"] <= MAX_BOX_OFFSET:
+            reject("Use a nonnegative page offset within the supported range.")
+        return file_id
     if name == "get_physical_properties":
         ref = args["target"]
         if (not isinstance(ref, dict) or set(ref) not in ({"document_id"}, set(REF_PROPERTIES))
@@ -509,14 +524,15 @@ class PendingCall:
 
 
 def inspection_file_id(name, args):
-    if name == "get_design_summary":
+    if name in ("get_design_summary", "list_design_configurations"):
         return args.get("file_id")
     if name == "inspect_entity":
         return args["ref"].get("file_id")
     return None
 
 
-async def execute(store, session, run, name, args, target_name=None, assistant_text=None, joint_read=None, model_call_id=None):
+async def execute(store, session, run, name, args, target_name=None, assistant_text=None, joint_read=None, model_call_id=None,
+                  *, configuration_continuation=None):
     if name == "check_assembly" and args["checks"] is not None:
         args = {**args, "checks": list(dict.fromkeys(args["checks"]))}
     call = await store.add_call(run, name, args, assistant_text, target_name, model_call_id)
@@ -576,6 +592,10 @@ async def execute(store, session, run, name, args, target_name=None, assistant_t
     elif name == "get_design_summary":
         target = args.get("target_document_id")
         arguments = {}
+    elif name == "list_design_configurations":
+        target = None
+        arguments = {"offset": args["offset"],
+                      "expected_version_id": configuration_continuation["version_id"] if configuration_continuation else None}
     elif name == "get_physical_properties":
         target = args["target"]["document_id"]
         arguments = {key: value for key, value in args["target"].items() if key != "document_id"}
@@ -649,7 +669,11 @@ async def execute(store, session, run, name, args, target_name=None, assistant_t
                 error = "adapter_has_no_record"
             elif kind == "tool_result" and "result" in message:
                 result = message["result"]
-                if valid_result(name, result, target, arguments if name == "set_joint_limits" else args, file_id=file_id):
+                result_arguments = arguments if name in ("set_joint_limits", "list_design_configurations") else args
+                if name == "list_design_configurations" and configuration_continuation:
+                    result_arguments = {**arguments, "expected_version": configuration_continuation["version"],
+                                        "expected_total": configuration_continuation["total"]}
+                if valid_result(name, result, target, result_arguments, file_id=file_id):
                     if name == "save_design":
                         status = result["status"]
                         document = result["document_name"]
@@ -803,6 +827,7 @@ async def run_agent(store, client, model, session, run, prompt, starting_documen
         known_refs = set()
         known_suppression_refs = set()
         known_files = {}
+        configuration_pages = {}
         known_file_refs = set()
         known_versions = set()
         known_joints = {}
@@ -879,8 +904,15 @@ async def run_agent(store, client, model, session, run, prompt, starting_documen
                 joint_read = (known_joints[(target, args["ref"]["entity_token"], args["assembly_path"], args["unit"])]
                               if proposed.name == "set_joint_limits" else None)
                 target_names = known_files if inspection_file_id(proposed.name, args) is not None else known_documents
+                continuation = None
+                if proposed.name == "list_design_configurations" and args["offset"] > 0:
+                    continuation = configuration_pages.get(target)
+                    if continuation is None or args["offset"] != continuation["next_offset"]:
+                        raise ToolError("Start configuration discovery at offset 0 and follow the returned next_offset.",
+                                        "rejected_before_execution")
                 result = await execute(store, session, run, proposed.name, args, target_names.get(target),
-                                       response.output_text or None, joint_read, proposed.call_id)
+                                       response.output_text or None, joint_read, proposed.call_id,
+                                       configuration_continuation=continuation)
             except ToolError as exc:
                 event("tool.failure", run_id=run, tool=proposed.name, execution=exc.output["execution"])
                 if exc.output["execution"] == "rejected_before_execution":
@@ -906,6 +938,8 @@ async def run_agent(store, client, model, session, run, prompt, starting_documen
                     if row["kind"] == "design":
                         known_versions.add(row["version_id"])
                         known_files[row["file_id"]] = row["name"]
+            if proposed.name == "list_design_configurations":
+                configuration_pages[target] = {key: result[key] for key in ("version_id", "version", "total", "next_offset")}
             if proposed.name in ("replace_component", "set_component_suppression"):
                 known_refs.clear()
                 known_file_refs.clear()

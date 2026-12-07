@@ -22,7 +22,7 @@ def reply(answer):
 
 @app.post("/v1/responses")
 async def respond(body: dict, request: Request):
-    assert {t["name"] for t in body["tools"]} == {"list_timeline", "select_entities", "replace_component", "set_component_suppression", "list_folder", "search_designs", "set_joint_limits", "check_motion", "list_joints", "check_target_interference", "check_assembly", "read_chat_turn", "list_open_documents", "get_active_document_name", "get_design_summary", "get_selection", "inspect_entity", "measure_distance", "measure_angle", "get_bounding_boxes", "list_body_faces", "list_body_edges", "list_body_vertices", "list_body_holes", "get_physical_properties", "list_parameters", "get_fusion_expression_reference", "set_parameter", "save_design"}
+    assert {t["name"] for t in body["tools"]} == {"list_timeline", "select_entities", "replace_component", "set_component_suppression", "list_folder", "search_designs", "list_design_configurations", "set_joint_limits", "check_motion", "list_joints", "check_target_interference", "check_assembly", "read_chat_turn", "list_open_documents", "get_active_document_name", "get_design_summary", "get_selection", "inspect_entity", "measure_distance", "measure_angle", "get_bounding_boxes", "list_body_faces", "list_body_edges", "list_body_vertices", "list_body_holes", "get_physical_properties", "list_parameters", "get_fusion_expression_reference", "set_parameter", "save_design"}
     inputs = body["input"]
     prompt = next(item["content"] for item in reversed(inputs) if item.get("role") == "user")
     last = inputs[-1]
@@ -32,6 +32,10 @@ async def respond(body: dict, request: Request):
         if "execution" in result and "error" in result:
             if prompt == "repeated invalid call" and body["tool_choice"] != "none":
                 output = call("unknown_tool")
+            elif prompt == "list pulley configurations" and result["execution"] == "rejected_before_execution":
+                previous = json.loads(inputs[-2]["arguments"])
+                assert previous["offset"] == 1 and "offset 0" in result["error"]
+                output = call("list_design_configurations", file_id=previous["file_id"], offset=0)
             else:
                 output = reply(result["execution"] + ": " + result["error"])
         elif inputs[-2]["name"] == "read_chat_turn":
@@ -77,6 +81,13 @@ async def respond(body: dict, request: Request):
                 output = reply("Open designs: " + ", ".join(names) if names else "No open designs.")
         elif inputs[-2]["name"] == "search_designs" and prompt == "inspect saved pulley":
             output = call("get_design_summary", target_document_id=None, file_id=result["entries"][0]["file_id"])
+        elif inputs[-2]["name"] == "search_designs" and prompt == "list pulley configurations":
+            output = call("list_design_configurations", file_id=result["entries"][0]["file_id"], offset=1)
+        elif inputs[-2]["name"] == "list_design_configurations":
+            if result["next_offset"] is not None:
+                output = call("list_design_configurations", file_id=result["file_id"], offset=result["next_offset"])
+            else:
+                output = reply(f'{result["name"]} has {result["total"]} configurations.')
         elif inputs[-2]["name"] == "search_designs":
             output = call("get_selection")
         elif inputs[-2]["name"] == "set_component_suppression":
@@ -231,10 +242,10 @@ async def respond(body: dict, request: Request):
         else:
             name = result["name"]
             output = reply(f"The active design is {name}." if name is not None else "No design is active.")
-    elif prompt in ("replace the selected pulley", "inspect saved pulley"):
+    elif prompt in ("replace the selected pulley", "inspect saved pulley", "list pulley configurations"):
         start = json.loads(inputs[-2]["content"])
         output = call("search_designs", query="pulley", project=None, offset=0,
-                      target_document_id=None if prompt == "inspect saved pulley" else start["starting_document_id"])
+                      target_document_id=start["starting_document_id"] if prompt == "replace the selected pulley" else None)
     elif prompt.startswith(("suppress occurrence ", "restore occurrence ")):
         start = json.loads(inputs[-2]["content"])
         output = call("get_design_summary", target_document_id=start["starting_document_id"], file_id=None)

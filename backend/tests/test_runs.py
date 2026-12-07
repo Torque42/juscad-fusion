@@ -618,6 +618,41 @@ class RunTests(BackendServerCase):
         self.assertEqual(stored["arguments"], {"target_document_id": None, "file_id": "pulley"})
         self.assertEqual(stored["result"], summary)
 
+    async def test_configuration_discovery_pins_pages_and_keeps_row_ids_internal(self):
+        ws, _, adapter = await self.connect_design()
+        _, turn = await self.submit(adapter, "list pulley configurations")
+        run = turn["run_id"]
+        cmd = json.loads(await asyncio.wait_for(ws.recv(), 5))
+        self.assertEqual(cmd["tool"], "search_designs")
+        entry = {"kind": "design", "name": "Pulley", "path": "Library/Pulley", "file_id": "pulley",
+                 "version": 2, "version_id": "pulley-v2"}
+        await self.send(ws, "tool_result", run_id=run, tool_call_id=cmd["tool_call_id"],
+                        result={"entries": [entry], "next_offset": None, "unreadable_collections": 0,
+                                "folder_id": "root", "project": "Library", "project_id": "library"})
+        for offset, (name, identity, next_offset, expected) in enumerate(
+                (("20 mm", "row-a", 1, None), ("40 mm", "row-b", None, "pulley-v3"))):
+            cmd = json.loads(await asyncio.wait_for(ws.recv(), 5))
+            self.assertEqual((cmd["tool"], cmd["arguments"]), ("list_design_configurations", {
+                "file_id": "pulley", "offset": offset, "expected_version_id": expected}))
+            self.assertNotIn("target_document_id", cmd)
+            await self.send(ws, "tool_result", run_id=run, tool_call_id=cmd["tool_call_id"],
+                            result={"file_id": "pulley", "name": "Pulley", "version": 3, "version_id": "pulley-v3",
+                                    "configured": True, "total": 2, "next_offset": next_offset,
+                                    "configurations": [{"name": name, "row_id": identity}]})
+        trace = await self.state(run, "completed")
+        self.assertEqual(trace["answer"], "Pulley has 2 configurations.")
+        rejected = trace["tool_calls"][1]
+        self.assertEqual(rejected["status"], "failed")
+        self.assertIn("Start configuration discovery at offset 0", rejected["error"])
+        configuration_calls = trace["tool_calls"][2:]
+        self.assertEqual([c["result"]["configurations"] for c in configuration_calls],
+                         [[{"name": "20 mm"}], [{"name": "40 mm"}]])
+        for field in ("row_id", "file_id", "version_id", "expected_version_id"):
+            self.assertNotIn(field, json.dumps(configuration_calls))
+        stored = await self.app.state.store.pool.fetchrow(
+            "SELECT result FROM tool_calls WHERE run_id=$1 AND name='list_design_configurations' AND arguments->>'offset'='1'", run)
+        self.assertEqual(stored["result"]["configurations"], [{"name": "40 mm", "row_id": "row-b"}])
+
     async def test_selection_to_summary_across_a_tab_switch(self):
         ws, _, adapter = await self.connect_design()
         _, turn = await self.submit(adapter, "summarize the selected design")

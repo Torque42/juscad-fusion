@@ -15,7 +15,7 @@ import adsk.fusion
 from .diagnostics import ADAPTER_BUILD, close_log, event as trace_event, open_log, tool_context
 from .component_suppression import NOT_STARTED as SUPPRESSION_NOT_STARTED
 from .component_suppression import SuppressionRolledBack, SuppressionUnverified, set_component_suppression
-from .files import catalogue
+from .files import catalogue, list_design_configurations
 from .replacement import replace_component
 from .design_summary import design_summary
 from .bounding_boxes import get_bounding_boxes
@@ -249,6 +249,8 @@ class FusionAdapter:
     def read_tool(self, tool, target=None, arguments=None):
         if tool in ("search_designs", "list_folder"):
             return catalogue(self.app.data, self.target_document(target) if target else None, tool, arguments)
+        if tool == "list_design_configurations":
+            return list_design_configurations(self.app.data, **arguments)
         if tool == "get_active_document_name":
             doc = self.active_design_document()
             return {"name": doc.name if doc else None}

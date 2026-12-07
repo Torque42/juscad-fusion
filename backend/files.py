@@ -1,9 +1,10 @@
-"""Wire results for saved design discovery and verified replacement."""
+"""Wire results for saved design discovery, configurations and verified replacement."""
 from typing import Literal
 
 from pydantic import Field
 
-from .tool_results import ToolResultField
+from .bounding_boxes import MAX_OFFSET
+from .tool_results import ToolResultField, fits_result_budget
 
 
 class DesignEntry(ToolResultField):
@@ -29,6 +30,46 @@ class CataloguePage(ToolResultField):
     entries: list[DesignEntry | FolderEntry] = Field(max_length=100)
     next_offset: int | None
     unreadable_collections: int = Field(ge=0)
+
+
+class ConfigurationRow(ToolResultField):
+    name: str = Field(min_length=1)
+    row_id: str = Field(min_length=1)
+
+
+class ConfigurationPage(ToolResultField):
+    file_id: str = Field(min_length=1)
+    name: str = Field(min_length=1)
+    version_id: str = Field(min_length=1)
+    version: int = Field(ge=1)
+    configured: bool
+    total: int = Field(ge=0, le=MAX_OFFSET)
+    configurations: list[ConfigurationRow] = Field(max_length=100)
+    next_offset: int | None = Field(gt=0, le=MAX_OFFSET)
+
+    def matches(self, args):
+        offset = args["offset"]
+        end = offset + len(self.configurations)
+        expected_next = end if end < self.total else None
+        ids = {row.row_id for row in self.configurations}
+        return (self.file_id == args["file_id"]
+                and args.get("expected_version_id") in (None, self.version_id)
+                and args.get("expected_version", self.version) == self.version
+                and args.get("expected_total", self.total) == self.total
+                and self.configured == (self.total > 0)
+                and (offset == 0 or offset < self.total)
+                and len(self.configurations) <= max(0, self.total - offset)
+                and self.next_offset == expected_next
+                and (self.next_offset is None or bool(self.configurations))
+                and len(ids) == len(self.configurations)
+                and all(row.name.strip() and row.row_id.strip() for row in self.configurations))
+
+
+def valid_configuration_page(result, args):
+    try:
+        return fits_result_budget(result) and ConfigurationPage.model_validate(result).matches(args)
+    except (ValueError, TypeError, KeyError, RecursionError):
+        return False
 
 
 class Replacement(ToolResultField):

@@ -1,7 +1,69 @@
 """Read the Fusion hub catalogue without opening or activating a design."""
 
-from .inspection import InspectionError
-from .result_budget import MAX_BYTES, json_size
+from .bounding_boxes import MAX_OFFSET
+from .inspection import InspectionError, READ_ERRORS
+from .result_budget import MAX_BYTES, ResultBudget, json_size
+
+
+def valid_configuration_arguments(target, args):
+    if target is not None or not isinstance(args, dict) or set(args) != {"file_id", "offset", "expected_version_id"}:
+        return False
+    file_id, offset, expected = args["file_id"], args["offset"], args["expected_version_id"]
+    return (isinstance(file_id, str) and bool(file_id.strip())
+            and type(offset) is int and 0 <= offset <= MAX_OFFSET
+            and ((offset == 0 and expected is None)
+                 or (offset > 0 and isinstance(expected, str) and bool(expected.strip()))))
+
+
+def list_design_configurations(data, file_id, offset, expected_version_id):
+    from adsk.fusion import ConfigurationTopTable
+
+    try:
+        file = data.findFileById(file_id)
+        if not file or file.id != file_id or file.fileExtension.casefold() != "f3d":
+            raise InspectionError("Saved Fusion design is unavailable.")
+        latest = file.latestVersion
+        if not latest or latest.id != file_id or not latest.isComplete or not latest.versionId:
+            raise InspectionError("The latest saved Fusion design is unavailable or still processing.")
+        if expected_version_id is not None and latest.versionId != expected_version_id:
+            raise InspectionError("The saved design version changed. Restart configuration discovery at offset 0.")
+        if latest.isConfiguration:
+            raise InspectionError("Choose the configured source design to list its configuration rows.")
+
+        configured = latest.isConfiguredDesign
+        total = 0
+        if configured:
+            table = ConfigurationTopTable.cast(latest.configurationTable)
+            rows = table.rows if table else None
+            total = rows.count if rows is not None else 0
+            if total < 1:
+                raise InspectionError("Fusion could not read the saved configuration table.")
+        result = {"file_id": file_id, "name": latest.name, "version_id": latest.versionId,
+                  "version": latest.versionNumber, "configured": configured, "total": total,
+                  "configurations": [], "next_offset": MAX_OFFSET}
+    except READ_ERRORS as exc:
+        raise InspectionError("Fusion could not read the saved design's configuration inventory.") from exc
+
+    try:
+        budget = ResultBudget(result)
+    except ValueError as exc:
+        raise InspectionError("Configuration inventory metadata exceeds the result limit.") from exc
+    items = result["configurations"]
+    for index in range(offset, min(total, offset + 100)):
+        try:
+            row = rows.item(index)
+            name, row_id = row.name, row.id
+            if not (isinstance(name, str) and name.strip() and isinstance(row_id, str) and row_id.strip()):
+                raise ValueError("Configuration row identity is unavailable")
+        except READ_ERRORS as exc:
+            raise InspectionError("Fusion could not read a saved configuration row.") from exc
+        if not budget.append(items, {"name": name, "row_id": row_id}):
+            if not items:
+                raise InspectionError("A configuration row exceeds the result limit.")
+            break
+    end = offset + len(items)
+    result["next_offset"] = end if end < total else None
+    return result
 
 
 def project_for(data, doc, selector):

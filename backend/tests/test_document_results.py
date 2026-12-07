@@ -223,6 +223,33 @@ class DocumentResultTests(unittest.TestCase):
             with self.subTest(change=change):
                 self.assertFalse(valid_result(tool, result | change, args=document))
 
+    def test_configuration_page_validates_saved_lineage_version_and_progress(self):
+        tool = "list_design_configurations"
+        args = {"file_id": "pulley", "offset": 0}
+        self.assertEqual(validate_call(tool, args, {}, set(), {}, files={"pulley": "Pulley"}), "pulley")
+        for bad in (args | {"file_id": "unknown"}, args | {"offset": True}, args | {"offset": 2**53},
+                    args | {"version_id": "v3"}):
+            with self.assertRaises(ToolError):
+                validate_call(tool, bad, {}, set(), {}, files={"pulley": "Pulley"})
+        row = {"name": "40 mm", "row_id": "row"}
+        page = {"file_id": "pulley", "version": 3, "version_id": "v3", "name": "Pulley",
+                "configured": True, "total": 2, "configurations": [row], "next_offset": 1}
+        self.assertTrue(valid_result(tool, page, args=args))
+        for change in ({"file_id": "other"}, {"configured": False}, {"configurations": []},
+                       {"next_offset": None}, {"configurations": [row, row], "next_offset": None},
+                       {"configurations": [row | {"row_id": " "}]}):
+            self.assertFalse(valid_result(tool, page | change, args=args), change)
+        continued = page | {"next_offset": None}
+        self.assertTrue(valid_result(tool, continued, args=args | {"offset": 1, "expected_version_id": "v3"}))
+        self.assertFalse(valid_result(tool, continued, args=args | {"offset": 1, "expected_version_id": "v2"}))
+        empty = page | {"total": 0, "configurations": [], "next_offset": None}
+        self.assertFalse(valid_result(tool, empty, args=args))
+        self.assertTrue(valid_result(tool, empty | {"configured": False}, args=args))
+        pin = args | {"offset": 1, "expected_version_id": "v3", "expected_version": 3, "expected_total": 2}
+        self.assertFalse(valid_result(tool, empty | {"configured": False}, args=pin))
+        self.assertFalse(valid_result(tool, continued | {"version": 4}, args=pin))
+        self.assertFalse(valid_result(tool, continued | {"total": 3, "next_offset": 2}, args=pin))
+
     def test_saved_scopes_require_discovered_file_and_exact_issued_reference(self):
         files = {"lineage": "Rotor"}
         document_refs = {("lineage", "doc-token")}

@@ -391,6 +391,19 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.call("saved", **fields), result)
         self.assertTrue(self.dispatched.empty())
 
+    async def test_configuration_lookup_requires_saved_scope_and_typed_arguments(self):
+        tool = "list_design_configurations"
+        args = {"file_id": "lineage", "offset": 0, "expected_version_id": None}
+        fields = {"tool": tool, "arguments": args}
+        for bad in ({"target_document_id": "a"}, {"arguments": args | {"offset": True}},
+                    {"arguments": args | {"file_id": ""}}, {"arguments": args | {"offset": 2**53}},
+                    {"arguments": args | {"expected_version_id": "v1"}}, {"arguments": args | {"offset": 1}},
+                    {"arguments": {"file_id": "lineage"}}):
+            self.assertEqual((await self.call("config", **(fields | bad)))["code"], "invalid_arguments")
+        continuation = args | {"offset": 1, "expected_version_id": "v1"}
+        self.assertEqual((await self.call("config", tool=tool, arguments=continuation))["type"], "tool_received")
+        self.assertEqual(await self.dispatched_call(tool, None, continuation), "config")
+
     async def test_measurement_replay_preserves_input_order(self):
         args = {"first_token": "face:1", "second_token": "face:2"}
         reverse = {"first_token": "face:2", "second_token": "face:1"}

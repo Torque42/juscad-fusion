@@ -507,6 +507,13 @@ class RunStore:
                     record["arguments"] = {}
                 if record["name"] in ("search_designs", "list_folder"):
                     record["arguments"].pop("target_document_id", None)
+                if record["name"] == "list_design_configurations":
+                    record["arguments"].pop("file_id", None)
+                    if record["result"] is not None:
+                        record["result"].pop("file_id")
+                        record["result"].pop("version_id")
+                        for row in record["result"]["configurations"]:
+                            row.pop("row_id")
                 if record["name"] == "set_component_suppression":
                     record["arguments"].pop("ref", None)
                     if record["result"] is not None:
