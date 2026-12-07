@@ -580,6 +580,42 @@ class RunTests(BackendServerCase):
         self.assertEqual([c["arguments"] for c in record["tool_calls"]],
                          [{"filter": "underconstrained", "offset": 0}, {"filter": "underconstrained", "offset": 1}])
 
+    async def test_sketch_detail_uses_inventory_reference_after_a_tab_switch(self):
+        ws, _, adapter = await self.connect_design()
+        _, turn = await self.submit(adapter, "what is underconstrained in sketch Layout")
+        run = turn["run_id"]
+        inventory = json.loads(await asyncio.wait_for(ws.recv(), 4))
+        self.assertEqual((inventory["tool"], inventory["target_document_id"]), ("list_sketches", "a"))
+        self.assertIs(inventory["include_sketch_refs"], True)
+        sketch = {"name": "Layout", "component_name": "Housing", "constraint_status": "underconstrained",
+                  "health": "healthy", "message": None, "metadata_truncated": False}
+        ref = {"document_id": "a", "entity_token": "layout-token"}
+        await self.snapshot(ws, "b")
+        await self.send(ws, "tool_result", run_id=run, tool_call_id=inventory["tool_call_id"], result={
+            "document_name": "Housing_A", "filter": "all", "total": 1, "timeline_status": "at_end",
+            "counts": dict(fully_constrained=0, underconstrained=1, inactive=0, empty=0, deferred=0, unverified=0),
+            "unreadable_components": 0, "unreadable_sketches": 0, "entries": [sketch | {"ref": ref}], "next_offset": None,
+        })
+        for offset in range(2):
+            call = json.loads(await asyncio.wait_for(ws.recv(), 4))
+            self.assertEqual((call["tool"], call["target_document_id"], call["arguments"]),
+                             ("list_sketch_entities", "a", {"entity_token": "layout-token", "filter": "underconstrained",
+                                                            "offset": offset}))
+            await self.send(ws, "tool_result", run_id=run, tool_call_id=call["tool_call_id"], result={
+                "document_id": "a", "document_name": "Housing_A", "coordinate_frame": "sketch_local", "sketch": sketch,
+                "filter": "underconstrained", "counts": dict(fully_constrained=1, underconstrained=2, unverified=0),
+                "total": 3, "text_count": 0, "compute_deferred": False, "unavailable_collections": [], "unreadable_entities": 0,
+                "entries": [dict(index=offset + 1, kind="point", type="SketchPoint", constraint_status="underconstrained",
+                                 fixed=False, linked=False, reference=False, position_mm=[10 + offset * 20, 20, 0])],
+                "next_offset": 1 if offset == 0 else None,
+            })
+        record = await self.state(run, "completed")
+        self.assertEqual(record["answer"], "Layout: 2 underconstrained entities.")
+        self.assertNotIn("ref", record["tool_calls"][0]["result"]["entries"][0])
+        for call in record["tool_calls"][1:]:
+            self.assertNotIn("sketch_ref", call["arguments"])
+            self.assertNotIn("document_id", call["result"])
+
     async def test_component_link_report_dispatches_default_filter_on_the_original_document(self):
         ws, _, adapter = await self.connect_design()
         _, turn = await self.submit(adapter, "which links have newer versions")

@@ -17,12 +17,37 @@ class DocumentResultTests(unittest.TestCase):
                     timeline_status="no_timeline", unreadable_components=0, unreadable_sketches=0,
                     entries=[row], next_offset=None)
         self.assertTrue(valid_result("list_sketches", page, "a", args))
+        for document_id, expected in (("a", True), ("b", False)):
+            referenced = page | {"entries": [row | {"ref": {"document_id": document_id, "entity_token": "profile"}}]}
+            self.assertIs(valid_result("list_sketches", referenced, "a", args), expected)
         self.assertFalse(valid_result("list_sketches", page | {"timeline_status": "rolled_back"}, "a", args))
         self.assertFalse(valid_result("list_sketches", page | {"entries": [row | {"health": "healthy"}]}, "a", args))
         huge_total = 2**53 + 1
         oversized = page | {"total": huge_total, "counts": counts | {"underconstrained": huge_total},
                             "next_offset": 2**53}
         self.assertFalse(valid_result("list_sketches", oversized, "a", args | {"offset": 2**53 - 1}))
+
+    def test_sketch_entities_require_a_current_ref_and_consistent_evidence(self):
+        tool = "list_sketch_entities"
+        ref = {"document_id": "a", "entity_token": "layout"}
+        args = {"sketch_ref": ref, "filter": "underconstrained", "offset": 0}
+        self.assertEqual(validate_call(tool, args, {"a": "Housing"}, {("a", "layout")}, {}), "a")
+        for changed in (args | {"filter": None}, args | {"offset": True}, args | {"sketch_ref": ref | {"document_id": "b"}}):
+            with self.assertRaises(ToolError):
+                validate_call(tool, changed, {"a": "Housing"}, {("a", "layout")}, {})
+
+        sketch = dict(name="Layout", component_name="Housing", constraint_status="underconstrained",
+                      health="healthy", message=None, metadata_truncated=False)
+        row = dict(index=1, kind="point", type="SketchPoint", constraint_status="underconstrained",
+                   fixed=False, linked=False, reference=False, position_mm=[10, 20, 0])
+        page = dict(document_id="a", document_name="Housing", coordinate_frame="sketch_local", sketch=sketch,
+                    compute_deferred=False, filter="underconstrained", text_count=0, total=2,
+                    counts=dict(fully_constrained=1, underconstrained=1, unverified=0), entries=[row],
+                    unavailable_collections=[], unreadable_entities=0, next_offset=None)
+        self.assertTrue(valid_result(tool, page, "a", args))
+        for change in ({"document_id": "b"}, {"compute_deferred": True}, {"unavailable_collections": ["point"]},
+                       {"entries": [row | {"position_mm": [0, 1]}]}, {"entries": [row], "next_offset": 1}):
+            self.assertFalse(valid_result(tool, page | change, "a", args), change)
 
     def test_open_saved_design_requires_current_discovery_and_matching_result_identity(self):
         tool = "open_saved_design"

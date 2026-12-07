@@ -573,6 +573,13 @@ class RunStore:
                 if record["name"] in ("list_parameters", "list_joints", "list_timeline", "list_sketches",
                                       "list_component_links", "set_parameter"):
                     record["arguments"].pop("target_document_id", None)
+                if record["name"] == "list_sketches" and record["result"] is not None:
+                    for sketch in record["result"]["entries"]:
+                        sketch.pop("ref", None)
+                if record["name"] == "list_sketch_entities":
+                    record["arguments"].pop("sketch_ref", None)
+                    if record["result"] is not None:
+                        record["result"].pop("document_id", None)
                 if record["name"] == "save_design":
                     record["arguments"].pop("target_document_id", None)
                     if record["result"] is not None:

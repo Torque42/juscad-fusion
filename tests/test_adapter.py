@@ -99,6 +99,19 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.call("t", tool=tool, target_document_id="a", arguments=args))["type"], "tool_received")
         self.assertEqual(await self.dispatched_call(tool, "a", args), "t")
 
+    async def test_sketch_inventory_refs_are_an_optional_command_extension(self):
+        tool = "list_sketches"
+        args = {"filter": "all", "offset": 0}
+        for call_id, command, dispatched in (
+                ("legacy", {}, args), ("with-refs", {"include_sketch_refs": True}, args | {"include_refs": True})):
+            self.assertEqual((await self.call(call_id, tool=tool, target_document_id="a", arguments=args,
+                                             **command))["type"], "tool_received")
+            self.assertEqual(await self.dispatched_call(tool, "a", dispatched), call_id)
+            self.adapter.finished(call_id, {"result": {}})
+            self.assertEqual((await self.read())["type"], "tool_result")
+        conflict = await self.call("with-refs", tool=tool, target_document_id="a", arguments=args)
+        self.assertEqual(conflict["code"], "call_id_conflict")
+
     async def test_motion_accepts_either_sampling_form_and_preserves_order(self):
         tool = "check_motion"
         joint = {"entity_token": "slider", "assembly_path": "Frame:1", "unit": "mm"}

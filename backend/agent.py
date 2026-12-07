@@ -37,7 +37,7 @@ from .parameters import EditResult, ParameterPage, edit_message
 from .provider_trace import tracing_step
 from .physical_properties import PhysicalPropertiesResult
 from .selection import valid_selection
-from .sketches import SKETCH_FILTERS, valid_sketch_page
+from .sketches import SKETCH_FILTERS, valid_sketch_entity_page, valid_sketch_page
 from .tool_results import fits_result_budget, model_json, valid_preview_id
 
 log = logging.getLogger("uvicorn.error.juscad")
@@ -139,6 +139,14 @@ TOOL_DESCRIPTIONS = {
                      "Null names or warning/error messages mean that metadata was unavailable. "
                      "The inventory leaves the timeline and sketches as they are. "
                      "Start at offset 0 and follow next_offset with the same filter and target. Restart if the design changes.",
+    "list_sketch_entities": "Inspect recorded constraint status for curves and points in one open sketch. "
+                            "Use its exact sketch reference from list_sketches or get_selection. "
+                            "Use 'underconstrained' for that status only or 'all' to include every observed status. "
+                            "Rows identify geometry in sketch-local millimeters and exclude the implicit origin. "
+                            "Curves and their points can have different statuses. These are native flags, "
+                            "with unverified status for a deferred or otherwise unverified sketch. "
+                            "Text boundaries may appear as construction curves. Start at offset 0 and follow next_offset "
+                            "for the same sketch and filter. Restart if the sketch changes.",
     "list_component_links": "Report externally linked occurrences in an open design, including nested placements. "
                             "Use filter=null (or 'attention') to show newer source versions, unverified source versions, "
                             "or links Fusion flags as out of date. Use 'all' for the full inventory. Compare linked and latest "
@@ -251,6 +259,7 @@ REF_KEYS = {"inspect_entity": ("ref",), "measure_distance": ("first", "second"),
             "update_component_link": ("occurrence_ref",),
             "set_component_visibility": ("occurrence_ref",),
             "set_body_material": ("body_ref",),
+            "list_sketch_entities": ("sketch_ref",),
             **dict.fromkeys(BODY_TOPOLOGY_PAGES, ("body_ref",))}
 CONFIGURATION_REF_PROPERTIES = {key: {"type": "string", "minLength": 1} for key in ("file_id", "version_id", "row_id")}
 CONFIGURATION_REF_SCHEMA = {"type": "object", "properties": CONFIGURATION_REF_PROPERTIES,
@@ -309,6 +318,8 @@ PARAMETERS = {
                            "refs": {"type": ["array", "null"], "minItems": 1, "items": REF_SCHEMA},
                            "offset": {"type": "integer", "minimum": 0, "maximum": MAX_BOX_OFFSET}},
     **{tool: {key: REF_SCHEMA for key in keys} for tool, keys in REF_KEYS.items()},
+    "list_sketch_entities": {"sketch_ref": REF_SCHEMA, "filter": {"type": "string", "enum": list(SKETCH_FILTERS)},
+                             "offset": {"type": "integer", "minimum": 0, "maximum": MAX_BOX_OFFSET}},
     "switch_component_configuration": {"occurrence_ref": REF_SCHEMA, "configuration_ref": CONFIGURATION_REF_SCHEMA},
     "update_component_link": {"occurrence_ref": REF_SCHEMA,
                               "expected_update_id": {"type": ["string", "null"], "pattern": "^[0-9a-f]{64}$"}},
@@ -369,7 +380,9 @@ def valid_result(tool, result, target=None, args=None, *, file_id=None):
     if tool == "list_component_links":
         return valid_link_page(result, args)
     if tool == "list_sketches":
-        return valid_sketch_page(result, args)
+        return valid_sketch_page(result, target, args)
+    if tool == "list_sketch_entities":
+        return valid_sketch_entity_page(result, target, args)
     if tool == "search_materials":
         return valid_material_search(result, args)
     if tool == "set_body_material":
@@ -570,7 +583,7 @@ def validate_call(name, args, documents, refs, parameters, joints=None, versions
         reject("Unknown target document. Use list_open_documents for current IDs.")
     if name == "list_timeline" and args["filter"] not in ("all", "issues"):
         reject("Use timeline filter all or issues.")
-    if name == "list_sketches":
+    if name in ("list_sketches", "list_sketch_entities"):
         if args["filter"] not in SKETCH_FILTERS:
             reject("Use sketch filter all or underconstrained.")
         if type(args["offset"]) is not int or not 0 <= args["offset"] <= MAX_BOX_OFFSET:
@@ -773,6 +786,9 @@ async def execute(store, session, run, name, args, target_name=None, assistant_t
     elif name in BODY_TOPOLOGY_PAGES:
         target = args["body_ref"]["document_id"]
         arguments = {"entity_token": args["body_ref"]["entity_token"], "offset": args["offset"]}
+    elif name == "list_sketch_entities":
+        target = args["sketch_ref"]["document_id"]
+        arguments = {"entity_token": args["sketch_ref"]["entity_token"], "filter": args["filter"], "offset": args["offset"]}
     elif name in ("check_target_interference", "select_entities"):
         key = "refs" if name == "select_entities" else "targets"
         target = args["target_document_id"]
@@ -826,6 +842,9 @@ async def execute(store, session, run, name, args, target_name=None, assistant_t
                     if not await store.dispatch(run, call):
                         raise RunError("run_canceled")
                     command = {"type": "execute_tool", "tool": name, "arguments": arguments}
+                    if name == "list_sketches":
+                        # Older adapters ignore optional command fields and return the legacy rows.
+                        command["include_sketch_refs"] = True
                     if target is not None:
                         command["target_document_id"] = target
                 else:

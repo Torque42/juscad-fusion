@@ -37,9 +37,10 @@ finally:
 LOG = logging.getLogger(__name__)
 VERSION = 1
 CATALOGUE = ("search_designs", "list_folder")
+SKETCH_TOOLS = ("list_sketches", "list_sketch_entities")
 DESIGN_READS = {"get_design_summary": set(), "inspect_entity": {"entity_token"}}
-TOOLS = (*CATALOGUE, *DESIGN_READS, *BODY_TOPOLOGY_TOOLS, "list_component_links", "search_materials", "list_design_configurations", "open_saved_design", "replace_component", "switch_component_configuration", "insert_linked_component", "update_component_link", "get_active_document_name", "list_open_documents", "get_selection", "measure_distance", "measure_angle", "get_bounding_boxes", "get_physical_properties", "list_parameters", "set_parameter", "list_joints", "list_timeline", "list_sketches", "set_joint_limits", "check_motion", "check_target_interference", "check_assembly", "select_entities", "save_design", "set_component_suppression", "set_component_visibility", "set_component_isolation", "set_body_material")
-TARGETED_TOOLS = {*BODY_TOPOLOGY_TOOLS, "list_component_links", "replace_component", "switch_component_configuration", "insert_linked_component", "update_component_link", "measure_distance", "measure_angle", "get_bounding_boxes", "get_physical_properties", "list_parameters", "set_parameter", "list_joints", "list_timeline", "list_sketches", "set_joint_limits", "check_motion", "check_target_interference", "check_assembly", "select_entities", "save_design", "set_component_suppression", "set_component_visibility", "set_component_isolation", "set_body_material"}
+TOOLS = (*CATALOGUE, *DESIGN_READS, *BODY_TOPOLOGY_TOOLS, *SKETCH_TOOLS, "list_component_links", "search_materials", "list_design_configurations", "open_saved_design", "replace_component", "switch_component_configuration", "insert_linked_component", "update_component_link", "get_active_document_name", "list_open_documents", "get_selection", "measure_distance", "measure_angle", "get_bounding_boxes", "get_physical_properties", "list_parameters", "set_parameter", "list_joints", "list_timeline", "set_joint_limits", "check_motion", "check_target_interference", "check_assembly", "select_entities", "save_design", "set_component_suppression", "set_component_visibility", "set_component_isolation", "set_body_material")
+TARGETED_TOOLS = {*BODY_TOPOLOGY_TOOLS, *SKETCH_TOOLS, "list_component_links", "replace_component", "switch_component_configuration", "insert_linked_component", "update_component_link", "measure_distance", "measure_angle", "get_bounding_boxes", "get_physical_properties", "list_parameters", "set_parameter", "list_joints", "list_timeline", "set_joint_limits", "check_motion", "check_target_interference", "check_assembly", "select_entities", "save_design", "set_component_suppression", "set_component_visibility", "set_component_isolation", "set_body_material"}
 TOKEN_ARGUMENTS = {"replace_component": {"entity_token", "replacement_version_id"},
                    "open_saved_design": {"file_id"},
                    "switch_component_configuration": {"entity_token", "file_id", "version_id", "row_id"},
@@ -56,12 +57,24 @@ def valid_design_read(tool, target, arguments):
             and all(isinstance(value, str) and value.strip() for value in arguments.values()))
 
 
+def valid_sketch_arguments(tool, arguments):
+    keys = {"filter", "offset"}
+    if tool == "list_sketch_entities":
+        keys.add("entity_token")
+    if not isinstance(arguments, dict) or set(arguments) != keys:
+        return False
+    return (("entity_token" not in keys or isinstance(arguments["entity_token"], str) and arguments["entity_token"].strip())
+            and arguments["filter"] in SKETCH_FILTERS
+            and type(arguments["offset"]) is int and 0 <= arguments["offset"] <= MAX_OFFSET)
+
+
 @dataclass
 class CallRecord:
     tool: str
     target: str | None
     arguments: dict
     reply: dict
+    include_sketch_refs: bool = False
     decision: str | None = None
     pending_warning: dict | None = None
 
@@ -239,6 +252,7 @@ class Adapter:
         target = msg.get("target_document_id")
         tool = msg.get("tool")
         arguments = msg.get("arguments")
+        include_sketch_refs = tool == "list_sketches" and msg.get("include_sketch_refs") is True
 
         event("transport.receive", kind=kind, run_id=run, tool_call_id=call, known=record is not None)
 
@@ -333,10 +347,7 @@ class Adapter:
                 and arguments["filter"] in ("all", "issues")
                 and type(arguments["offset"]) is int and arguments["offset"] >= 0):
             reject("invalid_arguments")
-        elif tool == "list_sketches" and not (
-                isinstance(arguments, dict) and set(arguments) == {"filter", "offset"}
-                and arguments["filter"] in SKETCH_FILTERS
-                and type(arguments["offset"]) is int and 0 <= arguments["offset"] <= MAX_OFFSET):
+        elif tool in SKETCH_TOOLS and not valid_sketch_arguments(tool, arguments):
             reject("invalid_arguments")
         elif tool in ("list_parameters", "list_joints") and not (
                 isinstance(arguments, dict) and set(arguments) == {"offset"}
@@ -346,19 +357,20 @@ class Adapter:
                 isinstance(arguments, dict) and set(arguments) == {"name", "expected_expression", "expression"}
                 and all(isinstance(value, str) and value.strip() for value in arguments.values())):
             reject("invalid_arguments")
-        elif tool not in (*CATALOGUE, *DESIGN_READS, *BODY_TOPOLOGY_TOOLS, "list_component_links", "list_design_configurations", "insert_linked_component", "update_component_link", "get_bounding_boxes", "get_physical_properties", "list_parameters", "set_parameter", "list_joints", "list_timeline", "list_sketches", "set_joint_limits", "set_component_suppression", "set_component_visibility", "set_component_isolation", "search_materials", "set_body_material", "check_motion", "check_target_interference", "check_assembly", "select_entities") and tool not in TOKEN_ARGUMENTS and arguments != {}:
+        elif tool not in (*CATALOGUE, *DESIGN_READS, *BODY_TOPOLOGY_TOOLS, *SKETCH_TOOLS, "list_component_links", "list_design_configurations", "insert_linked_component", "update_component_link", "get_bounding_boxes", "get_physical_properties", "list_parameters", "set_parameter", "list_joints", "list_timeline", "set_joint_limits", "set_component_suppression", "set_component_visibility", "set_component_isolation", "search_materials", "set_body_material", "check_motion", "check_target_interference", "check_assembly", "select_entities") and tool not in TOKEN_ARGUMENTS and arguments != {}:
             reject("invalid_arguments")
         elif tool in TARGETED_TOOLS and not (isinstance(target, str) and target.strip()):
             reject("invalid_arguments")
         elif tool not in TARGETED_TOOLS and tool not in (*CATALOGUE, *DESIGN_READS) and target is not None:
             reject("invalid_arguments")
-        elif record is not None and (record.tool != msg["tool"] or record.target != target or record.arguments != arguments):
+        elif record is not None and (record.tool != msg["tool"] or record.target != target or record.arguments != arguments
+                                     or record.include_sketch_refs != include_sketch_refs):
             reject("call_id_conflict")
         elif record is not None:
             self._publish(record.reply)
         else:
             receipt = {"type": "tool_received", **ids}
-            self.calls[call] = CallRecord(tool, target, arguments, receipt)
+            self.calls[call] = CallRecord(tool, target, arguments, receipt, include_sketch_refs=include_sketch_refs)
             self._publish(receipt)
             self.waiting.append(call)
             self._dispatch_next()
@@ -373,7 +385,10 @@ class Adapter:
                 if record.decision is not None:
                     self.wake_fusion(call, "resolve_parameter_warning", record.target, {"decision": record.decision})
                 else:
-                    self.wake_fusion(call, record.tool, record.target, record.arguments)
+                    arguments = record.arguments
+                    if record.include_sketch_refs:
+                        arguments = {**arguments, "include_refs": True}
+                    self.wake_fusion(call, record.tool, record.target, arguments)
             except Exception:
                 LOG.exception("Could not signal Fusion")
                 if record.pending_warning is not None:

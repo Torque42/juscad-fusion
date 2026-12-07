@@ -22,7 +22,7 @@ def reply(answer):
 
 @app.post("/v1/responses")
 async def respond(body: dict, request: Request):
-    assert {t["name"] for t in body["tools"]} == {"list_timeline", "list_sketches", "open_saved_design", "list_component_links", "update_component_link", "select_entities", "replace_component", "switch_component_configuration", "insert_linked_component", "set_component_suppression", "set_component_visibility", "set_component_isolation", "search_materials", "set_body_material", "list_folder", "search_designs", "list_design_configurations", "set_joint_limits", "check_motion", "list_joints", "check_target_interference", "check_assembly", "read_chat_turn", "list_open_documents", "get_active_document_name", "get_design_summary", "get_selection", "inspect_entity", "measure_distance", "measure_angle", "get_bounding_boxes", "list_body_faces", "list_body_edges", "list_body_vertices", "list_body_holes", "get_physical_properties", "list_parameters", "get_fusion_expression_reference", "set_parameter", "save_design"}
+    assert {t["name"] for t in body["tools"]} == {"list_timeline", "list_sketches", "list_sketch_entities", "open_saved_design", "list_component_links", "update_component_link", "select_entities", "replace_component", "switch_component_configuration", "insert_linked_component", "set_component_suppression", "set_component_visibility", "set_component_isolation", "search_materials", "set_body_material", "list_folder", "search_designs", "list_design_configurations", "set_joint_limits", "check_motion", "list_joints", "check_target_interference", "check_assembly", "read_chat_turn", "list_open_documents", "get_active_document_name", "get_design_summary", "get_selection", "inspect_entity", "measure_distance", "measure_angle", "get_bounding_boxes", "list_body_faces", "list_body_edges", "list_body_vertices", "list_body_holes", "get_physical_properties", "list_parameters", "get_fusion_expression_reference", "set_parameter", "save_design"}
     visibility = next(tool["parameters"] for tool in body["tools"] if tool["name"] == "set_component_visibility")
     assert set(visibility["required"]) == {"occurrence_ref", "visible"}
     assert visibility["properties"]["visible"] == {"type": "boolean"}
@@ -227,10 +227,18 @@ async def respond(body: dict, request: Request):
                 output = call("list_timeline", **(args | {"offset": result["next_offset"]}))
         elif inputs[-2]["name"] == "list_sketches":
             args = json.loads(inputs[-2]["arguments"])
-            if result["next_offset"] is None:
+            if prompt == "what is underconstrained in sketch Layout":
+                output = call("list_sketch_entities", sketch_ref=result["entries"][0]["ref"], filter="underconstrained", offset=0)
+            elif result["next_offset"] is None:
                 output = reply(f'{result["document_name"]}: {result["counts"]["underconstrained"]} underconstrained sketches.')
             else:
                 output = call("list_sketches", **(args | {"offset": result["next_offset"]}))
+        elif inputs[-2]["name"] == "list_sketch_entities":
+            args = json.loads(inputs[-2]["arguments"])
+            if result["next_offset"] is not None:
+                output = call("list_sketch_entities", **(args | {"offset": result["next_offset"]}))
+            else:
+                output = reply(f'{result["sketch"]["name"]}: {result["counts"]["underconstrained"]} underconstrained entities.')
         elif inputs[-2]["name"] == "list_component_links":
             args = json.loads(inputs[-2]["arguments"])
             if result["next_offset"] is None:
@@ -356,6 +364,9 @@ async def respond(body: dict, request: Request):
     elif prompt == "which sketches are underconstrained":
         start = json.loads(inputs[-2]["content"])
         output = call("list_sketches", target_document_id=start["starting_document_id"], filter="underconstrained", offset=0)
+    elif prompt == "what is underconstrained in sketch Layout":
+        start = json.loads(inputs[-2]["content"])
+        output = call("list_sketches", target_document_id=start["starting_document_id"], filter="all", offset=0)
     elif prompt == "which links have newer versions":
         start = json.loads(inputs[-2]["content"])
         output = call("list_component_links", target_document_id=start["starting_document_id"], filter=None, offset=0)
