@@ -27,6 +27,7 @@ class FeatureTests(unittest.TestCase):
                                        SuppressedFeatureHealthState=3, RolledBackFeatureHealthState=4),
             FilletFeatureTypes=Object(FilletFeatureType=0, RuleFilletFeatureType=1, FullRoundFilletFeatureType=2),
             ChamferCornerTypes=Object(ChamferCornerType=0, MiterCornerType=1, BlendCornertype=2),
+            ShellTypes=Object(SharpOffsetShellType=0, RoundedOffsetShellType=1),
             SurfaceContinuityTypes=Object(ConnectedSurfaceContinuityType=0, TangentSurfaceContinuityType=1,
                                           CurvatureSurfaceContinuityType=2),
             Feature=Object(cast=lambda entity: entity if getattr(entity, "native_feature", False) else None),
@@ -55,6 +56,58 @@ class FeatureTests(unittest.TestCase):
     def hole(self, **updates):
         return self.register("HoleFeature", "hole", **(dict(name="Drill", parentComponent=self.component,
             isParametric=True, healthState=0, holeType=0, holeTapType=0) | updates))
+
+    def test_shell_reports_settings_and_only_reads_original_inputs_at_feature_start(self):
+        source_face = self.register("BRepFace", "opening")
+        source_body = self.register("BRepBody", "stock", name="Closed stock")
+        wall = self.register("BRepFace", "wall")
+        unexpected = self.register("BRepEdge", "edge")
+        timeline = self.doc.design.timeline = Object(markerPosition=9)
+        inside = Object(name="d4", expression="wallThickness", value=.25)
+        outside = Object(name="d5", expression="1 mm", value=.1)
+
+        class GuardedShell:
+            @property
+            def inputEntities(inner):
+                if timeline.markerPosition != 4:
+                    raise AssertionError("Original shell inputs read at the wrong position")
+                return items(source_face, unexpected, source_body)
+
+        shell = GuardedShell()
+        shell.__dict__.update(vars(native("ShellFeature", name="Housing shell", parentComponent=self.component,
+                                          isParametric=True, healthState=0, timelineObject=Object(index=4),
+                                          shellType=1, isTangentChain=True, insideThickness=inside,
+                                          outsideThickness=outside, faces=items(wall))))
+        self.entities["shell"] = [shell]
+        finish = inspect_feature(self.doc, "a", "shell")
+        self.assertEqual((finish["shell_type"], finish["is_tangent_chain"]), ("rounded", True))
+        self.assertEqual((finish["inside_thickness"]["expression"], finish["inside_thickness"]["value"],
+                          finish["outside_thickness"]["value"]), ("wallThickness", 2.5, 1))
+        self.assertEqual(finish["inputs"], {"total": None, "items": []})
+        self.assertEqual(finish["generated_faces"]["items"][0]["ref"]["entity_token"], "wall")
+        self.assertEqual(timeline.markerPosition, 9)
+        timeline.markerPosition = 4
+        shell.timelineObject.isRolledBack = True
+        shell.faces = items()
+        start = inspect_feature(self.doc, "a", "shell")
+        self.assertEqual(start["health"], "rolled_back")
+        self.assertTrue(start["inputs_at_feature_start"])
+        self.assertEqual(start["inputs"]["total"], 3)
+        self.assertEqual([(e["index"], e["type"], e["ref"]["entity_token"]) for e in start["inputs"]["items"]],
+                         [(0, "BRepFace", "opening"), (2, "BRepBody", "stock")])
+        self.assertEqual(start["generated_faces"], {"total": 0, "items": []})
+        self.assertEqual(timeline.markerPosition, 4)
+
+    def test_direct_shell_has_generated_faces_and_no_recorded_definition(self):
+        face = self.register("BRepFace", "wall")
+        self.register("ShellFeature", "shell", parentComponent=self.component, isParametric=False, shellType=1,
+                      isTangentChain=False, insideThickness=Object(value=.25), inputEntities=items(), faces=items(face))
+        direct = inspect_feature(self.doc, "a", "shell")
+        self.assertEqual(direct["generated_faces"]["total"], 1)
+        self.assertFalse(direct["inputs_at_feature_start"])
+        self.assertEqual(direct["inputs"], {"total": None, "items": []})
+        for key in ("shell_type", "is_tangent_chain", "inside_thickness", "outside_thickness"):
+            self.assertIsNone(direct[key])
 
     def test_chamfer_keeps_mixed_settings_original_inputs_and_generated_faces_distinct(self):
         edge = self.register("BRepEdge", "edge")

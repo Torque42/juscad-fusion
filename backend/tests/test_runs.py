@@ -627,6 +627,39 @@ class RunTests(BackendServerCase):
         detail = record["tool_calls"][1]["result"]
         self.assertNotIn("ref", detail["generated_faces"]["items"][0])
 
+    async def test_shell_inspection_routes_timeline_ref_and_redacts_original_inputs(self):
+        ws, _, adapter = await self.connect_design()
+        _, turn = await self.submit(adapter, "inspect the Housing Shell")
+        run = turn["run_id"]
+        command = json.loads(await asyncio.wait_for(ws.recv(), 4))
+        kind = "adsk::fusion::ShellFeature"
+        self.assertEqual((command["tool"], command["target_document_id"]), ("list_timeline", "a"))
+        self.assertIn(kind, command["feature_ref_types"])
+        ref = {"document_id": "a", "entity_token": "shell-token"}
+        await self.snapshot(ws, "b")
+        await self.send(ws, "tool_result", run_id=run, tool_call_id=command["tool_call_id"], result={
+            "document_name": "Housing_A", "filter": "all", "timeline_status": "available", "total": 1,
+            "warnings": 0, "errors": 0, "unknown_health": 0, "unreadable_groups": 0, "next_offset": None,
+            "entries": [dict(index=0, group_index=None, name="Housing Shell", type=kind, health="rolled_back", message=None, ref=ref)],
+        })
+        command = json.loads(await asyncio.wait_for(ws.recv(), 4))
+        self.assertEqual((command["tool"], command["target_document_id"], command["arguments"]),
+                         ("inspect_feature", "a", {"entity_token": "shell-token"}))
+        await self.send(ws, "tool_result", run_id=run, tool_call_id=command["tool_call_id"], result={
+            "document_id": "a", "document_name": "Housing_A", "type": "ShellFeature", "name": "Housing Shell",
+            "component_name": "Housing", "parametric": True, "health": "rolled_back", "message": None,
+            "shell_type": "sharp", "is_tangent_chain": True, "inside_thickness": {
+                "name": "d4", "expression": "wallThickness", "value": 2.5, "unit": "mm"}, "outside_thickness": None,
+            "inputs_at_feature_start": True, "inputs": dict(total=1, items=[{
+                "index": 0, "type": "BRepBody", "name": "Housing stock", "ref": ref | {"entity_token": "stock"}}]),
+            "generated_faces": dict(total=0, items=[]),
+        })
+        record = await self.state(run, "completed")
+        self.assertEqual(record["answer"], "Housing Shell is set to 2.5 mm inward.")
+        detail = record["tool_calls"][1]["result"]
+        self.assertEqual(detail["inputs"]["items"], [dict(index=0, type="BRepBody", name="Housing stock")])
+        self.assertNotIn("document_id", detail)
+
     async def test_chamfer_inspection_routes_timeline_ref_and_redacts_original_geometry(self):
         ws, _, adapter = await self.connect_design()
         _, turn = await self.submit(adapter, "inspect the Edge Bevel chamfer")

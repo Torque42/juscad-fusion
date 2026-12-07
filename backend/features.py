@@ -166,7 +166,7 @@ class Extrusion(FeatureInspection):
         return self
 
 
-class EdgeFeatureLength(LengthParameter):
+class NonNegativeLength(LengthParameter):
     value: FiniteFloat | None = Field(ge=0)
 
 
@@ -178,7 +178,7 @@ class FilletPosition(FeatureParameter):
 class FilletStation(ToolResultField):
     index: int = Field(ge=0)
     position: FilletPosition | None
-    radius: EdgeFeatureLength | None
+    radius: NonNegativeLength | None
 
 
 class IndexedFeatureEntity(FeatureEntity):
@@ -211,19 +211,19 @@ class FilletSetWithInputs(FilletSet):
 
 class ConstantRadiusSet(FilletSetWithInputs):
     kind: Literal["constant_radius"]
-    radius: EdgeFeatureLength | None
+    radius: NonNegativeLength | None
 
 
 class VariableRadiusSet(FilletSetWithInputs):
     kind: Literal["variable_radius"]
-    start_radius: EdgeFeatureLength | None
-    end_radius: EdgeFeatureLength | None
+    start_radius: NonNegativeLength | None
+    end_radius: NonNegativeLength | None
     stations: IndexedCollection[FilletStation]
 
 
 class ChordLengthSet(FilletSetWithInputs):
     kind: Literal["chord_length"]
-    chord_length: EdgeFeatureLength | None
+    chord_length: NonNegativeLength | None
 
 
 class UnsupportedFilletSet(FilletSet):
@@ -270,19 +270,19 @@ class ChamferSetWithInputs(ChamferSet):
 
 class EqualDistanceSet(ChamferSetWithInputs):
     kind: Literal["equal_distance"]
-    distance: EdgeFeatureLength | None
+    distance: NonNegativeLength | None
 
 
 class TwoDistancesSet(ChamferSetWithInputs):
     kind: Literal["two_distances"]
-    distance_one: EdgeFeatureLength | None
-    distance_two: EdgeFeatureLength | None
+    distance_one: NonNegativeLength | None
+    distance_two: NonNegativeLength | None
     is_flipped: bool | None
 
 
 class DistanceAndAngleSet(ChamferSetWithInputs):
     kind: Literal["distance_and_angle"]
-    distance: EdgeFeatureLength | None
+    distance: NonNegativeLength | None
     angle: AngleParameter | None
     is_flipped: bool | None
 
@@ -311,6 +311,30 @@ class Chamfer(FeatureInspection):
         if not self.inputs_at_feature_start and any(isinstance(edge_set, ChamferSetWithInputs)
                                                     and edge_set.inputs.total is not None
                                                     for edge_set in self.edge_sets.items):
+            raise ValueError("Original inputs are unavailable at this timeline position")
+        return self
+
+
+class ShellInput(IndexedFeatureEntity):
+    type: Literal["BRepFace", "BRepBody"]
+
+
+class Shell(FeatureInspection):
+    type: Literal["ShellFeature"]
+    shell_type: Literal["sharp", "rounded"] | None
+    is_tangent_chain: bool | None
+    inside_thickness: NonNegativeLength | None
+    outside_thickness: NonNegativeLength | None
+    inputs_at_feature_start: bool
+    inputs: IndexedCollection[ShellInput]
+    generated_faces: IndexedCollection[GeneratedFace]
+
+    @model_validator(mode="after")
+    def check_definition(self):
+        if self.parametric is not True and (self.inputs_at_feature_start or any(value is not None for value in (
+                self.shell_type, self.is_tangent_chain, self.inside_thickness, self.outside_thickness))):
+            raise ValueError("The recorded parametric shell definition is unavailable")
+        if not self.inputs_at_feature_start and self.inputs.total is not None:
             raise ValueError("Original inputs are unavailable at this timeline position")
         return self
 
@@ -400,7 +424,8 @@ class Hole(FeatureInspection):
         return self
 
 
-FEATURE_MODELS = {"ExtrudeFeature": Extrusion, "FilletFeature": Fillet, "HoleFeature": Hole, "ChamferFeature": Chamfer}
+FEATURE_MODELS = {"ExtrudeFeature": Extrusion, "FilletFeature": Fillet, "HoleFeature": Hole,
+                  "ChamferFeature": Chamfer, "ShellFeature": Shell}
 TIMELINE_FEATURE_TYPES = frozenset(f"adsk::fusion::{kind}" for kind in FEATURE_MODELS)
 
 
@@ -415,6 +440,10 @@ def feature_entities(result):
         for edge_set in result["edge_sets"]["items"]:
             if "inputs" in edge_set:
                 yield from edge_set["inputs"]["items"]
+        return
+    if result["type"] == "ShellFeature":
+        yield from result["generated_faces"]["items"]
+        yield from result["inputs"]["items"]
         return
     for item in result["profiles"]["items"]:
         yield item

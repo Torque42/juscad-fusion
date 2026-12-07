@@ -10,7 +10,8 @@ EXTRUDE_TYPE = "adsk::fusion::ExtrudeFeature"
 FILLET_TYPE = "adsk::fusion::FilletFeature"
 HOLE_TYPE = "adsk::fusion::HoleFeature"
 CHAMFER_TYPE = "adsk::fusion::ChamferFeature"
-SUPPORTED_FEATURE_TYPES = (EXTRUDE_TYPE, FILLET_TYPE, HOLE_TYPE, CHAMFER_TYPE)
+SHELL_TYPE = "adsk::fusion::ShellFeature"
+SUPPORTED_FEATURE_TYPES = (EXTRUDE_TYPE, FILLET_TYPE, HOLE_TYPE, CHAMFER_TYPE, SHELL_TYPE)
 MAX_REF_BYTES = 3072
 MAX_TEXT = 256
 MAX_PARAMETER_TEXT = 160
@@ -21,7 +22,7 @@ END_TARGETS = (*START_TARGETS, "Profile", "BRepBody", "BRepVertex")
 HOLE_TARGETS = (*START_TARGETS, "BRepBody", "BRepVertex", "ConstructionPoint")
 EDGE_SET_INPUT_BYTES = 4096
 FILLET_STATION_BYTES = 4096
-MAX_EDGE_FEATURE_ITEMS = 100
+MAX_FEATURE_ITEMS = 100
 
 
 def _read(get):
@@ -159,8 +160,8 @@ def _inspect_extrusion(result, feature, design, document_id):
         _fill_profiles(result, _read(lambda: feature.profile), design, document_id)
 
 
-def _fill_edge_feature_entities(collection, summary, budget, read_item):
-    for index in range(min(summary["total"] or 0, MAX_EDGE_FEATURE_ITEMS)):
+def _fill_indexed_entities(collection, summary, budget, read_item):
+    for index in range(min(summary["total"] or 0, MAX_FEATURE_ITEMS)):
         entity = _read(lambda: collection.item(index))
         item = read_item(entity)
         if item is not None and not budget.append(summary["items"], {**item, "index": index}):
@@ -186,7 +187,7 @@ def _edge_set_inputs(edge_set, design, document_id, *, before_feature, edges_onl
             return None
         return {**_named_entity(design, document_id, entity, kind), "role": role}
 
-    _fill_edge_feature_entities(collection, result, ResultBudget(result, max_bytes=EDGE_SET_INPUT_BYTES), input_item)
+    _fill_indexed_entities(collection, result, ResultBudget(result, max_bytes=EDGE_SET_INPUT_BYTES), input_item)
     return result
 
 
@@ -203,7 +204,7 @@ def _fillet_stations(edge_set):
     count = _read(lambda: positions.count)
     result = {"total": count if count == _read(lambda: radii.count) else None, "items": []}
     budget = ResultBudget(result, max_bytes=FILLET_STATION_BYTES)
-    for index in range(min(result["total"] or 0, MAX_EDGE_FEATURE_ITEMS)):
+    for index in range(min(result["total"] or 0, MAX_FEATURE_ITEMS)):
         position = _parameter(_read(lambda: positions.item(index)), "fraction")
         radius = _nonnegative_length(_read(lambda: radii.item(index)))
         if position and position["value"] is not None and not 0 <= position["value"] <= 1:
@@ -255,12 +256,12 @@ def _fill_edge_feature(result, sets, faces, read_set, design, document_id):
     generated_faces = {"total": _read(lambda: faces.count), "items": []}
     result.update(edge_sets=edge_sets, generated_faces=generated_faces)
     budget = ResultBudget(result)
-    for index in range(min(edge_sets["total"] or 0, MAX_EDGE_FEATURE_ITEMS)):
+    for index in range(min(edge_sets["total"] or 0, MAX_FEATURE_ITEMS)):
         row = read_set(_read(lambda: sets.item(index)), index)
         if row is not None and not budget.append(edge_sets["items"], row):
             break
-    _fill_edge_feature_entities(faces, generated_faces, budget,
-                                lambda entity: _entity_summary(design, document_id, entity, ("BRepFace",)))
+    _fill_indexed_entities(faces, generated_faces, budget,
+                           lambda entity: _entity_summary(design, document_id, entity, ("BRepFace",)))
 
 
 def _inspect_fillet(result, feature, design, document_id, timeline_item):
@@ -316,6 +317,28 @@ def _inspect_chamfer(result, feature, design, document_id, timeline_item):
     _fill_edge_feature(result, sets, _read(lambda: feature.faces),
                        lambda edge_set, index: _chamfer_set(edge_set, design, document_id, index, before_feature),
                        design, document_id)
+
+
+def _inspect_shell(result, feature, design, document_id, timeline_item):
+    from adsk.fusion import ShellTypes as Type
+
+    types = {Type.SharpOffsetShellType: "sharp", Type.RoundedOffsetShellType: "rounded"}
+    parametric = result["parametric"] is True
+    before_feature = parametric and _at_feature_start(design, timeline_item)
+    inputs = _read(lambda: feature.inputEntities) if before_feature else None
+    faces = _read(lambda: feature.faces)
+    original_inputs = {"total": _read(lambda: inputs.count), "items": []}
+    generated_faces = {"total": _read(lambda: faces.count), "items": []}
+    result.update(shell_type=types.get(_read(lambda: feature.shellType)) if parametric else None,
+                  is_tangent_chain=_bool(_read(lambda: feature.isTangentChain)) if parametric else None,
+                  inside_thickness=_nonnegative_length(_read(lambda: feature.insideThickness)) if parametric else None,
+                  outside_thickness=_nonnegative_length(_read(lambda: feature.outsideThickness)) if parametric else None,
+                  inputs_at_feature_start=before_feature, inputs=original_inputs, generated_faces=generated_faces)
+    budget = ResultBudget(result)
+    _fill_indexed_entities(inputs, original_inputs, budget,
+                           lambda entity: _entity_summary(design, document_id, entity, ("BRepFace", "BRepBody")))
+    _fill_indexed_entities(faces, generated_faces, budget,
+                           lambda entity: _entity_summary(design, document_id, entity, ("BRepFace",)))
 
 
 def _hole_extent(definition, design, document_id):
@@ -422,6 +445,8 @@ def inspect_feature(doc, document_id, token):
         _inspect_fillet(result, feature, design, document_id, timeline_item)
     elif feature_type == CHAMFER_TYPE:
         _inspect_chamfer(result, feature, design, document_id, timeline_item)
+    elif feature_type == SHELL_TYPE:
+        _inspect_shell(result, feature, design, document_id, timeline_item)
     else:
         _inspect_hole(result, feature, design, document_id)
     return result

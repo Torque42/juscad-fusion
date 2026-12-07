@@ -8,6 +8,33 @@ from backend.inspection import returned_refs
 
 
 class DocumentResultTests(unittest.TestCase):
+    def test_shell_validates_recorded_settings_history_and_scoped_geometry(self):
+        ref = dict(document_id="a", entity_token="stock")
+        body = dict(index=0, type="BRepBody", name="Closed stock", ref=ref)
+        opening = dict(index=1, type="BRepFace", name=None, ref=ref | {"entity_token": "opening"})
+        wall = dict(index=0, type="BRepFace", name=None, ref=ref | {"entity_token": "wall"})
+        thickness = dict(name="d3", expression="wallThickness", value=2.5, unit="mm")
+        start = dict(document_id="a", document_name="Design", type="ShellFeature", name="Housing shell",
+                     component_name="Plate", parametric=True, health="rolled_back", message=None,
+                     shell_type="sharp", is_tangent_chain=False, inside_thickness=thickness, outside_thickness=None,
+                     inputs_at_feature_start=True, inputs=dict(total=2, items=[body, opening]),
+                     generated_faces=dict(total=0, items=[]))
+        self.assertTrue(valid_result("inspect_feature", start, "a"))
+        self.assertEqual(list(returned_refs("inspect_feature", start)), [body["ref"], opening["ref"]])
+        end = start | dict(health="healthy", inputs_at_feature_start=False, inputs=dict(total=None, items=[]),
+                           generated_faces=dict(total=1, items=[wall]))
+        self.assertTrue(valid_result("inspect_feature", end, "a"))
+        self.assertEqual(list(returned_refs("inspect_feature", end)), [wall["ref"]])
+        direct = end | dict(parametric=False, shell_type=None, is_tangent_chain=None, inside_thickness=None)
+        self.assertTrue(valid_result("inspect_feature", direct, "a"))
+        for change in (dict(parametric=False), dict(inputs_at_feature_start=False),
+                       dict(inside_thickness=thickness | {"unit": "deg"}),
+                       dict(outside_thickness=thickness | {"value": -1}),
+                       dict(inputs=dict(total=1, items=[body | {"type": "BRepEdge"}])),
+                       dict(inputs=dict(total=1, items=[body | {"ref": ref | {"document_id": "b"}}])),
+                       dict(generated_faces=dict(total=1, items=[wall | {"ref": ref | {"document_id": "b"}}]))):
+            self.assertFalse(valid_result("inspect_feature", start | change, "a"), change)
+
     def test_chamfer_requires_native_set_fields_and_document_scoped_refs(self):
         face = dict(index=0, type="BRepFace", name=None, ref=dict(document_id="a", entity_token="bevel"))
         edge = dict(index=0, role="edge", type="BRepEdge", name=None, ref=dict(document_id="a", entity_token="edge"))
