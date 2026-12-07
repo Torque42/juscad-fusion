@@ -7,6 +7,7 @@ from .result_budget import ResultBudget, json_size
 
 
 EXTRUDE_TYPE = "adsk::fusion::ExtrudeFeature"
+REVOLVE_TYPE = "adsk::fusion::RevolveFeature"
 FILLET_TYPE = "adsk::fusion::FilletFeature"
 HOLE_TYPE = "adsk::fusion::HoleFeature"
 CHAMFER_TYPE = "adsk::fusion::ChamferFeature"
@@ -14,7 +15,7 @@ SHELL_TYPE = "adsk::fusion::ShellFeature"
 RECTANGULAR_PATTERN_TYPE = "adsk::fusion::RectangularPatternFeature"
 CIRCULAR_PATTERN_TYPE = "adsk::fusion::CircularPatternFeature"
 PATTERN_TYPES = (RECTANGULAR_PATTERN_TYPE, CIRCULAR_PATTERN_TYPE)
-SUPPORTED_FEATURE_TYPES = (EXTRUDE_TYPE, FILLET_TYPE, HOLE_TYPE, CHAMFER_TYPE, SHELL_TYPE, *PATTERN_TYPES)
+SUPPORTED_FEATURE_TYPES = (EXTRUDE_TYPE, FILLET_TYPE, HOLE_TYPE, CHAMFER_TYPE, SHELL_TYPE, *PATTERN_TYPES, REVOLVE_TYPE)
 MAX_REF_BYTES = 3072
 MAX_TEXT = 256
 MAX_PARAMETER_TEXT = 160
@@ -22,7 +23,8 @@ MAX_PROFILES = 100
 PROFILE_TYPES = ("Profile", "BRepFace")
 START_TARGETS = ("ConstructionPlane", "BRepFace")
 END_TARGETS = (*START_TARGETS, "Profile", "BRepBody", "BRepVertex")
-HOLE_TARGETS = (*START_TARGETS, "BRepBody", "BRepVertex", "ConstructionPoint")
+LEGACY_TO_OBJECT_TARGETS = (*START_TARGETS, "BRepBody", "BRepVertex", "ConstructionPoint")
+REVOLVE_AXIS_TYPES = ("SketchLine", "ConstructionAxis", "BRepEdge", "BRepFace")
 PATTERN_INPUT_TYPES = ("BRepFace", "BRepBody", "Occurrence", "ConstructionPoint", "ConstructionAxis", "ConstructionPlane")
 PATTERN_DIRECTION_TYPES = ("BRepEdge", "ConstructionAxis", "SketchLine", "RectangularPatternFeature")
 EDGE_SET_INPUT_BYTES = 4096
@@ -139,15 +141,21 @@ def _fill_profiles(result, source, design, document_id):
             break
 
 
-def _inspect_extrusion(result, feature, design, document_id):
-    from adsk.fusion import FeatureExtentTypes as Mode, FeatureOperations as Operation
+def _feature_operation(feature):
+    from adsk.fusion import FeatureOperations as Operation
 
     operations = {Operation.NewBodyFeatureOperation: "new_body", Operation.NewComponentFeatureOperation: "new_component",
                   Operation.JoinFeatureOperation: "join", Operation.CutFeatureOperation: "cut",
                   Operation.IntersectFeatureOperation: "intersect"}
+    return operations.get(_read(lambda: feature.operation))
+
+
+def _inspect_extrusion(result, feature, design, document_id):
+    from adsk.fusion import FeatureExtentTypes as Mode
+
     modes = {Mode.OneSideFeatureExtentType: "one_sided", Mode.TwoSidesFeatureExtentType: "two_sided",
              Mode.SymmetricFeatureExtentType: "symmetric"}
-    result.update(operation=operations.get(_read(lambda: feature.operation)), is_solid=_bool(_read(lambda: feature.isSolid)),
+    result.update(operation=_feature_operation(feature), is_solid=_bool(_read(lambda: feature.isSolid)),
                   profiles={"total": None, "items": []}, start=None, extent_mode=None,
                   extent_one=None, extent_two=None, taper_one=None, taper_two=None)
     if result["parametric"] is True:
@@ -172,6 +180,58 @@ def _fill_indexed_entities(collection, summary, budget, read_item):
         item = read_item(entity)
         if item is not None and not budget.append(summary["items"], {**item, "index": index}):
             break
+
+
+def _revolve_extent(definition, design, document_id):
+    kind = _type(definition)
+    if kind == "AngleExtentDefinition":
+        return {"kind": "angle", "angle": _parameter(_read(lambda: definition.angle), "deg"),
+                "symmetric": _bool(_read(lambda: definition.isSymmetric))}
+    if kind == "TwoSidesAngleExtentDefinition":
+        return {"kind": "two_angles", "angle_one": _parameter(_read(lambda: definition.angleOne), "deg"),
+                "angle_two": _parameter(_read(lambda: definition.angleTwo), "deg")}
+    if kind == "OneSideToExtentDefinition":
+        # The legacy matchShape getter does not describe the effective revolve behavior.
+        return {"kind": "to_object",
+                "target": _entity_summary(design, document_id, _read(lambda: definition.toEntity), LEGACY_TO_OBJECT_TARGETS)}
+    if kind == "TwoSidesToExtentDefinition":
+        one = _entity_summary(design, document_id, _read(lambda: definition.toEntityOne), LEGACY_TO_OBJECT_TARGETS)
+        two = _entity_summary(design, document_id, _read(lambda: definition.toEntityTwo), LEGACY_TO_OBJECT_TARGETS)
+        return {"kind": "two_to_objects", "target_one": one, "target_two": two}
+    return {"kind": "unsupported", "type": kind} if kind else None
+
+
+def _profile_path_curve(path_entity, design, document_id):
+    from adsk.fusion import SketchCurve
+
+    entity = _read(lambda: path_entity.entity)
+    kind = _type(entity)
+    if kind is None:
+        return None
+    sketch = None
+    if kind != "BRepEdge":
+        if _read(lambda: SketchCurve.cast(entity)) is None:
+            return None
+        sketch = _entity_summary(design, document_id, _read(lambda: entity.parentSketch), ("Sketch",))
+    return {**_named_entity(design, document_id, entity, kind), "sketch": sketch}
+
+
+def _inspect_revolve(result, feature, design, document_id):
+    result.update(operation=None, is_solid=_bool(_read(lambda: feature.isSolid)), axis=None, projected_axis=None,
+                  profiles={"total": None, "items": []}, profile_path=None, extent=None)
+    if result["parametric"] is not True:
+        return
+    result.update(operation=_feature_operation(feature),
+                  axis=_entity_summary(design, document_id, _read(lambda: feature.axis), REVOLVE_AXIS_TYPES),
+                  projected_axis=_bool(_read(lambda: feature.isProjectAxis)),
+                  extent=_revolve_extent(_read(lambda: feature.extentDefinition), design, document_id))
+    section = _read(lambda: feature.profile)
+    if _type(section) == "Path":
+        path = result["profile_path"] = {"total": _read(lambda: section.count), "items": []}
+        _fill_indexed_entities(section, path, ResultBudget(result),
+                               lambda entity: _profile_path_curve(entity, design, document_id))
+    else:
+        _fill_profiles(result, section, design, document_id)
 
 
 def _edge_set_inputs(edge_set, design, document_id, *, before_feature, edges_only=False):
@@ -442,7 +502,7 @@ def _hole_extent(definition, design, document_id):
     if kind == "ThroughAllExtentDefinition":
         return {"kind": "through_all", "positive_direction": _bool(_read(lambda: definition.isPositiveDirection))}
     if kind == "OneSideToExtentDefinition":
-        target = _entity_summary(design, document_id, _read(lambda: definition.toEntity), HOLE_TARGETS)
+        target = _entity_summary(design, document_id, _read(lambda: definition.toEntity), LEGACY_TO_OBJECT_TARGETS)
         return {"kind": "to_object", "target": target, "match_shape": _bool(_read(lambda: definition.matchShape))}
     return {"kind": "unsupported", "type": kind} if kind else None
 
@@ -529,6 +589,8 @@ def inspect_feature(doc, document_id, token):
               "message": _text(_read(lambda: feature.errorOrWarningMessage)) if health in ("warning", "error") else None}
     if feature_type == EXTRUDE_TYPE:
         _inspect_extrusion(result, feature, design, document_id)
+    elif feature_type == REVOLVE_TYPE:
+        _inspect_revolve(result, feature, design, document_id)
     elif feature_type == FILLET_TYPE:
         _inspect_fillet(result, feature, design, document_id, timeline_item)
     elif feature_type == CHAMFER_TYPE:

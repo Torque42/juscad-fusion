@@ -61,6 +61,62 @@ class FeatureTests(unittest.TestCase):
         return self.register("HoleFeature", "hole", **(dict(name="Drill", parentComponent=self.component,
             isParametric=True, healthState=0, holeType=0, holeTapType=0) | updates))
 
+    def test_revolve_keeps_projected_axis_and_recorded_angles(self):
+        axis = self.register("SketchLine", "rotation-line")
+        sketch = self.register("Sketch", "section", name="Section")
+        profile = self.register("Profile", "profile", parentSketch=sketch)
+        parameter = Object(name="d4", expression="sweepAngle", value=radians(-80))
+        f = self.register("RevolveFeature", "revolve", name="Collar", parentComponent=self.component, isParametric=True,
+                          isSolid=True, operation=1, axis=axis, profile=profile, isProjectAxis=True,
+                          extentDefinition=native("AngleExtentDefinition", angle=parameter, isSymmetric=False))
+        one = inspect_feature(self.doc, "a", "revolve")
+        self.assertEqual((one["operation"], one["is_solid"], one["projected_axis"]), ("cut", True, True))
+        self.assertEqual(one["axis"]["ref"]["entity_token"], "rotation-line")
+        self.assertEqual(one["profiles"]["items"][0]["sketch"]["ref"]["entity_token"], "section")
+        self.assertAlmostEqual(one["extent"]["angle"]["value"], -80)
+        self.assertEqual(one["extent"]["angle"]["expression"], "sweepAngle")
+        f.extentDefinition.isSymmetric = True
+        parameter.value = radians(35)
+        symmetric = inspect_feature(self.doc, "a", "revolve")
+        self.assertTrue(symmetric["extent"]["symmetric"])
+        self.assertAlmostEqual(symmetric["extent"]["angle"]["value"], 35)
+        f.extentDefinition = native("TwoSidesAngleExtentDefinition", angleOne=Object(value=radians(50)),
+                                    angleTwo=Object(value=radians(20)))
+        two = inspect_feature(self.doc, "a", "revolve")["extent"]
+        self.assertEqual(two["kind"], "two_angles")
+        self.assertAlmostEqual(two["angle_one"]["value"], 50)
+        self.assertAlmostEqual(two["angle_two"]["value"], 20)
+
+    def test_revolve_reads_path_sources_and_keeps_to_object_targets_ordered(self):
+        line = self.register("SketchLine", "curve", is_sketch_curve=True,
+                             parentSketch=self.register("Sketch", "layout", name="Open section"))
+        edge = self.register("BRepEdge", "edge")
+        face = self.register("BRepFace", "stop-face")
+        plane = self.register("ConstructionPlane", "stop-plane")
+        path = native("Path", **vars(items(Object(entity=line), Object(entity=edge))))
+        f = self.register("RevolveFeature", "revolve", parentComponent=self.component, isParametric=True, isSolid=False,
+                          operation=3, profile=path,
+                          extentDefinition=native("TwoSidesToExtentDefinition", toEntityOne=face, toEntityTwo=plane,
+                                                  matchShape=True))
+        result = inspect_feature(self.doc, "a", "revolve")
+        self.assertEqual(result["profiles"], {"total": None, "items": []})
+        self.assertFalse(result["is_solid"])
+        self.assertEqual([row["type"] for row in result["profile_path"]["items"]], ["SketchLine", "BRepEdge"])
+        self.assertEqual(result["profile_path"]["items"][0]["sketch"]["name"], "Open section")
+        self.assertIsNone(result["profile_path"]["items"][1]["sketch"])
+        self.assertNotIn("match_shape", result["extent"])
+        self.assertEqual([result["extent"][k]["ref"]["entity_token"] for k in ("target_one", "target_two")],
+                         ["stop-face", "stop-plane"])
+        f.extentDefinition = native("OneSideToExtentDefinition", toEntity=face, matchShape=False)
+        one = inspect_feature(self.doc, "a", "revolve")["extent"]
+        self.assertNotIn("match_shape", one)
+        self.assertEqual(one["target"]["ref"]["entity_token"], "stop-face")
+        f.isParametric = False
+        direct = inspect_feature(self.doc, "a", "revolve")
+        self.assertFalse(direct["is_solid"])
+        for key in ("operation", "axis", "projected_axis", "profile_path", "extent"):
+            self.assertIsNone(direct[key])
+
     def test_rectangular_pattern_reads_signed_directions_and_retains_native_position_count(self):
         axis = self.register("ConstructionAxis", "axis", name="X axis")
         first = self.register("Occurrence", "component-1", name="Bracket:1")

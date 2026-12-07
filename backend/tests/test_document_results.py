@@ -8,6 +8,32 @@ from backend.inspection import returned_refs
 
 
 class DocumentResultTests(unittest.TestCase):
+    def test_revolve_validates_sections_axes_and_each_termination_reference(self):
+        ref = dict(document_id="a", entity_token="axis")
+        axis = dict(type="SketchLine", name=None, ref=ref)
+        sketch = dict(type="Sketch", name="Section", ref=ref | {"entity_token": "section"})
+        curve = dict(index=0, type="SketchArc", name=None, ref=ref | {"entity_token": "curve"}, sketch=sketch)
+        target_one = dict(type="BRepFace", name=None, ref=ref | {"entity_token": "stop-face"})
+        target_two = dict(type="ConstructionPlane", name="Stop", ref=ref | {"entity_token": "stop-plane"})
+        extent = dict(kind="two_to_objects", target_one=target_one, target_two=target_two)
+        path = dict(total=1, items=[curve])
+        result = dict(type="RevolveFeature", document_id="a", document_name="Design", name="Collar",
+                      component_name="Part", parametric=True, health="healthy", message=None, operation="new_body",
+                      is_solid=False, axis=axis, projected_axis=True, profiles=dict(total=None, items=[]),
+                      profile_path=path, extent=extent)
+        self.assertTrue(valid_result("inspect_feature", result, "a"))
+        self.assertEqual(list(returned_refs("inspect_feature", result)),
+                         [ref, curve["ref"], sketch["ref"], target_one["ref"], target_two["ref"]])
+        for change in (dict(axis=axis | {"type": "SketchCircle"}), dict(profiles=dict(total=0, items=[])),
+                       dict(parametric=False), dict(profile_path=dict(total=1, items=[curve | {"type": "BRepEdge"}])),
+                       dict(extent=extent | {"target_one": target_one | {"type": "Occurrence"}}),
+                       dict(extent=dict(kind="to_object", target=target_one, match_shape=False)),
+                       dict(extent=extent | {"target_two": target_two | {"ref": ref | {"document_id": "b"}}}),
+                       dict(profile_path=dict(total=1, items=[curve | {"sketch": sketch | {"ref": ref | {"document_id": "b"}}}]))):
+            self.assertFalse(valid_result("inspect_feature", result | change, "a"), change)
+        direct = dict(parametric=False, projected_axis=None, axis=None, operation=None, extent=None, profile_path=None)
+        self.assertTrue(valid_result("inspect_feature", result | direct, "a"))
+
     def test_pattern_settings_and_inputs_use_their_own_units_and_document_scope(self):
         axis_ref = dict(document_id="a", entity_token="z-axis")
         axis = dict(type="ConstructionAxis", name="Z axis", ref=axis_ref)

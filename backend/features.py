@@ -11,9 +11,12 @@ IndexedItem = TypeVar("IndexedItem")
 MAX_PATTERN_SUPPRESSION_POSITIONS = 1000
 PATTERN_SOURCE_TYPES = {"faces": ("BRepFace",), "bodies": ("BRepBody",), "occurrences": ("Occurrence",),
                         "construction_geometry": ("ConstructionPoint", "ConstructionAxis", "ConstructionPlane")}
-CIRCULAR_AXIS_TYPES = ("BRepEdge", "BRepFace", "ConstructionAxis", "SketchArc", "SketchCircle", "SketchConicCurve",
-                       "SketchControlPointSpline", "SketchEllipse", "SketchEllipticalArc", "SketchFittedSpline",
-                       "SketchFixedSpline", "SketchLine")
+SKETCH_CURVE_TYPES = ("SketchArc", "SketchCircle", "SketchConicCurve", "SketchControlPointSpline", "SketchEllipse",
+                      "SketchEllipticalArc", "SketchFittedSpline", "SketchFixedSpline", "SketchLine")
+CIRCULAR_AXIS_TYPES = ("BRepEdge", "BRepFace", "ConstructionAxis", *SKETCH_CURVE_TYPES)
+REVOLVE_AXIS_TYPES = ("BRepEdge", "BRepFace", "ConstructionAxis", "SketchLine")
+LEGACY_TO_OBJECT_TYPES = ("ConstructionPlane", "ConstructionPoint", "BRepFace", "BRepBody", "BRepVertex")
+FeatureOperation = Literal["new_body", "new_component", "join", "cut", "intersect"]
 
 
 class FeatureEntity(ToolResultField):
@@ -22,7 +25,7 @@ class FeatureEntity(ToolResultField):
     ref: EntityRef | None
 
 
-class ExtrusionInput(FeatureEntity):
+class ProfileInput(FeatureEntity):
     type: Literal["Profile", "BRepFace"]
     index: int = Field(ge=0)
     sketch: FeatureEntity | None
@@ -147,9 +150,9 @@ class FeatureInspection(ToolResultField):
 
 class Extrusion(FeatureInspection):
     type: Literal["ExtrudeFeature"]
-    operation: Literal["new_body", "new_component", "join", "cut", "intersect"] | None
+    operation: FeatureOperation | None
     is_solid: bool | None
-    profiles: IndexedCollection[ExtrusionInput]
+    profiles: IndexedCollection[ProfileInput]
     start: Start | None
     extent_mode: Literal["one_sided", "two_sided", "symmetric"] | None
     extent_one: Extent | None
@@ -418,16 +421,81 @@ class CircularPattern(Pattern):
         return self
 
 
-class HoleObjectExtent(ToolResultField):
+class SingleTargetExtent(ToolResultField):
     kind: Literal["to_object"]
     target: FeatureEntity | None
-    match_shape: bool | None
 
     @model_validator(mode="after")
     def check_target(self):
-        if self.target is not None and self.target.type not in (
-                "ConstructionPlane", "ConstructionPoint", "BRepFace", "BRepBody", "BRepVertex"):
-            raise ValueError("Unsupported hole termination target")
+        if self.target is not None and self.target.type not in LEGACY_TO_OBJECT_TYPES:
+            raise ValueError("Unsupported termination target")
+        return self
+
+
+class HoleObjectExtent(SingleTargetExtent):
+    match_shape: bool | None
+
+
+class TwoTargetExtent(ToolResultField):
+    kind: Literal["two_to_objects"]
+    target_one: FeatureEntity | None
+    target_two: FeatureEntity | None
+
+    @model_validator(mode="after")
+    def check_targets(self):
+        if any(target is not None and target.type not in LEGACY_TO_OBJECT_TYPES
+               for target in (self.target_one, self.target_two)):
+            raise ValueError("Unsupported termination target")
+        return self
+
+
+class RevolveAngleExtent(ToolResultField):
+    kind: Literal["angle"]
+    angle: AngleParameter | None
+    symmetric: bool | None
+
+
+class RevolveTwoAngleExtent(ToolResultField):
+    kind: Literal["two_angles"]
+    angle_one: AngleParameter | None
+    angle_two: AngleParameter | None
+
+
+RevolveExtent = Annotated[RevolveAngleExtent | RevolveTwoAngleExtent | SingleTargetExtent | TwoTargetExtent
+                          | UnsupportedDefinition, Field(discriminator="kind")]
+
+
+class RevolvePathCurve(IndexedFeatureEntity):
+    sketch: FeatureEntity | None
+
+    @model_validator(mode="after")
+    def check_curve(self):
+        if self.type not in ("BRepEdge", *SKETCH_CURVE_TYPES):
+            raise ValueError("Unsupported revolve profile curve")
+        if self.sketch is not None and (self.type == "BRepEdge" or self.sketch.type != "Sketch"):
+            raise ValueError("Only a sketch curve can reference its parent sketch")
+        return self
+
+
+class Revolve(FeatureInspection):
+    type: Literal["RevolveFeature"]
+    operation: FeatureOperation | None
+    is_solid: bool | None
+    axis: FeatureEntity | None
+    projected_axis: bool | None
+    profiles: IndexedCollection[ProfileInput]
+    profile_path: IndexedCollection[RevolvePathCurve] | None
+    extent: RevolveExtent | None
+
+    @model_validator(mode="after")
+    def check_definition(self):
+        if self.parametric is not True and any(value is not None for value in (
+                self.operation, self.axis, self.projected_axis, self.profiles.total, self.profile_path, self.extent)):
+            raise ValueError("The recorded parametric revolve definition is unavailable")
+        if self.axis is not None and self.axis.type not in REVOLVE_AXIS_TYPES:
+            raise ValueError("Unsupported revolve axis")
+        if self.profile_path is not None and self.profiles.total is not None:
+            raise ValueError("A revolve has either recorded profiles or a profile path")
         return self
 
 
@@ -505,7 +573,7 @@ class Hole(FeatureInspection):
 
 FEATURE_MODELS = {"ExtrudeFeature": Extrusion, "FilletFeature": Fillet, "HoleFeature": Hole,
                   "ChamferFeature": Chamfer, "ShellFeature": Shell, "RectangularPatternFeature": RectangularPattern,
-                  "CircularPatternFeature": CircularPattern}
+                  "CircularPatternFeature": CircularPattern, "RevolveFeature": Revolve}
 TIMELINE_FEATURE_TYPES = frozenset(f"adsk::fusion::{kind}" for kind in FEATURE_MODELS)
 
 
@@ -537,6 +605,19 @@ def feature_entities(result):
         yield item
         if item.get("sketch") is not None:
             yield item["sketch"]
+    if result["type"] == "RevolveFeature":
+        if result["axis"] is not None:
+            yield result["axis"]
+        if result["profile_path"] is not None:
+            for row in result["profile_path"]["items"]:
+                yield row
+                if row["sketch"] is not None:
+                    yield row["sketch"]
+        if result["extent"] is not None:
+            for key in ("target", "target_one", "target_two"):
+                if result["extent"].get(key) is not None:
+                    yield result["extent"][key]
+        return
     for definition in (result["start"], result["extent_one"], result["extent_two"]):
         if definition and definition.get("target") is not None:
             yield definition["target"]

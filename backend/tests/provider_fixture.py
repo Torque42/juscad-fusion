@@ -224,7 +224,8 @@ async def respond(body: dict, request: Request):
         elif inputs[-2]["name"] == "list_timeline":
             args = json.loads(inputs[-2]["arguments"])
             if prompt in ("what defines the Cut extrusion", "inspect the Edge Round fillet", "where does Spot Drill stop",
-                          "inspect the Edge Bevel chamfer", "inspect the Housing Shell", "inspect the Bolt Pattern"):
+                          "inspect the Edge Bevel chamfer", "inspect the Housing Shell", "inspect the Bolt Pattern",
+                          "inspect the Collar revolve"):
                 output = call("inspect_feature", feature_ref=result["entries"][0]["ref"])
             elif result["next_offset"] is None:
                 output = reply(f'{result["document_name"]}: {result["warnings"]} warnings and {result["errors"]} errors.')
@@ -245,6 +246,8 @@ async def respond(body: dict, request: Request):
             elif result["type"] == "CircularPatternFeature":
                 output = reply(f"{result['name']} has {result['position_count']} positions across "
                                f"{result['total_angle']['value']:g} degrees.")
+            elif result["type"] == "RevolveFeature":
+                output = reply(f"{result['name']} ends at {result['extent']['target']['name']}.")
             else:
                 sketch = result["profiles"]["items"][0]["sketch"]["name"]
                 expression = result["extent_one"]["distance"]["expression"]
@@ -387,7 +390,8 @@ async def respond(body: dict, request: Request):
         start = json.loads(inputs[-2]["content"])
         output = call("list_timeline", target_document_id=start["starting_document_id"], filter="issues", offset=0)
     elif prompt in ("what defines the Cut extrusion", "inspect the Edge Round fillet", "where does Spot Drill stop",
-                    "inspect the Edge Bevel chamfer", "inspect the Housing Shell", "inspect the Bolt Pattern"):
+                    "inspect the Edge Bevel chamfer", "inspect the Housing Shell", "inspect the Bolt Pattern",
+                    "inspect the Collar revolve"):
         start = json.loads(inputs[-2]["content"])
         output = call("list_timeline", target_document_id=start["starting_document_id"], filter="all", offset=0)
     elif prompt == "which sketches are underconstrained":
