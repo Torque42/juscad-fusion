@@ -22,7 +22,10 @@ def reply(answer):
 
 @app.post("/v1/responses")
 async def respond(body: dict, request: Request):
-    assert {t["name"] for t in body["tools"]} == {"list_timeline", "open_saved_design", "list_component_links", "update_component_link", "select_entities", "replace_component", "switch_component_configuration", "insert_linked_component", "set_component_suppression", "list_folder", "search_designs", "list_design_configurations", "set_joint_limits", "check_motion", "list_joints", "check_target_interference", "check_assembly", "read_chat_turn", "list_open_documents", "get_active_document_name", "get_design_summary", "get_selection", "inspect_entity", "measure_distance", "measure_angle", "get_bounding_boxes", "list_body_faces", "list_body_edges", "list_body_vertices", "list_body_holes", "get_physical_properties", "list_parameters", "get_fusion_expression_reference", "set_parameter", "save_design"}
+    assert {t["name"] for t in body["tools"]} == {"list_timeline", "open_saved_design", "list_component_links", "update_component_link", "select_entities", "replace_component", "switch_component_configuration", "insert_linked_component", "set_component_suppression", "set_component_visibility", "list_folder", "search_designs", "list_design_configurations", "set_joint_limits", "check_motion", "list_joints", "check_target_interference", "check_assembly", "read_chat_turn", "list_open_documents", "get_active_document_name", "get_design_summary", "get_selection", "inspect_entity", "measure_distance", "measure_angle", "get_bounding_boxes", "list_body_faces", "list_body_edges", "list_body_vertices", "list_body_holes", "get_physical_properties", "list_parameters", "get_fusion_expression_reference", "set_parameter", "save_design"}
+    visibility = next(tool["parameters"] for tool in body["tools"] if tool["name"] == "set_component_visibility")
+    assert set(visibility["required"]) == {"occurrence_ref", "visible"}
+    assert visibility["properties"]["visible"] == {"type": "boolean"}
     inputs = body["input"]
     prompt = next(item["content"] for item in reversed(inputs) if item.get("role") == "user")
     last = inputs[-1]
@@ -108,6 +111,9 @@ async def respond(body: dict, request: Request):
         elif inputs[-2]["name"] == "set_component_suppression":
             action = "Suppressed" if result["suppressed"] else "Restored"
             output = reply(f'{action} {result["path"]}.')
+        elif inputs[-2]["name"] == "set_component_visibility":
+            state = "visible" if result["visible"] else "hidden"
+            output = reply(f'{result["occurrence_path"]} is {state}.')
         elif inputs[-2]["name"] == "replace_component":
             output = reply("Replaced " + result["before"] + " with " + result["after"])
         elif inputs[-2]["name"] == "insert_linked_component":
@@ -128,6 +134,9 @@ async def respond(body: dict, request: Request):
         elif inputs[-2]["name"] == "get_selection":
             if prompt == "switch selected component to 40 mm":
                 output = call("inspect_entity", ref=result["items"][0]["ref"])
+            elif prompt in ("hide the selected component", "show the selected component"):
+                output = call("set_component_visibility", occurrence_ref=result["items"][0]["ref"],
+                              visible=prompt.startswith("show"))
             elif prompt in ("update the selected link", "yes, update both copies"):
                 expected = None
                 if prompt == "yes, update both copies":
@@ -296,7 +305,8 @@ async def respond(body: dict, request: Request):
     elif prompt.startswith("physical properties of design "):
         output = call("list_open_documents")
     elif prompt in ("physical properties of my selected occurrence", "switch selected component to 40 mm",
-                    "update the selected link", "yes, update both copies"):
+                    "update the selected link", "yes, update both copies",
+                    "hide the selected component", "show the selected component"):
         output = call("get_selection")
     elif prompt in ("list assembly joints", "sweep my slider", "cap slider at 8 mm", "sample my slider at 0, 10, 10, 5 mm"):
         start = json.loads(inputs[-2]["content"])

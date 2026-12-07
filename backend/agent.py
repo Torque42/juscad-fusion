@@ -47,6 +47,7 @@ EDIT_NOT_STARTED = {
     "switch_component_configuration": "Configuration switch did not start:",
     "update_component_link": "Component link update did not start:",
     "set_component_suppression": "Component suppression did not start:",
+    "set_component_visibility": "Component visibility change did not start:",
     "set_joint_limits": "Joint limits were not edited:",
     "check_motion": "Sweep did not start:",
 }
@@ -90,6 +91,10 @@ TOOL_DESCRIPTIONS = {
                                  "suppression ref from the open design summary to restore. A ref returned by this edit "
                                  "can be reused this turn. Resolve ambiguity with the engineer. Detected pattern, joint "
                                  "and linked projection dependencies block suppression.",
+    "set_component_visibility": "On explicit request, hide or show one exact top-level component placement in the active "
+                                "Fusion design. Use its current-turn occurrence_ref and the desired visible boolean. "
+                                "This changes the Fusion Browser visibility control. Report effective visibility "
+                                "from the result, which can differ from the control state.",
     "set_joint_limits": "Edit travel limits only when the engineer explicitly requests a limit change. "
                         "Read list_joints this turn. For each bound provide a number in the joint's unit, "
                         "'keep' to preserve it, or 'remove' to disable it. Preserve every unspecified bound. "
@@ -218,6 +223,7 @@ FILE_REF_SCHEMA = {"type": "object", "properties": FILE_REF_PROPERTIES,
 REF_KEYS = {"inspect_entity": ("ref",), "measure_distance": ("first", "second"), "measure_angle": ("first", "second"),
             "switch_component_configuration": ("occurrence_ref",),
             "update_component_link": ("occurrence_ref",),
+            "set_component_visibility": ("occurrence_ref",),
             **dict.fromkeys(BODY_TOPOLOGY_PAGES, ("body_ref",))}
 CONFIGURATION_REF_PROPERTIES = {key: {"type": "string", "minLength": 1} for key in ("file_id", "version_id", "row_id")}
 CONFIGURATION_REF_SCHEMA = {"type": "object", "properties": CONFIGURATION_REF_PROPERTIES,
@@ -271,6 +277,7 @@ PARAMETERS = {
     "switch_component_configuration": {"occurrence_ref": REF_SCHEMA, "configuration_ref": CONFIGURATION_REF_SCHEMA},
     "update_component_link": {"occurrence_ref": REF_SCHEMA,
                               "expected_update_id": {"type": ["string", "null"], "pattern": "^[0-9a-f]{64}$"}},
+    "set_component_visibility": {"occurrence_ref": REF_SCHEMA, "visible": {"type": "boolean"}},
     **{tool: {"body_ref": REF_SCHEMA, "offset": {"type": "integer", "minimum": 0, "maximum": MAX_BOX_OFFSET}}
        for tool in BODY_TOPOLOGY_PAGES},
     "inspect_entity": {"ref": {"anyOf": [REF_SCHEMA, FILE_REF_SCHEMA]}},
@@ -341,6 +348,13 @@ def valid_result(tool, result, target=None, args=None, *, file_id=None):
             return False
     if tool == "set_component_suppression":
         return valid_suppression(result, target, args)
+    if tool == "set_component_visibility":
+        return (isinstance(result, dict) and set(result) == {"status", "occurrence_path", "light_bulb_on", "visible"}
+                and result["status"] in ("changed", "already_set")
+                and isinstance(result["occurrence_path"], str) and bool(result["occurrence_path"].strip())
+                and type(result["visible"]) is bool and result["light_bulb_on"] is args["visible"]
+                and (not result["visible"] or result["light_bulb_on"])
+                and fits_result_budget(result))
     if tool == "set_joint_limits":
         try:
             return LimitEdit.model_validate(result).matches(args)
@@ -538,6 +552,8 @@ def validate_call(name, args, documents, refs, parameters, joints=None, versions
             reject("Use an exact row returned by configuration discovery this turn.")
     if name == "update_component_link" and not valid_update_id(args["expected_update_id"]):
         reject("Use null to preview or use the exact update ID returned by the preview.")
+    if name == "set_component_visibility" and type(args["visible"]) is not bool:
+        reject("Specify visible as true or false.")
     if name == "set_parameter":
         if not all(isinstance(v, str) and v.strip() for v in args.values()):
             reject("The parameter name and both expressions must be nonempty strings.")
@@ -671,6 +687,9 @@ async def execute(store, session, run, name, args, target_name=None, assistant_t
         target = args["occurrence_ref"]["document_id"]
         arguments = {"entity_token": args["occurrence_ref"]["entity_token"],
                      "expected_update_id": args["expected_update_id"]}
+    elif name == "set_component_visibility":
+        target = args["occurrence_ref"]["document_id"]
+        arguments = {"entity_token": args["occurrence_ref"]["entity_token"], "visible": args["visible"]}
     elif name == "get_bounding_boxes":
         target = args["target_document_id"]
         references = args["refs"]
@@ -916,7 +935,7 @@ async def execute(store, session, run, name, args, target_name=None, assistant_t
                 await store.call_state(call, "failed", error=error)
                 raise ToolError(error, "restored")
             if name in ("replace_component", "set_component_suppression", "switch_component_configuration",
-                        "insert_linked_component", "update_component_link"):
+                        "insert_linked_component", "update_component_link", "set_component_visibility"):
                 if ((kind == "tool_result" and (error.startswith(EDIT_NOT_STARTED[name]) or error == "fusion_event_unavailable"))
                         or (kind == "error" and error in ("unknown_tool", "invalid_arguments"))):
                     await store.call_state(call, "failed", error=error)
@@ -928,6 +947,7 @@ async def execute(store, session, run, name, args, target_name=None, assistant_t
                              "insert_linked_component": "component insertion",
                              "set_component_suppression": "component suppression edit",
                              "switch_component_configuration": "configuration switch",
+                             "set_component_visibility": "component visibility change",
                              "update_component_link": "component link update"}[name]
                 await store.finish_edit(run, call, {"status": "inspection_required", "reason": error}, None,
                     f"Fusion could not verify the {operation} in {target_name} ({error}). Inspect the assembly before retrying.",

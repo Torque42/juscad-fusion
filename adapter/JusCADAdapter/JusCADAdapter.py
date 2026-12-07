@@ -15,6 +15,7 @@ import adsk.fusion
 from .diagnostics import ADAPTER_BUILD, close_log, event as trace_event, open_log, tool_context
 from .component_suppression import NOT_STARTED as SUPPRESSION_NOT_STARTED
 from .component_suppression import SuppressionRolledBack, SuppressionUnverified, set_component_suppression
+from .component_visibility import NOT_STARTED as VISIBILITY_NOT_STARTED, set_component_visibility
 from .files import catalogue, list_design_configurations
 from .configuration_switch import SWITCH_NOT_STARTED, switch_component_configuration
 from .component_insertion import NOT_STARTED as INSERT_NOT_STARTED, insert_linked_component
@@ -49,7 +50,7 @@ from .transport import Adapter
 _instance = None
 EDIT_TOOLS = {"set_parameter", "set_joint_limits", "replace_component", "switch_component_configuration", "check_motion",
               "resolve_parameter_warning", "save_design", "open_saved_design", "set_component_suppression",
-              "insert_linked_component", "update_component_link"}
+              "insert_linked_component", "update_component_link", "set_component_visibility"}
 EDIT_NOT_STARTED = {
     "open_saved_design": OPEN_NOT_STARTED,
     "insert_linked_component": INSERT_NOT_STARTED,
@@ -57,6 +58,7 @@ EDIT_NOT_STARTED = {
     "switch_component_configuration": SWITCH_NOT_STARTED,
     "update_component_link": LINK_UPDATE_NOT_STARTED,
     "set_component_suppression": SUPPRESSION_NOT_STARTED,
+    "set_component_visibility": VISIBILITY_NOT_STARTED,
     "set_joint_limits": "Joint limits were not edited",
     "check_motion": "Sweep did not start",
 }
@@ -307,6 +309,8 @@ class FusionAdapter:
                     "is_modified": document_flags(opened)["is_modified"]}
         if tool == "set_component_suppression":
             return set_component_suppression(doc, target, self.app.userInterface, arguments)
+        if tool == "set_component_visibility":
+            return set_component_visibility(doc, self.app.userInterface, arguments)
         if tool == "replace_component":
             return replace_component(self.app.data, doc, arguments)
         if tool == "insert_linked_component":

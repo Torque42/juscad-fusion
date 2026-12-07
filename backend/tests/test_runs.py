@@ -719,6 +719,36 @@ class RunTests(BackendServerCase):
             "SELECT result FROM tool_calls WHERE run_id=$1 AND name='list_design_configurations' AND arguments->>'offset'='1'", run)
         self.assertEqual(stored["result"]["configurations"], [{"name": "40 mm", "row_id": "row-b"}])
 
+    async def test_component_visibility_dispatches_exact_placement_and_validates_readback(self):
+        ws, _, adapter = await self.connect_design()
+        ref = {"document_id": "a", "entity_token": "private-occurrence"}
+        for visible, light_readback, effective, confirmed in (
+            (False, False, False, True), (True, True, False, True),
+            (True, False, False, False), (False, False, True, False),
+        ):
+            with self.subTest(requested=visible, light=light_readback, effective=effective):
+                prompt = "show the selected component" if visible else "hide the selected component"
+                _, turn = await self.submit(adapter, prompt)
+                run = turn["run_id"]
+                selection = json.loads(await asyncio.wait_for(ws.recv(), 5))
+                self.assertEqual(selection["tool"], "get_selection")
+                await self.send(ws, "tool_result", run_id=run, tool_call_id=selection["tool_call_id"],
+                                result={"document_id": "a", "document_name": "Assembly", "total": 1, "omitted": 0,
+                                        "items": [{"label": "Cover:1", "type": "Occurrence", "ref": ref}]})
+                command = json.loads(await asyncio.wait_for(ws.recv(), 5))
+                self.assertEqual((command["tool"], command["target_document_id"], command["arguments"]), (
+                    "set_component_visibility", "a", {"entity_token": "private-occurrence", "visible": visible}))
+                await self.send(ws, "tool_result", run_id=run, tool_call_id=command["tool_call_id"],
+                                result={"status": "changed", "occurrence_path": "Cover:1",
+                                        "light_bulb_on": light_readback, "visible": effective})
+                trace = await self.state(run, "completed" if confirmed else "failed")
+                self.assertNotIn("private-occurrence", json.dumps(trace))
+                if not confirmed:
+                    self.assertIn("Inspect the assembly before retrying", trace["error"])
+                    self.assertEqual(trace["tool_calls"][-1]["status"], "unknown")
+                else:
+                    self.assertEqual(trace["answer"], "Cover:1 is hidden.")
+
     async def test_component_link_update_preview_then_confirm_across_turns(self):
         ws, _, adapter = await self.connect_design()
         update_id = "a" * 64

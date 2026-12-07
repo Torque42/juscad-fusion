@@ -95,7 +95,7 @@ export function renderTurn(turn: Turn, previous?: HTMLElement): HTMLElement {
     const tool = lastCall?.name ?? "";
     const updatingLink = tool === "update_component_link" && lastCall?.arguments.apply;
     const fusionPhase = tool === "open_saved_design" ? "Opening in Fusion…" :
-      (updatingLink || ["set_parameter", "set_joint_limits", "replace_component", "insert_linked_component", "switch_component_configuration", "set_component_suppression", "check_motion", "save_design"].includes(tool)
+      (updatingLink || ["set_parameter", "set_joint_limits", "replace_component", "insert_linked_component", "switch_component_configuration", "set_component_suppression", "set_component_visibility", "check_motion", "save_design"].includes(tool)
         ? "Updating Fusion…" : "Reading from Fusion…");
     const phase = turn.status === "running" && turn.tool_calls.some(c => ["dispatched","received"].includes(c.status))
       ? fusionPhase : phases[turn.status] ?? turn.status;

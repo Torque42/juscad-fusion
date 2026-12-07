@@ -9,11 +9,11 @@ def entities(selections):
     return [selections.item(i).entity for i in range(selections.count)]
 
 
-def require_context(doc, ui):
+def require_context(doc, ui, *, action="selecting"):
     if not doc.isActive:
-        raise ValueError("activate the target design before selecting")
+        raise ValueError(f"activate the target design before {action}")
     if ui.activeCommand != "SelectCommand":
-        raise ValueError("finish the current Fusion command before selecting")
+        raise ValueError(f"finish the current Fusion command before {action}")
 
 
 def select_entities(doc, document_id, ui, tokens, *, append=False):
