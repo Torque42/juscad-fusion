@@ -12,10 +12,12 @@ FILLET_TYPE = "adsk::fusion::FilletFeature"
 HOLE_TYPE = "adsk::fusion::HoleFeature"
 CHAMFER_TYPE = "adsk::fusion::ChamferFeature"
 SHELL_TYPE = "adsk::fusion::ShellFeature"
+MIRROR_TYPE = "adsk::fusion::MirrorFeature"
 RECTANGULAR_PATTERN_TYPE = "adsk::fusion::RectangularPatternFeature"
 CIRCULAR_PATTERN_TYPE = "adsk::fusion::CircularPatternFeature"
 PATTERN_TYPES = (RECTANGULAR_PATTERN_TYPE, CIRCULAR_PATTERN_TYPE)
-SUPPORTED_FEATURE_TYPES = (EXTRUDE_TYPE, FILLET_TYPE, HOLE_TYPE, CHAMFER_TYPE, SHELL_TYPE, *PATTERN_TYPES, REVOLVE_TYPE)
+SUPPORTED_FEATURE_TYPES = (EXTRUDE_TYPE, FILLET_TYPE, HOLE_TYPE, CHAMFER_TYPE, SHELL_TYPE, *PATTERN_TYPES,
+                           REVOLVE_TYPE, MIRROR_TYPE)
 MAX_REF_BYTES = 3072
 MAX_TEXT = 256
 MAX_PARAMETER_TEXT = 160
@@ -25,7 +27,7 @@ START_TARGETS = ("ConstructionPlane", "BRepFace")
 END_TARGETS = (*START_TARGETS, "Profile", "BRepBody", "BRepVertex")
 LEGACY_TO_OBJECT_TARGETS = (*START_TARGETS, "BRepBody", "BRepVertex", "ConstructionPoint")
 REVOLVE_AXIS_TYPES = ("SketchLine", "ConstructionAxis", "BRepEdge", "BRepFace")
-PATTERN_INPUT_TYPES = ("BRepFace", "BRepBody", "Occurrence", "ConstructionPoint", "ConstructionAxis", "ConstructionPlane")
+REPLICATION_INPUT_TYPES = ("BRepFace", "BRepBody", "Occurrence", "ConstructionPoint", "ConstructionAxis", "ConstructionPlane")
 PATTERN_DIRECTION_TYPES = ("BRepEdge", "ConstructionAxis", "SketchLine", "RectangularPatternFeature")
 EDGE_SET_INPUT_BYTES = 4096
 FILLET_STATION_BYTES = 4096
@@ -415,11 +417,11 @@ def _pattern_quantity(parameter):
     return setting
 
 
-def _pattern_input(design, document_id, entity):
+def _replication_input(design, document_id, entity):
     from adsk.fusion import Feature
 
     kind = _type(entity)
-    if kind and (kind in PATTERN_INPUT_TYPES or _read(lambda: Feature.cast(entity)) is not None):
+    if kind and (kind in REPLICATION_INPUT_TYPES or _read(lambda: Feature.cast(entity)) is not None):
         return _named_entity(design, document_id, entity, kind)
     return None
 
@@ -486,7 +488,33 @@ def _inspect_pattern(result, feature, design, document_id, timeline_item, *, rec
                       symmetric=_bool(_read(lambda: feature.isSymmetric)) if parametric else None,
                       axis=_pattern_axis(feature, design, document_id) if parametric else None)
     _fill_indexed_entities(inputs, originals, ResultBudget(result),
-                           lambda entity: _pattern_input(design, document_id, entity))
+                           lambda entity: _replication_input(design, document_id, entity))
+
+
+def _inspect_mirror(result, feature, design, document_id, timeline_item):
+    originals = {"total": None, "items": []}
+    result.update(plane=None, combine_requested=None, inputs=originals)
+    if result["parametric"] is not True:
+        return
+    result.update(plane=_entity_summary(design, document_id, _read(lambda: feature.mirrorPlane),
+                                        ("ConstructionPlane", "BRepFace")),
+                  combine_requested=_bool(_read(lambda: feature.isCombine)))
+    before_feature = _at_feature_start(design, timeline_item)
+    inputs = _read(lambda: feature.inputEntities)
+    count = _read(lambda: inputs.count)
+    if type(count) is not int or count < 0:
+        return
+    originals["total"] = count
+
+    def read_input(entity):
+        if before_feature:
+            return _replication_input(design, document_id, entity)
+        # Fusion also exposes original occurrence inputs after computing the mirror.
+        return _entity_summary(design, document_id, entity, ("Occurrence",))
+
+    _fill_indexed_entities(inputs, originals, ResultBudget(result), read_input)
+    if not before_feature and not originals["items"]:
+        originals["total"] = None
 
 
 def _hole_extent(definition, design, document_id):
@@ -597,6 +625,8 @@ def inspect_feature(doc, document_id, token):
         _inspect_chamfer(result, feature, design, document_id, timeline_item)
     elif feature_type == SHELL_TYPE:
         _inspect_shell(result, feature, design, document_id, timeline_item)
+    elif feature_type == MIRROR_TYPE:
+        _inspect_mirror(result, feature, design, document_id, timeline_item)
     elif feature_type in PATTERN_TYPES:
         _inspect_pattern(result, feature, design, document_id, timeline_item,
                          rectangular=feature_type == RECTANGULAR_PATTERN_TYPE)

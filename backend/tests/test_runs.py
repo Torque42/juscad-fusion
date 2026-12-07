@@ -627,6 +627,37 @@ class RunTests(BackendServerCase):
         detail = record["tool_calls"][1]["result"]
         self.assertNotIn("ref", detail["generated_faces"]["items"][0])
 
+    async def test_mirror_timeline_ref_routes_and_retains_warning_in_run(self):
+        ws, _, adapter = await self.connect_design()
+        _, turn = await self.submit(adapter, "inspect the Stock Mirror")
+        run = turn["run_id"]
+        command = json.loads(await asyncio.wait_for(ws.recv(), 4))
+        kind = "adsk::fusion::MirrorFeature"
+        ref = {"document_id": "a", "entity_token": "mirror"}
+        warning = "Could not join, multiple bodies created."
+        self.assertEqual((command["tool"], command["target_document_id"]), ("list_timeline", "a"))
+        self.assertIn(kind, command["feature_ref_types"])
+        await self.send(ws, "tool_result", run_id=run, tool_call_id=command["tool_call_id"], result={
+            "document_name": "Housing_A", "filter": "all", "timeline_status": "available", "total": 1,
+            "warnings": 1, "errors": 0, "unknown_health": 0, "unreadable_groups": 0, "next_offset": None,
+            "entries": [dict(index=0, group_index=None, name="Stock Mirror", type=kind, health="warning",
+                             message=warning, ref=ref)],
+        })
+        command = json.loads(await asyncio.wait_for(ws.recv(), 4))
+        self.assertEqual((command["tool"], command["target_document_id"], command["arguments"]),
+                         ("inspect_feature", "a", {"entity_token": "mirror"}))
+        await self.send(ws, "tool_result", run_id=run, tool_call_id=command["tool_call_id"], result=dict(
+            document_id="a", document_name="Housing_A", type="MirrorFeature", name="Stock Mirror",
+            component_name="Housing", parametric=True, health="warning", message=warning, combine_requested=True,
+            plane=dict(type="ConstructionPlane", name="YZ", ref=ref | {"entity_token": "yz"}),
+            inputs=dict(total=None, items=[]),
+        ))
+        record = await self.state(run, "completed")
+        self.assertEqual(record["answer"], warning)
+        detail = record["tool_calls"][1]["result"]
+        self.assertNotIn("ref", detail["plane"])
+        self.assertIsNone(detail["inputs"]["total"])
+
     async def test_revolve_timeline_ref_routes_and_redacts_profile_axis_and_target(self):
         ws, _, adapter = await self.connect_design()
         _, turn = await self.submit(adapter, "inspect the Collar revolve")

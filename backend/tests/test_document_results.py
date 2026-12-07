@@ -8,6 +8,25 @@ from backend.inspection import returned_refs
 
 
 class DocumentResultTests(unittest.TestCase):
+    def test_mirror_validates_and_exposes_only_document_scoped_refs(self):
+        plane = dict(type="ConstructionPlane", name="Center", ref=dict(document_id="a", entity_token="plane"))
+        source = dict(index=0, type="Occurrence", name="Bracket:1", ref=dict(document_id="a", entity_token="source"))
+        result = dict(type="MirrorFeature", document_id="a", document_name="Design", name="Mirror",
+                      component_name="Frame", parametric=True, health="healthy", message=None,
+                      plane=plane, combine_requested=None, inputs=dict(total=1, items=[source]))
+        self.assertTrue(valid_result("inspect_feature", result, "a"))
+        self.assertEqual(list(returned_refs("inspect_feature", result)), [plane["ref"], source["ref"]])
+        foreign = source | {"ref": source["ref"] | {"document_id": "b"}}
+        for change in (dict(plane=plane | {"type": "ConstructionAxis"}),
+                       dict(plane=plane | {"ref": plane["ref"] | {"document_id": "b"}}),
+                       dict(inputs=dict(total=1, items=[foreign])), dict(inputs=dict(total=None, items=[source])),
+                       dict(parametric=False)):
+            self.assertFalse(valid_result("inspect_feature", result | change, "a"), change)
+        unavailable = dict(plane=None, inputs=dict(total=None, items=[]), combine_requested=None)
+        self.assertTrue(valid_result("inspect_feature", result | unavailable | {"parametric": False}, "a"))
+        self.assertTrue(valid_result("inspect_feature", result | unavailable | {
+            "combine_requested": True, "health": "warning", "message": "Could not join, multiple bodies created."}, "a"))
+
     def test_revolve_validates_sections_axes_and_each_termination_reference(self):
         ref = dict(document_id="a", entity_token="axis")
         axis = dict(type="SketchLine", name=None, ref=ref)

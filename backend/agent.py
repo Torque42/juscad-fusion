@@ -132,7 +132,7 @@ TOOL_DESCRIPTIONS = {
                      "truncated diagnostics when relevant. Suppressed and rolled-back features are excluded from current computation. "
                      "An index is a zero-based Fusion timeline position. A non-null group_index is the child position in a collapsed group. "
                      "Supported feature entries may include an exact reference for inspect_feature.",
-    "inspect_feature": "Read an extrusion, revolve, fillet, hole, chamfer, shell, or rectangular or circular pattern in an open Fusion design. Use an exact feature "
+    "inspect_feature": "Read an extrusion, revolve, fillet, hole, chamfer, shell, mirror, or rectangular or circular pattern in an open Fusion design. Use an exact feature "
                        "reference from list_timeline or get_selection. For extrusions, reports operation, input profiles or faces, start and side extents, "
                        "and available parameter names, expressions and values in mm or degrees. For a symmetric extent, "
                        "full_length indicates whether the value is the total span or the length on each side. "
@@ -147,6 +147,8 @@ TOOL_DESCRIPTIONS = {
                        "corner treatment, and surviving generated faces. Original chamfer inputs require the timeline already at the feature start. "
                        "For shells, reports recorded inside and outside thickness settings, corner type, tangent chaining, and surviving "
                        "generated faces. Original shell face and body inputs require the timeline already at the feature start. "
+                       "For mirrors, reports the plane, available original inputs, and the requested Combine setting. "
+                       "Combine can leave separate bodies when Fusion cannot join them. Report Fusion's diagnostic if present. "
                        "For rectangular patterns, reports per-direction quantity, signed distance, symmetry and spacing versus span. "
                        "For circular patterns, reports quantity, axis, signed total angle, and symmetry. A position count includes the original "
                        "position and suppressed positions when Fusion retains them. Each position can contain multiple items. "

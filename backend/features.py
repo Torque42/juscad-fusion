@@ -367,6 +367,24 @@ class PatternDirection(ToolResultField):
         return self
 
 
+class MirrorPlane(FeatureEntity):
+    type: Literal["ConstructionPlane", "BRepFace"]
+
+
+class Mirror(FeatureInspection):
+    type: Literal["MirrorFeature"]
+    plane: MirrorPlane | None
+    combine_requested: bool | None
+    inputs: IndexedCollection[IndexedFeatureEntity]
+
+    @model_validator(mode="after")
+    def check_definition(self):
+        if self.parametric is not True and any(value is not None for value in (
+                self.plane, self.combine_requested, self.inputs.total)):
+            raise ValueError("The recorded parametric mirror definition is unavailable")
+        return self
+
+
 class Pattern(FeatureInspection):
     input_kind: Literal["faces", "features", "bodies", "occurrences", "construction_geometry"] | None
     inputs_at_feature_start: bool
@@ -573,7 +591,7 @@ class Hole(FeatureInspection):
 
 FEATURE_MODELS = {"ExtrudeFeature": Extrusion, "FilletFeature": Fillet, "HoleFeature": Hole,
                   "ChamferFeature": Chamfer, "ShellFeature": Shell, "RectangularPatternFeature": RectangularPattern,
-                  "CircularPatternFeature": CircularPattern, "RevolveFeature": Revolve}
+                  "CircularPatternFeature": CircularPattern, "RevolveFeature": Revolve, "MirrorFeature": Mirror}
 TIMELINE_FEATURE_TYPES = frozenset(f"adsk::fusion::{kind}" for kind in FEATURE_MODELS)
 
 
@@ -591,6 +609,11 @@ def feature_entities(result):
         return
     if result["type"] == "ShellFeature":
         yield from result["generated_faces"]["items"]
+        yield from result["inputs"]["items"]
+        return
+    if result["type"] == "MirrorFeature":
+        if result["plane"] is not None:
+            yield result["plane"]
         yield from result["inputs"]["items"]
         return
     if result["type"] in ("RectangularPatternFeature", "CircularPatternFeature"):

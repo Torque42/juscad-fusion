@@ -61,6 +61,46 @@ class FeatureTests(unittest.TestCase):
         return self.register("HoleFeature", "hole", **(dict(name="Drill", parentComponent=self.component,
             isParametric=True, healthState=0, holeType=0, holeTapType=0) | updates))
 
+    def test_mirror_reports_requested_combine_and_reads_original_bodies_at_feature_start(self):
+        body = self.register("BRepBody", "stock", name="Stock")
+        plane = self.register("BRepFace", "mirror-face")
+        timeline = self.doc.design.timeline = Object(markerPosition=7)
+        feature = self.register("MirrorFeature", "mirror", parentComponent=self.component, isParametric=True,
+                                healthState=1, errorOrWarningMessage="Could not join, multiple bodies created.",
+                                timelineObject=Object(index=4), mirrorPlane=plane, isCombine=True,
+                                inputEntities=items(body))
+
+        computed = inspect_feature(self.doc, "a", "mirror")
+        self.assertIs(computed["combine_requested"], True)
+        self.assertEqual(computed["health"], "warning")
+        self.assertEqual(computed["message"], feature.errorOrWarningMessage)
+        self.assertEqual(computed["plane"]["ref"], {"document_id": "a", "entity_token": "mirror-face"})
+        self.assertEqual(computed["inputs"], {"total": None, "items": []})
+        self.assertEqual(timeline.markerPosition, 7)
+
+        timeline.markerPosition = 4
+        at_start = inspect_feature(self.doc, "a", "mirror")
+        self.assertEqual(at_start["inputs"], {"total": 1, "items": [
+            {"index": 0, "type": "BRepBody", "name": "Stock", "ref": {"document_id": "a", "entity_token": "stock"}}]})
+        self.assertEqual(timeline.markerPosition, 4)
+
+    def test_mirror_reads_computed_original_placements_and_withholds_direct_history(self):
+        plane = self.register("ConstructionPlane", "plane", name="Center")
+        source = self.register("Occurrence", "source", name="Bracket:1")
+        feature = self.register("MirrorFeature", "mirror", parentComponent=self.component, isParametric=True,
+                                mirrorPlane=plane, inputEntities=items(source))
+        result = inspect_feature(self.doc, "a", "mirror")
+        self.assertEqual(result["plane"]["type"], "ConstructionPlane")
+        self.assertIsNone(result["combine_requested"])
+        self.assertEqual(result["inputs"]["total"], 1)
+        self.assertEqual(result["inputs"]["items"][0]["ref"]["entity_token"], "source")
+
+        feature.isParametric = False
+        result = inspect_feature(self.doc, "a", "mirror")
+        self.assertIsNone(result["plane"])
+        self.assertIsNone(result["combine_requested"])
+        self.assertEqual(result["inputs"], {"total": None, "items": []})
+
     def test_revolve_keeps_projected_axis_and_recorded_angles(self):
         axis = self.register("SketchLine", "rotation-line")
         sketch = self.register("Sketch", "section", name="Section")
