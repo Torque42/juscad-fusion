@@ -192,12 +192,13 @@ class RunStore:
                         UPDATE runs r SET status='interrupted', error=COALESCE((
                             SELECT CASE WHEN name='check_motion' THEN 'Backend restarted during a motion sweep'
                                         WHEN name='replace_component' THEN 'Backend restarted during a component replacement'
+                                        WHEN name='switch_component_configuration' THEN 'Backend restarted during a configuration switch'
                                         WHEN name='set_component_suppression' THEN 'Backend restarted during a component suppression edit'
                                         WHEN name='set_joint_limits' THEN 'Backend restarted during a joint-limit edit'
                                         WHEN name='save_design' THEN 'Backend restarted during a design save'
                                         ELSE 'Backend restarted during an edit to ' || (arguments->>'name') END ||
                                    COALESCE(' in ' || document_name, '') || '. Inspect the design before retrying.'
-                            FROM tool_calls WHERE run_id=r.run_id AND name IN ('set_parameter','check_motion','set_joint_limits','replace_component','save_design','set_component_suppression') AND status='unknown'
+                            FROM tool_calls WHERE run_id=r.run_id AND name IN ('set_parameter','check_motion','set_joint_limits','replace_component','switch_component_configuration','save_design','set_component_suppression') AND status='unknown'
                             LIMIT 1), 'backend_restarted'), updated_at=now()
                         WHERE status IN ('running','waiting_for_fusion')
                     """)
@@ -505,6 +506,11 @@ class RunStore:
                             item.pop("ref")
                 if record["name"] == "replace_component":
                     record["arguments"] = {}
+                if record["name"] == "switch_component_configuration":
+                    record["arguments"] = {}
+                    if record["result"] is not None:
+                        for key in ("file_id", "version_id", "row_id"):
+                            record["result"].pop(key, None)
                 if record["name"] in ("search_designs", "list_folder"):
                     record["arguments"].pop("target_document_id", None)
                 if record["name"] == "list_design_configurations":

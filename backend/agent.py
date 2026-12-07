@@ -16,7 +16,7 @@ from .assembly_checks import CHECKS, valid_assembly_result
 from .body_topology import BODY_TOPOLOGY_PAGES, valid_topology_page
 from .bounding_boxes import MAX_OFFSET as MAX_BOX_OFFSET, valid_bounding_boxes
 from .design_summary import valid_summary
-from .files import CataloguePage, Replacement, valid_configuration_page
+from .files import CataloguePage, ConfigurationSwitch, Replacement, valid_configuration_page
 from .angle import AngleResult
 from .distance import DistanceResult
 from .duplicate_placements import valid_duplicate_placements
@@ -37,6 +37,7 @@ log = logging.getLogger("uvicorn.error.juscad")
 CATALOGUE = ("search_designs", "list_folder")
 EDIT_NOT_STARTED = {
     "replace_component": "Replacement did not start:",
+    "switch_component_configuration": "Configuration switch did not start:",
     "set_component_suppression": "Component suppression did not start:",
     "set_joint_limits": "Joint limits were not edited:",
     "check_motion": "Sweep did not start:",
@@ -49,12 +50,17 @@ TOOL_DESCRIPTIONS = {
     "list_folder": "Browse immediate folders and saved designs. Use null folder_id for the project root or a returned folder ID. "
                    "Use the same target_document_id and project scope as search_designs. Start at offset 0 and follow next_offset.",
     "list_design_configurations": "Read configuration names and row IDs from the latest saved source version reported "
-                                  "by Fusion. Use a file_id from saved design discovery this turn. Start at offset 0 and "
+                                  "by Fusion. Use a file_id from discovery or occurrence inspection this turn. Start at offset 0 and "
                                   "follow next_offset. Restart at 0 if the saved version changes. The version ID "
                                   "identifies the source design containing the table.",
     "replace_component": "Replace one independent top-level external occurrence on explicit request. Use its exact current-turn "
                          "occurrence_ref and a replacement_version_id returned by saved design discovery this turn. "
                          "Resolve ambiguity with the engineer. Joints and pattern membership block replacement.",
+    "switch_component_configuration": "On explicit request, switch one independent top-level occurrence to another "
+                                      "configuration in its existing linked source. Inspect the occurrence for its configured "
+                                      "source and read list_design_configurations this turn. Use its exact occurrence_ref and "
+                                      "the chosen row's file_id, version_id and row_id as configuration_ref. If discovery "
+                                      "shows a newer source version, ask the engineer to update the link in Fusion first.",
     "set_component_suppression": "Suppress or restore one exact independent top-level occurrence in an open parametric "
                                  "design on explicit request. Use the current-turn occurrence ref to suppress, or the "
                                  "suppression ref from the open design summary to restore. A ref returned by this edit "
@@ -179,7 +185,11 @@ FILE_REF_PROPERTIES = {"file_id": {"type": "string"}, "entity_token": {"type": "
 FILE_REF_SCHEMA = {"type": "object", "properties": FILE_REF_PROPERTIES,
                    "required": list(FILE_REF_PROPERTIES), "additionalProperties": False}
 REF_KEYS = {"inspect_entity": ("ref",), "measure_distance": ("first", "second"), "measure_angle": ("first", "second"),
+            "switch_component_configuration": ("occurrence_ref",),
             **dict.fromkeys(BODY_TOPOLOGY_PAGES, ("body_ref",))}
+CONFIGURATION_REF_PROPERTIES = {key: {"type": "string", "minLength": 1} for key in ("file_id", "version_id", "row_id")}
+CONFIGURATION_REF_SCHEMA = {"type": "object", "properties": CONFIGURATION_REF_PROPERTIES,
+                            "required": list(CONFIGURATION_REF_PROPERTIES), "additionalProperties": False}
 LIMIT_ACTION = {"anyOf": [{"type": "number"}, {"type": "string", "enum": ["keep", "remove"]}]}
 CATALOGUE_SCOPE = {"target_document_id": {"type": ["string", "null"]},
                    "project": {"type": ["string", "null"]}, "offset": {"type": "integer", "minimum": 0}}
@@ -219,6 +229,7 @@ PARAMETERS = {
                            "refs": {"type": ["array", "null"], "minItems": 1, "items": REF_SCHEMA},
                            "offset": {"type": "integer", "minimum": 0, "maximum": MAX_BOX_OFFSET}},
     **{tool: {key: REF_SCHEMA for key in keys} for tool, keys in REF_KEYS.items()},
+    "switch_component_configuration": {"occurrence_ref": REF_SCHEMA, "configuration_ref": CONFIGURATION_REF_SCHEMA},
     **{tool: {"body_ref": REF_SCHEMA, "offset": {"type": "integer", "minimum": 0, "maximum": MAX_BOX_OFFSET}}
        for tool in BODY_TOPOLOGY_PAGES},
     "inspect_entity": {"ref": {"anyOf": [REF_SCHEMA, FILE_REF_SCHEMA]}},
@@ -237,6 +248,11 @@ EXPRESSION_REFERENCE = (BACKEND_DIR / "references" / "fusion_design_expressions.
 def valid_result(tool, result, target=None, args=None, *, file_id=None):
     if tool == "list_design_configurations":
         return valid_configuration_page(result, args)
+    if tool == "switch_component_configuration":
+        try:
+            return fits_result_budget(result) and ConfigurationSwitch.model_validate(result).matches(args["configuration_ref"])
+        except (ValueError, KeyError, TypeError, RecursionError):
+            return False
     if tool == "get_bounding_boxes":
         return valid_bounding_boxes(result, target, args)
     if tool in BODY_TOPOLOGY_PAGES:
@@ -365,7 +381,8 @@ class ToolError(Exception):
             self.output["result"] = result
 
 
-def validate_call(name, args, documents, refs, parameters, joints=None, versions=None, files=None, file_refs=None, suppression_refs=None):
+def validate_call(name, args, documents, refs, parameters, joints=None, versions=None, files=None, file_refs=None,
+                  suppression_refs=None, *, configuration_rows=None):
     def reject(reason):
         raise ToolError(reason, "rejected_before_execution")
 
@@ -445,6 +462,14 @@ def validate_call(name, args, documents, refs, parameters, joints=None, versions
         version = args["replacement_version_id"]
         if not isinstance(version, str) or version not in (versions or ()):
             reject("Use an exact replacement version ID from saved design discovery this turn.")
+    if name == "switch_component_configuration":
+        configuration = args["configuration_ref"]
+        if (not isinstance(configuration, dict) or set(configuration) != set(CONFIGURATION_REF_PROPERTIES)
+                or not all(isinstance(value, str) and value.strip() for value in configuration.values())):
+            reject("Use the configuration row's exact file ID, source version ID and row ID.")
+        seen = (configuration_rows or {}).get(configuration["file_id"])
+        if seen is None or seen[0] != configuration["version_id"] or configuration["row_id"] not in seen[1]:
+            reject("Use an exact row returned by configuration discovery this turn.")
     if name == "set_parameter":
         if not all(isinstance(v, str) and v.strip() for v in args.values()):
             reject("The parameter name and both expressions must be nonempty strings.")
@@ -569,6 +594,9 @@ async def execute(store, session, run, name, args, target_name=None, assistant_t
         target = args["occurrence_ref"]["document_id"]
         arguments = {"entity_token": args["occurrence_ref"]["entity_token"],
                      "replacement_version_id": args["replacement_version_id"]}
+    elif name == "switch_component_configuration":
+        target = args["occurrence_ref"]["document_id"]
+        arguments = {"entity_token": args["occurrence_ref"]["entity_token"], **args["configuration_ref"]}
     elif name == "get_bounding_boxes":
         target = args["target_document_id"]
         references = args["refs"]
@@ -780,12 +808,14 @@ async def execute(store, session, run, name, args, target_name=None, assistant_t
                     and message.get("code") == "suppression_rolled_back"):
                 await store.call_state(call, "failed", error=error)
                 raise ToolError(error, "restored")
-            if name in ("replace_component", "set_component_suppression"):
+            if name in ("replace_component", "set_component_suppression", "switch_component_configuration"):
                 if ((kind == "tool_result" and (error.startswith(EDIT_NOT_STARTED[name]) or error == "fusion_event_unavailable"))
                         or (kind == "error" and error in ("unknown_tool", "invalid_arguments"))):
                     await store.call_state(call, "failed", error=error)
                     raise ToolError(error, "not_started")
-                operation = "replacement" if name == "replace_component" else "component suppression edit"
+                operation = {"replace_component": "replacement",
+                             "set_component_suppression": "component suppression edit",
+                             "switch_component_configuration": "configuration switch"}[name]
                 await store.finish_edit(run, call, {"status": "inspection_required", "reason": error}, None,
                     f"Fusion could not verify the {operation} in {target_name} ({error}). Inspect the assembly before retrying.",
                     uncertain=True)
@@ -828,6 +858,7 @@ async def run_agent(store, client, model, session, run, prompt, starting_documen
         known_suppression_refs = set()
         known_files = {}
         configuration_pages = {}
+        configuration_rows = {}
         known_file_refs = set()
         known_versions = set()
         known_joints = {}
@@ -900,7 +931,8 @@ async def run_agent(store, client, model, session, run, prompt, starting_documen
                 except (ValueError, RecursionError):
                     raise ToolError("Arguments must be a valid JSON object.", "rejected_before_execution")
                 target = validate_call(proposed.name, args, known_documents, known_refs, parameter_reads,
-                                       known_joints, known_versions, known_files, known_file_refs, known_suppression_refs)
+                                       known_joints, known_versions, known_files, known_file_refs, known_suppression_refs,
+                                       configuration_rows=configuration_rows)
                 joint_read = (known_joints[(target, args["ref"]["entity_token"], args["assembly_path"], args["unit"])]
                               if proposed.name == "set_joint_limits" else None)
                 target_names = known_files if inspection_file_id(proposed.name, args) is not None else known_documents
@@ -924,6 +956,9 @@ async def run_agent(store, client, model, session, run, prompt, starting_documen
                     known_joints.clear()
                 if proposed.name == "set_parameter":
                     parameter_reads.clear()
+                if proposed.name == "list_design_configurations" and exc.output["execution"] == "read_failed":
+                    configuration_pages.pop(args["file_id"], None)
+                    configuration_rows.pop(args["file_id"], None)
                 failures += 1
                 inputs.extend(response.output)
                 inputs.append({"type": "function_call_output", "call_id": proposed.call_id,
@@ -940,7 +975,20 @@ async def run_agent(store, client, model, session, run, prompt, starting_documen
                         known_files[row["file_id"]] = row["name"]
             if proposed.name == "list_design_configurations":
                 configuration_pages[target] = {key: result[key] for key in ("version_id", "version", "total", "next_offset")}
-            if proposed.name in ("replace_component", "set_component_suppression"):
+                version = result["version_id"]
+                previous = configuration_rows.get(target)
+                if previous is None or previous[0] != version:
+                    configuration_rows[target] = (version, set())
+                configuration_rows[target][1].update(row["row_id"] for row in result["configurations"])
+            if proposed.name == "inspect_entity" and result["type"].rsplit("::", 1)[-1] == "Occurrence":
+                properties = result.get("properties", {})
+                file_id = properties.get("configuration_source_file_id")
+                source_name = properties.get("configuration_source_name")
+                if (properties.get("configured_occurrence") is True and isinstance(file_id, str) and file_id.strip()
+                        and isinstance(source_name, str) and source_name.strip()):
+                    known_files[file_id] = source_name
+            if (proposed.name in ("replace_component", "set_component_suppression")
+                    or proposed.name == "switch_component_configuration" and result["status"] == "switched"):
                 known_refs.clear()
                 known_file_refs.clear()
                 known_joints.clear()

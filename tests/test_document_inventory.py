@@ -123,6 +123,7 @@ class FusionInventoryTests(unittest.TestCase):
         target = self.adapter.snapshot()["documents"][0]["id"]
         tools = {
             "replace_component": "Replacement did not start",
+            "switch_component_configuration": "Configuration switch did not start",
             "set_joint_limits": "Joint limits were not edited",
             "check_motion": "Sweep did not start",
         }

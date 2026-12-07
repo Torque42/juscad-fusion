@@ -16,6 +16,7 @@ from .diagnostics import ADAPTER_BUILD, close_log, event as trace_event, open_lo
 from .component_suppression import NOT_STARTED as SUPPRESSION_NOT_STARTED
 from .component_suppression import SuppressionRolledBack, SuppressionUnverified, set_component_suppression
 from .files import catalogue, list_design_configurations
+from .configuration_switch import SWITCH_NOT_STARTED, switch_component_configuration
 from .replacement import replace_component
 from .design_summary import design_summary
 from .bounding_boxes import get_bounding_boxes
@@ -43,10 +44,11 @@ from .transport import Adapter
 
 
 _instance = None
-EDIT_TOOLS = {"set_parameter", "set_joint_limits", "replace_component", "check_motion",
+EDIT_TOOLS = {"set_parameter", "set_joint_limits", "replace_component", "switch_component_configuration", "check_motion",
               "resolve_parameter_warning", "save_design", "set_component_suppression"}
 EDIT_NOT_STARTED = {
     "replace_component": "Replacement did not start",
+    "switch_component_configuration": SWITCH_NOT_STARTED,
     "set_component_suppression": SUPPRESSION_NOT_STARTED,
     "set_joint_limits": "Joint limits were not edited",
     "check_motion": "Sweep did not start",
@@ -237,6 +239,8 @@ class FusionAdapter:
             return set_component_suppression(doc, target, self.app.userInterface, arguments)
         if tool == "replace_component":
             return replace_component(self.app.data, doc, arguments)
+        if tool == "switch_component_configuration":
+            return switch_component_configuration(doc, arguments)
         if tool == "set_joint_limits":
             return set_joint_limits(doc, arguments)
         if tool == "check_motion":

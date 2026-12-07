@@ -397,6 +397,8 @@ class RunTests(BackendServerCase):
             return ws, identity, ids
         if tool == "replace_component":
             return await self.dispatch_replacement()
+        if tool == "switch_component_configuration":
+            return await self.dispatch_configuration_switch()
         prompt = "cap slider at 8 mm" if tool == "set_joint_limits" else "sweep my slider"
         return await self.dispatch_joint_action(prompt)
 
@@ -406,6 +408,7 @@ class RunTests(BackendServerCase):
             "set_joint_limits": "Joint limits were not edited",
             "check_motion": "Sweep did not start",
             "replace_component": "Replacement did not start",
+            "switch_component_configuration": "Configuration switch did not start",
             "set_component_suppression": "Component suppression did not start",
         }
         for tool, prefix in tools.items():
@@ -452,6 +455,7 @@ class RunTests(BackendServerCase):
             "set_joint_limits": "Joint limits were not edited: The requested limit excludes the current position",
             "check_motion": "Sweep did not start: a parameter edit is awaiting a decision",
             "replace_component": "Replacement did not start: Attached joints or rigid groups: Hinge",
+            "switch_component_configuration": "Configuration switch did not start: Update the link in Fusion",
             "set_component_suppression": "Component suppression did not start: Linked projection",
         }.items():
             with self.subTest(tool=tool):
@@ -652,6 +656,55 @@ class RunTests(BackendServerCase):
         stored = await self.app.state.store.pool.fetchrow(
             "SELECT result FROM tool_calls WHERE run_id=$1 AND name='list_design_configurations' AND arguments->>'offset'='1'", run)
         self.assertEqual(stored["result"]["configurations"], [{"name": "40 mm", "row_id": "row-b"}])
+
+    async def dispatch_configuration_switch(self):
+        ws, identity, adapter = await self.connect_design()
+        _, turn = await self.submit(adapter, "switch selected component to 40 mm")
+        run = turn["run_id"]
+        selection = {"document_id": "a", "entity_token": "private-occurrence"}
+        cases = [
+            ("get_selection", {}, {"document_id": "a", "document_name": "Assembly", "total": 1, "omitted": 0,
+                                   "items": [{"label": "Block:1", "type": "Occurrence", "ref": selection}]}),
+            ("inspect_entity", {"entity_token": "private-occurrence"},
+             {"type": "adsk::fusion::Occurrence", "document_name": "Assembly", "label": "Block:1",
+              "assembly_path": "Block:1", "coordinate_frame": "design_root", "unavailable": [], "relationships": {},
+              "properties": {"configured_occurrence": True, "configuration_name": "20 mm",
+                             "configuration_source_file_id": "private-source", "configuration_source_name": "Block",
+                             "configuration_source_version_id": "private-version"}}),
+            ("list_design_configurations", {"file_id": "private-source", "offset": 0, "expected_version_id": None},
+             {"file_id": "private-source", "version_id": "private-version", "version": 2, "name": "Block",
+              "configured": True, "total": 2, "next_offset": None,
+              "configurations": [{"name": "20 mm", "row_id": "private-small"}, {"name": "40 mm", "row_id": "private-wide"}]}),
+        ]
+        for tool, arguments, result in cases:
+            cmd = json.loads(await asyncio.wait_for(ws.recv(), 5))
+            self.assertEqual((cmd["tool"], cmd["arguments"]), (tool, arguments))
+            self.assertEqual(cmd.get("target_document_id"), "a" if tool == "inspect_entity" else None)
+            await self.send(ws, "tool_result", run_id=run, tool_call_id=cmd["tool_call_id"], result=result)
+        edit = json.loads(await asyncio.wait_for(ws.recv(), 5))
+        self.assertEqual((edit["tool"], edit["target_document_id"], edit["arguments"]), (
+            "switch_component_configuration", "a", {"entity_token": "private-occurrence", "file_id": "private-source",
+                                                      "version_id": "private-version", "row_id": "private-wide"}))
+        return ws, identity, {"run_id": run, "tool_call_id": edit["tool_call_id"]}
+
+    async def test_switch_configuration_uses_occurrence_source_and_redacts_references(self):
+        ws, _, ids = await self.dispatch_configuration_switch()
+        result = {"status": "switched", "occurrence_path": "Block:1", "previous_configuration": "20 mm",
+                  "configuration": "40 mm", "siblings_verified": 1, "file_id": "private-source",
+                  "version_id": "private-version", "row_id": "private-wide"}
+        await self.send(ws, "tool_result", **ids, result=result)
+        trace = await self.state(ids["run_id"], "completed")
+        self.assertEqual(trace["answer"], "Block:1 is configured as 40 mm.")
+        self.assertNotIn("private-", json.dumps(trace))
+        self.assertEqual(await self.app.state.store.pool.fetchval(
+            "SELECT result FROM tool_calls WHERE tool_call_id=$1", ids["tool_call_id"]), result)
+
+    async def test_unverified_configuration_switch_stops_the_run(self):
+        ws, _, ids = await self.dispatch_configuration_switch()
+        await self.send(ws, "tool_result", **ids, error="Sibling pose changed")
+        trace = await self.state(ids["run_id"], "failed")
+        self.assertIn("Inspect the assembly before retrying", trace["error"])
+        self.assertEqual(trace["tool_calls"][-1]["status"], "unknown")
 
     async def test_selection_to_summary_across_a_tab_switch(self):
         ws, _, adapter = await self.connect_design()

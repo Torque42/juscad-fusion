@@ -183,7 +183,7 @@ class GroundingGraph:
             for other in nodes[1:]:
                 self.link(nodes[0], other)
 
-    def check_other_relationships(self, state):
+    def check_other_relationships(self, state, *, include_inactive=False):
         constraints_available = False
         sets = ()
         for attribute, kind in RELATIONSHIP_TYPES.items():
@@ -207,9 +207,9 @@ class GroundingGraph:
                 if attribute == "allAssemblyConstraints" and sets:
                     if read(lambda: relation.parentAssemblyConstraintSet in sets) is True:
                         continue  # This exact placed set was already checked.
-                if self.inactive(relation, state):
+                if not include_inactive and self.inactive(relation, state):
                     continue
-                edges = read(lambda: self.other_relationship_edges(attribute, relation, state))
+                edges = read(lambda: self.other_relationship_edges(attribute, relation, state, include_inactive))
                 if edges is None:
                     self.relationship_issue("unsupported_constraints", kind, relation)
                     continue
@@ -227,7 +227,7 @@ class GroundingGraph:
             health = read(lambda: relation.timelineObject.healthState)
         return health in (state.SuppressedFeatureHealthState, state.RolledBackFeatureHealthState)
 
-    def other_relationship_edges(self, attribute, relation, state):
+    def other_relationship_edges(self, attribute, relation, state, include_inactive):
         if not relation.isValid:
             return None
         placement = relation.assemblyContext
@@ -243,7 +243,8 @@ class GroundingGraph:
             return [("assembly_constraint", relation, nodes)]
         return [("assembly_constraint", constraint,
                  constraint_nodes(read(lambda: constraint.definition), placement, self.root, self.placement_node))
-                for constraint in definition.assemblyConstraints if not self.inactive(constraint, state)]
+                for constraint in definition.assemblyConstraints
+                if include_inactive or not self.inactive(constraint, state)]
 
     def placement_node(self, occurrence, placement):
         path = occurrence_path(placed_endpoint(occurrence, placement))

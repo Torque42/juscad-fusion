@@ -250,6 +250,28 @@ class DocumentResultTests(unittest.TestCase):
         self.assertFalse(valid_result(tool, continued | {"version": 4}, args=pin))
         self.assertFalse(valid_result(tool, continued | {"total": 3, "next_offset": 2}, args=pin))
 
+    def test_configuration_switch_requires_exact_issued_placement_and_row(self):
+        name = "switch_component_configuration"
+        configuration = {"file_id": "source", "version_id": "v1", "row_id": "wide"}
+        occurrence = {"document_id": "assembly", "entity_token": "placement"}
+        args = {"occurrence_ref": occurrence, "configuration_ref": configuration}
+        rows = {"source": ("v1", {"wide"})}
+
+        def validates(call, tokens={("assembly", "placement")}):
+            return validate_call(name, call, {"assembly": "Assembly"}, tokens, {}, configuration_rows=rows)
+
+        self.assertEqual(validates(args), "assembly")
+        for field, value in (("file_id", "another-file"), ("version_id", "v2"), ("row_id", "tiny")):
+            with self.assertRaises(ToolError):
+                validates(args | {"configuration_ref": configuration | {field: value}})
+        with self.assertRaises(ToolError):
+            validates(args, set())
+        result = {"status": "switched", "occurrence_path": "Block:1", "previous_configuration": "Small",
+                  "configuration": "Wide", "siblings_verified": 2, **configuration}
+        self.assertTrue(valid_result(name, result, args=args))
+        self.assertFalse(valid_result(name, result | {"row_id": "other"}, args=args))
+        self.assertFalse(valid_result(name, result | {"status": "already_configured"}, args=args))
+
     def test_saved_scopes_require_discovered_file_and_exact_issued_reference(self):
         files = {"lineage": "Rotor"}
         document_refs = {("lineage", "doc-token")}

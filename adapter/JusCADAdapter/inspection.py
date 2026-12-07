@@ -183,7 +183,14 @@ class Inspector:
         self.field("visible", lambda: occ.isVisible)
         self.field("grounded", lambda: occ.isGrounded)
         self.field("grounded_to_parent", lambda: occ.isGroundToParent)
-        self.field("externally_linked", lambda: occ.isReferencedComponent)
+        linked = self.field("externally_linked", lambda: occ.isReferencedComponent)
+        if linked and self.field("configured_occurrence", lambda: occ.isConfiguration):
+            self.field("configuration_name", lambda: occ.configurationRow.name)
+            source = self.read("configuration_source", lambda: occ.configuredDataFile)
+            if source is not None:
+                self.field("configuration_source_name", lambda: source.name)
+                self.field("configuration_source_file_id", lambda: source.id)
+                self.field("configuration_source_version_id", lambda: source.versionId)
         axes = self.read("placement", lambda: occ.transform2.getAsCoordinateSystem())
         if axes:
             self.field("position", lambda: self.point(axes[0]))

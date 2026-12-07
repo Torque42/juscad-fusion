@@ -77,3 +77,19 @@ class Replacement(ToolResultField):
     after: str
     version_id: str
     siblings_verified: int = Field(ge=0)
+
+
+class ConfigurationSwitch(ToolResultField):
+    status: Literal["switched", "already_configured"]
+    occurrence_path: str = Field(min_length=1)
+    previous_configuration: str = Field(min_length=1)
+    configuration: str = Field(min_length=1)
+    file_id: str = Field(min_length=1)
+    version_id: str = Field(min_length=1)
+    row_id: str = Field(min_length=1)
+    siblings_verified: int = Field(ge=0)
+
+    def matches(self, reference):
+        return (all(getattr(self, key) == reference[key] for key in ("file_id", "version_id", "row_id"))
+                and (self.status == "switched"
+                     or (self.configuration == self.previous_configuration and self.siblings_verified == 0)))

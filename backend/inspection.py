@@ -88,6 +88,9 @@ def returned_refs(tool, result):
 
 def pilot_inspection(result):
     public = dict(result)
+    if "properties" in public:
+        public["properties"] = {key: value for key, value in public["properties"].items()
+                                if key not in ("configuration_source_file_id", "configuration_source_version_id")}
     if public.get("owning_body"):
         public["owning_body"] = {"label": public["owning_body"]["label"]}
     if "relationships" in public:
