@@ -11,6 +11,7 @@ from pydantic import ValidationError
 from starlette.websockets import WebSocketDisconnect
 
 from .diagnostics import event, model_evidence
+from .component_links import FILTERS as LINK_FILTERS, valid_link_page
 from .component_suppression import valid_suppression
 from .assembly_checks import CHECKS, valid_assembly_result
 from .body_topology import BODY_TOPOLOGY_PAGES, valid_topology_page
@@ -90,6 +91,13 @@ TOOL_DESCRIPTIONS = {
                      "entries before filtering or paging. Report unavailable history, unreadable groups, unknown health and "
                      "truncated diagnostics when relevant. Suppressed and rolled-back features are excluded from current computation. "
                      "An index is a zero-based Fusion timeline position. A non-null group_index is the child position in a collapsed group.",
+    "list_component_links": "Report externally linked occurrences in an open design, including nested placements. "
+                            "Use filter=null (or 'attention') to show newer source versions, unverified source versions, "
+                            "or links Fusion flags as out of date. Use 'all' for the full inventory. Compare linked and latest "
+                            "saved source versions separately from Fusion's nullable flag for the occurrence. A newer configured "
+                            "source does not prove that a specific configuration changed. Report unreadable occurrences and "
+                            "unverified comparisons. Start offset at 0 and follow next_offset. Pages are live; restart at "
+                            "offset 0 if the assembly structure changed. This tool does not edit anything.",
     "list_joints": "List standard and as-built joints across the target assembly, including nested placements. "
                    "Read endpoint paths, joint type, lock and suppression, and hinge/slider positions and limits. "
                    "Origins are XYZ in mm in the root assembly at the current pose, labelled by endpoint for "
@@ -230,6 +238,9 @@ PARAMETERS = {
     "save_design": {"target_document_id": {"type": "string", "minLength": 1}},
     "list_timeline": {"target_document_id": {"type": "string"}, "filter": {"type": "string", "enum": ["all", "issues"]},
                       "offset": {"type": "integer", "minimum": 0}},
+    "list_component_links": {"target_document_id": {"type": "string"},
+                             "filter": {"type": ["string", "null"], "enum": [*LINK_FILTERS, None]},
+                             "offset": {"type": "integer", "minimum": 0, "maximum": MAX_BOX_OFFSET}},
     "list_joints": {"target_document_id": {"type": "string"}, "offset": {"type": "integer", "minimum": 0}},
     "list_parameters": {"target_document_id": {"type": "string"}, "offset": {"type": "integer", "minimum": 0}},
     "get_design_summary": {key: {"type": ["string", "null"]} for key in ("target_document_id", "file_id")},
@@ -283,6 +294,8 @@ def valid_result(tool, result, target=None, args=None, *, file_id=None):
             return (fits_result_budget(result) and TimelinePage.model_validate(result).matches(args["filter"], args["offset"]))
         except (ValueError, TypeError, KeyError):
             return False
+    if tool == "list_component_links":
+        return valid_link_page(result, args)
     if tool in (*CATALOGUE, "replace_component", "insert_linked_component"):
         try:
             if not fits_result_budget(result):
@@ -460,6 +473,11 @@ def validate_call(name, args, documents, refs, parameters, joints=None, versions
         reject("Unknown target document. Use list_open_documents for current IDs.")
     if name == "list_timeline" and args["filter"] not in ("all", "issues"):
         reject("Use timeline filter all or issues.")
+    if name == "list_component_links":
+        if args["filter"] not in (*LINK_FILTERS, None):
+            reject("Use link filter attention or all, or null for attention.")
+        if type(args["offset"]) is not int or not 0 <= args["offset"] <= MAX_BOX_OFFSET:
+            reject("Use a nonnegative page offset within the supported range.")
     if name in (*CATALOGUE, "list_parameters", "list_joints", "list_timeline") and (type(args["offset"]) is not int or args["offset"] < 0):
         reject("Page offset must be a nonnegative integer.")
     if name in BODY_TOPOLOGY_PAGES and (type(args["offset"]) is not int or not 0 <= args["offset"] <= MAX_BOX_OFFSET):
@@ -577,6 +595,8 @@ async def execute(store, session, run, name, args, target_name=None, assistant_t
                   *, configuration_continuation=None):
     if name == "check_assembly" and args["checks"] is not None:
         args = {**args, "checks": list(dict.fromkeys(args["checks"]))}
+    if name == "list_component_links" and args["filter"] is None:
+        args = {**args, "filter": "attention"}
     call = await store.add_call(run, name, args, assistant_text, target_name, model_call_id)
     if call is None:
         raise RunError("run_canceled")

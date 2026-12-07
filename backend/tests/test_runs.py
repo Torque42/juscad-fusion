@@ -558,6 +558,30 @@ class RunTests(BackendServerCase):
                          [{"filter": "issues", "offset": 0}, {"filter": "issues", "offset": 1}])
         self.assertEqual([c["result"]["entries"][0] for c in record["tool_calls"]], [warning, error])
 
+    async def test_component_link_report_dispatches_default_filter_on_the_original_document(self):
+        ws, _, adapter = await self.connect_design()
+        _, turn = await self.submit(adapter, "which links have newer versions")
+        run = turn["run_id"]
+        page = {"document_name": "Assembly", "filter": "attention", "total_links": 3,
+                "matching": 2, "unreadable_occurrences": 0, "fusion_online": True}
+        row = {"occurrence_path": "Wide:1", "source_name": "Part", "configuration": "Wide",
+               "linked_version": 1, "latest_version": 2, "source_status": "newer",
+               "fusion_out_of_date": False, "metadata_omitted": False}
+        nested = row | {"occurrence_path": "Sub:1+Wide:1", "fusion_out_of_date": None}
+        for offset, entry in enumerate((row, nested)):
+            cmd = json.loads(await asyncio.wait_for(ws.recv(), 4))
+            self.assertEqual((cmd["tool"], cmd["target_document_id"], cmd["arguments"]),
+                             ("list_component_links", "a", {"filter": "attention", "offset": offset}))
+            if offset == 0:
+                await self.snapshot(ws, "b")
+            await self.send(ws, "tool_result", run_id=run, tool_call_id=cmd["tool_call_id"],
+                            result={**page, "entries": [entry], "next_offset": 1 if offset == 0 else None})
+        result = await self.state(run, "completed")
+        self.assertEqual(result["answer"], "2 links need attention in Assembly.")
+        self.assertEqual([tool["result"]["entries"][0] for tool in result["tool_calls"]], [row, nested])
+        self.assertEqual([tool["arguments"] for tool in result["tool_calls"]],
+                         [{"filter": "attention", "offset": 0}, {"filter": "attention", "offset": 1}])
+
     async def test_closed_summary_target_cancels_and_releases_adapter(self):
         ws, _, adapter = await self.connect_design()
         ids = await self.dispatch_summary(ws, adapter)

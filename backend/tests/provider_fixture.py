@@ -22,7 +22,7 @@ def reply(answer):
 
 @app.post("/v1/responses")
 async def respond(body: dict, request: Request):
-    assert {t["name"] for t in body["tools"]} == {"list_timeline", "select_entities", "replace_component", "switch_component_configuration", "insert_linked_component", "set_component_suppression", "list_folder", "search_designs", "list_design_configurations", "set_joint_limits", "check_motion", "list_joints", "check_target_interference", "check_assembly", "read_chat_turn", "list_open_documents", "get_active_document_name", "get_design_summary", "get_selection", "inspect_entity", "measure_distance", "measure_angle", "get_bounding_boxes", "list_body_faces", "list_body_edges", "list_body_vertices", "list_body_holes", "get_physical_properties", "list_parameters", "get_fusion_expression_reference", "set_parameter", "save_design"}
+    assert {t["name"] for t in body["tools"]} == {"list_timeline", "list_component_links", "select_entities", "replace_component", "switch_component_configuration", "insert_linked_component", "set_component_suppression", "list_folder", "search_designs", "list_design_configurations", "set_joint_limits", "check_motion", "list_joints", "check_target_interference", "check_assembly", "read_chat_turn", "list_open_documents", "get_active_document_name", "get_design_summary", "get_selection", "inspect_entity", "measure_distance", "measure_angle", "get_bounding_boxes", "list_body_faces", "list_body_edges", "list_body_vertices", "list_body_holes", "get_physical_properties", "list_parameters", "get_fusion_expression_reference", "set_parameter", "save_design"}
     inputs = body["input"]
     prompt = next(item["content"] for item in reversed(inputs) if item.get("role") == "user")
     last = inputs[-1]
@@ -170,6 +170,12 @@ async def respond(body: dict, request: Request):
                 output = reply(f'{result["document_name"]}: {result["warnings"]} warnings and {result["errors"]} errors.')
             else:
                 output = call("list_timeline", **(args | {"offset": result["next_offset"]}))
+        elif inputs[-2]["name"] == "list_component_links":
+            args = json.loads(inputs[-2]["arguments"])
+            if result["next_offset"] is None:
+                output = reply(f'{result["matching"]} links need attention in {result["document_name"]}.')
+            else:
+                output = call("list_component_links", **(args | {"offset": result["next_offset"]}))
         elif inputs[-2]["name"] == "list_joints":
             if prompt == "cap slider at 8 mm":
                 joint = result["joints"][0]
@@ -279,6 +285,9 @@ async def respond(body: dict, request: Request):
     elif prompt == "check timeline issues":
         start = json.loads(inputs[-2]["content"])
         output = call("list_timeline", target_document_id=start["starting_document_id"], filter="issues", offset=0)
+    elif prompt == "which links have newer versions":
+        start = json.loads(inputs[-2]["content"])
+        output = call("list_component_links", target_document_id=start["starting_document_id"], filter=None, offset=0)
     elif prompt == "save this design":
         start = json.loads(inputs[-2]["content"])
         output = call("save_design", target_document_id=start["starting_document_id"])

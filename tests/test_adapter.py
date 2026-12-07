@@ -178,6 +178,22 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.call("suppression", **(fields | {"arguments": args | {"suppressed": True}})))["code"],
                          "call_id_conflict")
 
+    async def test_component_links_use_a_valid_filter_offset_and_exact_target(self):
+        tool = "list_component_links"
+        for arguments in ({}, {"filter": "issues", "offset": 0}, {"filter": "all", "offset": -1},
+                          {"filter": "all", "offset": True}, {"filter": "all", "offset": 2**53}):
+            self.assertEqual((await self.call("bad", tool=tool, target_document_id="a",
+                                             arguments=arguments))["code"], "invalid_arguments")
+        arguments = {"filter": "attention", "offset": 0}
+        self.assertEqual((await self.call("bad", tool=tool, arguments=arguments))["code"], "invalid_arguments")
+        for arguments in (arguments, {"filter": "all", "offset": 7}):
+            call = f'links-{arguments["filter"]}'
+            receipt = await self.call(call, tool=tool, target_document_id="a", arguments=arguments)
+            self.assertEqual(receipt["type"], "tool_received")
+            self.assertEqual(await self.dispatched_call(tool, "a", arguments), call)
+            self.adapter.finished(call, {"result": {"entries": []}})
+            await self.read()
+
     async def test_save_requires_target_and_replays_only_its_original_outcome(self):
         fields = {"tool": "save_design", "target_document_id": "a"}
         for change in ({"target_document_id": ""}, {"target_document_id": None},

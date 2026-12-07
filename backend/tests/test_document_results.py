@@ -8,6 +8,29 @@ from backend.inspection import returned_refs
 
 
 class DocumentResultTests(unittest.TestCase):
+    def test_component_link_page_preserves_independent_status_and_continuation(self):
+        tool = "list_component_links"
+        args = {"target_document_id": "a", "filter": "attention", "offset": 0}
+        row = {"occurrence_path": "Wide:1", "source_name": "Link", "configuration": "Wide", "linked_version": 1,
+               "latest_version": 2, "source_status": "newer", "fusion_out_of_date": False, "metadata_omitted": False}
+        result = {"document_name": "Assembly", "filter": "attention", "total_links": 3, "matching": 2,
+                  "unreadable_occurrences": 1, "fusion_online": True, "entries": [row], "next_offset": 1}
+        self.assertEqual(validate_call(tool, args | {"filter": None}, {"a": "Assembly"}, set(), {}), "a")
+        for change in ({"offset": True}, {"offset": 2**53}, {"target_document_id": "b"}, {"filter": "issues"}):
+            with self.subTest(change=change), self.assertRaises(ToolError):
+                validate_call(tool, args | change, {"a": "Assembly"}, set(), {})
+        self.assertTrue(valid_result(tool, result, "a", args))
+        self.assertTrue(valid_result(tool, result | {"next_offset": 2}, "a", args))
+        for change in ({"filter": "all"}, {"next_offset": 0}, {"total_links": 1}, {"entries": []}, {"fusion_online": False},
+                       {"entries": [row | {"linked_version": 2}]}, {"entries": [row | {"metadata_omitted": True}]}):
+            self.assertFalse(valid_result(tool, result | change, "a", args), change)
+        self.assertTrue(valid_result(tool, result | {"entries": [row | {"source_status": "unverified",
+                                                                         "fusion_out_of_date": None}]}, "a", args))
+        self.assertFalse(valid_result(tool, result | {"fusion_online": False, "matching": 0,
+                                                      "entries": [], "next_offset": None}, "a", args))
+        self.assertTrue(valid_result(tool, result | {"fusion_online": False, "matching": 3, "entries": [
+            row | {"source_status": "unverified", "latest_version": None}]}, "a", args))
+
     def test_constraint_health_requires_evidence_for_unreadable_counts(self):
         issue = {"source": "constraint", "index": 0, "reason": "health_unavailable"}
         report = {"complete": False, "checked_constraints": 0, "inactive_constraints": 0,

@@ -18,6 +18,7 @@ from .component_suppression import SuppressionRolledBack, SuppressionUnverified,
 from .files import catalogue, list_design_configurations
 from .configuration_switch import SWITCH_NOT_STARTED, switch_component_configuration
 from .component_insertion import NOT_STARTED as INSERT_NOT_STARTED, insert_linked_component
+from .component_links import list_component_links
 from .replacement import replace_component
 from .design_summary import design_summary
 from .bounding_boxes import get_bounding_boxes
@@ -301,7 +302,7 @@ class FusionAdapter:
         if tool == "list_body_holes":
             return list_body_holes(self.target_document(target), target, arguments["entity_token"], arguments["offset"])
         if tool in ("measure_distance", "measure_angle", "list_parameters", "list_joints", "list_timeline",
-                    "check_assembly", "check_target_interference"):
+                    "list_component_links", "check_assembly", "check_target_interference"):
             doc = self.target_document(target)
             if tool == "check_assembly":
                 return check_assembly(doc, target, arguments["checks"])
@@ -309,6 +310,8 @@ class FusionAdapter:
                 return check_target_interference(doc, target, arguments["tokens"])
             if tool == "list_timeline":
                 return list_timeline(doc, arguments["filter"], arguments["offset"])
+            if tool == "list_component_links":
+                return list_component_links(self.app, doc, arguments["filter"], arguments["offset"])
             if tool == "list_joints":
                 return list_joints(doc, arguments["offset"], target)
             if tool == "list_parameters":
