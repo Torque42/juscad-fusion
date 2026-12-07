@@ -627,6 +627,42 @@ class RunTests(BackendServerCase):
         detail = record["tool_calls"][1]["result"]
         self.assertNotIn("ref", detail["generated_faces"]["items"][0])
 
+    async def test_sweep_timeline_ref_routes_and_preserves_distance_with_unavailable_path(self):
+        ws, _, adapter = await self.connect_design()
+        _, turn = await self.submit(adapter, "inspect the Slot Sweep")
+        run = turn["run_id"]
+        command = json.loads(await asyncio.wait_for(ws.recv(), 4))
+        kind = "adsk::fusion::SweepFeature"
+        ref = {"document_id": "a", "entity_token": "sweep"}
+        self.assertEqual((command["tool"], command["target_document_id"]), ("list_timeline", "a"))
+        self.assertIn(kind, command["feature_ref_types"])
+        await self.send(ws, "tool_result", run_id=run, tool_call_id=command["tool_call_id"], result={
+            "document_name": "Housing_A", "filter": "all", "timeline_status": "available", "total": 1,
+            "warnings": 0, "errors": 0, "unknown_health": 0, "unreadable_groups": 0, "next_offset": None,
+            "entries": [dict(index=0, group_index=None, name="Slot Sweep", type=kind, health="healthy",
+                             message=None, ref=ref)],
+        })
+        command = json.loads(await asyncio.wait_for(ws.recv(), 4))
+        self.assertEqual((command["tool"], command["target_document_id"], command["arguments"]),
+                         ("inspect_feature", "a", {"entity_token": "sweep"}))
+        profile = dict(index=0, type="Profile", name=None, ref=ref | {"entity_token": "section"}, sketch=None)
+        fraction = dict(name="d2", expression="travel", unit="fraction", value=.6)
+        await self.send(ws, "tool_result", run_id=run, tool_call_id=command["tool_call_id"], result=dict(
+            document_id="a", document_name="Housing_A", type="SweepFeature", name="Slot Sweep",
+            component_name="Housing", parametric=True, health="healthy", message=None, operation="cut", is_solid=True,
+            mode="single_path", profiles=dict(total=1, items=[profile]), profile_path=None, solid_body=None, path=None,
+            guide_rail=None, guide_surfaces=None, guide_extent=None, guide_scaling=None, guide_chain=None,
+            guide_direction_flipped=None,
+            orientation="perpendicular", aligned_axis=None, twist_axis=None, taper_angle=None, twist_angle=None,
+            distance_one=fraction, distance_two=None, guide_distance=None,
+        ))
+        record = await self.state(run, "completed")
+        self.assertEqual(record["answer"], "Slot Sweep sweeps 60% of its path.")
+        detail = record["tool_calls"][1]["result"]
+        self.assertNotIn("ref", detail["profiles"]["items"][0])
+        self.assertEqual(detail["distance_one"], fraction)
+        self.assertIsNone(detail["path"])
+
     async def test_mirror_timeline_ref_routes_and_retains_warning_in_run(self):
         ws, _, adapter = await self.connect_design()
         _, turn = await self.submit(adapter, "inspect the Stock Mirror")

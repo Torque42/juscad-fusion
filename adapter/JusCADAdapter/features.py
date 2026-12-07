@@ -8,6 +8,7 @@ from .result_budget import ResultBudget, json_size
 
 EXTRUDE_TYPE = "adsk::fusion::ExtrudeFeature"
 REVOLVE_TYPE = "adsk::fusion::RevolveFeature"
+SWEEP_TYPE = "adsk::fusion::SweepFeature"
 FILLET_TYPE = "adsk::fusion::FilletFeature"
 HOLE_TYPE = "adsk::fusion::HoleFeature"
 CHAMFER_TYPE = "adsk::fusion::ChamferFeature"
@@ -17,7 +18,7 @@ RECTANGULAR_PATTERN_TYPE = "adsk::fusion::RectangularPatternFeature"
 CIRCULAR_PATTERN_TYPE = "adsk::fusion::CircularPatternFeature"
 PATTERN_TYPES = (RECTANGULAR_PATTERN_TYPE, CIRCULAR_PATTERN_TYPE)
 SUPPORTED_FEATURE_TYPES = (EXTRUDE_TYPE, FILLET_TYPE, HOLE_TYPE, CHAMFER_TYPE, SHELL_TYPE, *PATTERN_TYPES,
-                           REVOLVE_TYPE, MIRROR_TYPE)
+                           REVOLVE_TYPE, MIRROR_TYPE, SWEEP_TYPE)
 MAX_REF_BYTES = 3072
 MAX_TEXT = 256
 MAX_PARAMETER_TEXT = 160
@@ -33,13 +34,16 @@ EDGE_SET_INPUT_BYTES = 4096
 FILLET_STATION_BYTES = 4096
 MAX_FEATURE_ITEMS = 100
 MAX_PATTERN_SUPPRESSION_POSITIONS = 1000
+MAX_SWEEP_PARAMETER_SCAN = 4096
+SWEEP_RAIL_ROLES = {"AlongDistance": "AlongRailDistance", "AgainstDistance": "AgainstRailDistance"}
+UNREADABLE = object()
 
 
-def _read(get):
+def _read(get, default=None):
     try:
         return get()
     except READ_ERRORS:
-        return None
+        return default
 
 
 def _text(value):
@@ -234,6 +238,185 @@ def _inspect_revolve(result, feature, design, document_id):
                                lambda entity: _profile_path_curve(entity, design, document_id))
     else:
         _fill_profiles(result, section, design, document_id)
+
+
+def _sweep_model_parameters(feature, component, roles):
+    # Direct getters can require rollback. Model parameters identify their owning feature and purpose.
+    collection = _read(lambda: component.modelParameters)
+    count = _read(lambda: collection.count)
+    if type(count) is not int or not 0 <= count <= MAX_SWEEP_PARAMETER_SCAN:
+        return None
+    matches = {}
+    for index in range(count):
+        parameter = _read(lambda: collection.item(index))
+        role = _read(lambda: parameter.role)
+        if not isinstance(role, str):
+            return None
+        if role not in roles:
+            continue
+        owned = _read(lambda: parameter.createdBy == feature)
+        if owned is None:
+            return None
+        if not owned:
+            continue
+        unit = _read(lambda: parameter.unit)
+        if not isinstance(unit, str):
+            return None
+        if unit == "":
+            matches[role] = parameter if role not in matches else None
+    return matches
+
+
+def _sweep_fraction(parameter):
+    setting = _parameter(parameter, "fraction")
+    if setting is not None and setting["value"] is not None and not 0 <= setting["value"] <= 1:
+        setting["value"] = None
+    return setting
+
+
+def _rail_sweep_distances(feature, component, guide_extent, first, second):
+    full_extents = guide_extent == "full_extents"
+    roles = (*SWEEP_RAIL_ROLES, *SWEEP_RAIL_ROLES.values()) if full_extents else SWEEP_RAIL_ROLES
+    parameters = _sweep_model_parameters(feature, component, roles)
+    complete = parameters is not None
+    if not complete:
+        parameters = {}
+    for parameter in (first, second):
+        role = _read(lambda: parameter.role)
+        if isinstance(role, str) and role in SWEEP_RAIL_ROLES:
+            parameters[role] = parameter
+    path_roles = [role for role in SWEEP_RAIL_ROLES if role in parameters]
+    flipped = None
+    active_role = None
+    if len(path_roles) == 1 and (complete or second is None):
+        active_role = path_roles[0]
+    elif all(parameters.get(role) is not None for role in SWEEP_RAIL_ROLES):
+        # Fusion keeps both path parameters for a crossing path. Only the selected side is active.
+        flipped = _bool(_read(lambda: feature.isDirectionFlipped))
+        active_role = {True: "AlongDistance", False: "AgainstDistance"}.get(flipped)
+    active = parameters.get(active_role)
+    if guide_extent == "perpendicular_to_path" and first is not UNREADABLE:
+        active = first
+    elif active_role is None and len(path_roles) < 2 and second is None:
+        active = first if first is not UNREADABLE else None
+    return {"distance_one": _sweep_fraction(active), "guide_direction_flipped": flipped,
+            "guide_distance": _sweep_fraction(parameters.get(SWEEP_RAIL_ROLES.get(active_role))) if full_extents else None}
+
+
+def _sweep_distances(feature, component, mode, guide_extent):
+    first = _read(lambda: feature.distanceOne, UNREADABLE)
+    second = _read(lambda: feature.distanceTwo, UNREADABLE)
+    if mode == "guide_rail":
+        return _rail_sweep_distances(feature, component, guide_extent, first, second)
+    if mode is None:
+        # Without the mode, two recorded parameters can describe a rail with just one active side.
+        return {"distance_one": _sweep_fraction(first) if first is not UNREADABLE and second is None else None,
+                "distance_two": None}
+    if first is UNREADABLE or second is UNREADABLE:
+        parameters = _sweep_model_parameters(feature, component, SWEEP_RAIL_ROLES) or {}
+        along = parameters.get("AlongDistance")
+        against = parameters.get("AgainstDistance")
+        if first is UNREADABLE:
+            # A one-sided sweep uses distanceOne even if the path runs against the profile normal.
+            first = against if "AlongDistance" not in parameters and (second is None or second is UNREADABLE) else along
+        if second is UNREADABLE:
+            first_role = _read(lambda: first.role)
+            second = against if first_role == "AlongDistance" or (
+                first_role != "AgainstDistance" and "AlongDistance" in parameters) else None
+    return {"distance_one": _sweep_fraction(first), "distance_two": _sweep_fraction(second)}
+
+
+def _sweep_path_summary(path):
+    if _type(path) != "Path":
+        return None
+    count = _read(lambda: path.count)
+    return {"total": count if type(count) is int and count >= 0 else None, "items": [],
+            "closed": _bool(_read(lambda: path.isClosed))}
+
+
+def _sweep_path_segment(segment, design, document_id):
+    item = _profile_path_curve(segment, design, document_id)
+    if item is not None:
+        item["opposes_source"] = _bool(_read(lambda: segment.isOpposedToEntity))
+    return item
+
+
+def _inspect_sweep(result, feature, design, document_id, component):
+    from adsk.fusion import SweepExtentTypes as Extent, SweepOrientationTypes as Orientation
+    from adsk.fusion import SweepProfileScalingOptions as Scaling, SweepSolidOrientationTypes as SolidOrientation
+
+    result.update(operation=None, is_solid=_bool(_read(lambda: feature.isSolid)), mode=None,
+                  profiles={"total": None, "items": []}, profile_path=None, solid_body=None,
+                  path=None, guide_rail=None, guide_surfaces=None, guide_extent=None, guide_scaling=None,
+                  guide_chain=None, guide_direction_flipped=None, orientation=None, aligned_axis=None, twist_axis=None,
+                  taper_angle=None, twist_angle=None, distance_one=None, distance_two=None, guide_distance=None)
+    if result["parametric"] is not True:
+        return
+
+    section = _read(lambda: feature.profile)
+    section_type = _type(section)
+    body = section if section_type == "BRepBody" else _read(lambda: feature.solidBody, UNREADABLE)
+    path = _read(lambda: feature.path)
+    rail = _read(lambda: feature.guideRail, UNREADABLE)
+    surfaces = _read(lambda: tuple(feature.guideSurfaces))
+    extents = {Extent.PerpendicularToPathExtentType: "perpendicular_to_path", Extent.FullExtentsExtentType: "full_extents"}
+    extent = extents.get(_read(lambda: feature.extent))
+
+    if _type(body) == "BRepBody":
+        mode = "solid_body"
+    elif surfaces:
+        mode = "guide_surface"
+    elif (_type(rail) == "Path" or extent == "full_extents"
+          or (rail is UNREADABLE and surfaces == () and extent == "perpendicular_to_path")):
+        # A configured rail can withhold its path while its rail-only extent is readable.
+        mode = "guide_rail"
+    elif rail is None and surfaces == () and (body is None or section_type in (*PROFILE_TYPES, "Path", "ObjectCollection")):
+        mode = "single_path"
+    else:
+        mode = None
+
+    result.update(operation=_feature_operation(feature), mode=mode, path=_sweep_path_summary(path))
+    axes = ("ConstructionAxis", "SketchLine", "BRepEdge")
+    if mode == "solid_body":
+        orientations = {SolidOrientation.PerpendicularSolidOrientationType: "perpendicular",
+                        SolidOrientation.RigidSolidOrientationType: "parallel",
+                        SolidOrientation.AlignedSolidOrientationType: "aligned"}
+        orientation = orientations.get(_read(lambda: feature.solidOrientation))
+        result.update(solid_body=_entity_summary(design, document_id, body, ("BRepBody",)), orientation=orientation,
+                      twist_axis=_entity_summary(design, document_id, _read(lambda: feature.solidTwistAxis),
+                                                 (*axes, "BRepFace")),
+                      twist_angle=_parameter(_read(lambda: feature.twistAngle), "deg"))
+        if orientation == "aligned":
+            result["aligned_axis"] = _entity_summary(design, document_id, _read(lambda: feature.solidAlignedAxis), axes)
+    elif mode == "single_path":
+        orientations = {Orientation.PerpendicularOrientationType: "perpendicular", Orientation.ParallelOrientationType: "parallel"}
+        result.update(orientation=orientations.get(_read(lambda: feature.orientation)),
+                      taper_angle=_parameter(_read(lambda: feature.taperAngle), "deg"),
+                      twist_angle=_parameter(_read(lambda: feature.twistAngle), "deg"))
+    elif mode == "guide_rail":
+        scales = {Scaling.SweepProfileScaleOption: "scale", Scaling.SweepProfileStretchOption: "stretch",
+                  Scaling.SweepProfileNoScalingOption: "none"}
+        result.update(guide_rail=_sweep_path_summary(rail), guide_extent=extent,
+                      guide_scaling=scales.get(_read(lambda: feature.profileScaling)))
+    elif mode == "guide_surface":
+        result.update(guide_surfaces={"total": len(surfaces), "items": []},
+                      guide_chain=_bool(_read(lambda: feature.isChainSelection)))
+
+    result.update(_sweep_distances(feature, component, mode, result["guide_extent"]))
+    if section_type == "Path":
+        result["profile_path"] = _sweep_path_summary(section)
+    elif mode != "solid_body":
+        _fill_profiles(result, section, design, document_id)
+    budget = ResultBudget(result)
+    for key, source in (("path", path), ("profile_path", section), ("guide_rail", rail)):
+        if result[key] is not None:
+            _fill_indexed_entities(source, result[key], budget,
+                                   lambda segment: _sweep_path_segment(segment, design, document_id))
+    if mode == "guide_surface":
+        for index, face in enumerate(surfaces[:MAX_FEATURE_ITEMS]):
+            item = _entity_summary(design, document_id, face, ("BRepFace",))
+            if item is not None and not budget.append(result["guide_surfaces"]["items"], {**item, "index": index}):
+                break
 
 
 def _edge_set_inputs(edge_set, design, document_id, *, before_feature, edges_only=False):
@@ -619,6 +802,8 @@ def inspect_feature(doc, document_id, token):
         _inspect_extrusion(result, feature, design, document_id)
     elif feature_type == REVOLVE_TYPE:
         _inspect_revolve(result, feature, design, document_id)
+    elif feature_type == SWEEP_TYPE:
+        _inspect_sweep(result, feature, design, document_id, component)
     elif feature_type == FILLET_TYPE:
         _inspect_fillet(result, feature, design, document_id, timeline_item)
     elif feature_type == CHAMFER_TYPE:

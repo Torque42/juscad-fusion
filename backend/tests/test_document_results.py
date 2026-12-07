@@ -8,6 +8,35 @@ from backend.inspection import returned_refs
 
 
 class DocumentResultTests(unittest.TestCase):
+    def test_sweep_validates_path_and_guide_refs_and_fraction_roles(self):
+        ref = dict(document_id="a", entity_token="line")
+        sketch = dict(type="Sketch", name="Route", ref=ref | {"entity_token": "sketch"})
+        line = dict(index=0, type="SketchLine", name=None, ref=ref, sketch=sketch, opposes_source=True)
+        edge = dict(index=0, type="BRepEdge", name=None, ref=ref | {"entity_token": "rail"},
+                    sketch=None, opposes_source=False)
+        path = dict(total=1, items=[line], closed=False)
+        rail = dict(total=1, items=[edge], closed=False)
+        travel = dict(name="d1", expression="travel", value=.8, unit="fraction")
+        result = dict(type="SweepFeature", document_id="a", document_name="Design", name="Sweep",
+                      component_name="Housing", parametric=True, health="rolled_back", message=None,
+                      operation="new_body", is_solid=True, mode="guide_rail", profiles=dict(total=None, items=[]),
+                      profile_path=None, solid_body=None, path=path, guide_rail=rail, guide_surfaces=None,
+                      guide_extent="full_extents", guide_scaling="stretch", guide_chain=None, guide_direction_flipped=False,
+                      orientation=None, aligned_axis=None, twist_axis=None, taper_angle=None, twist_angle=None,
+                      distance_one=travel, distance_two=None, guide_distance=travel | {"value": 1})
+        self.assertTrue(valid_result("inspect_feature", result, "a"))
+        self.assertEqual(list(returned_refs("inspect_feature", result)), [ref, sketch["ref"], edge["ref"]])
+        for change in (dict(distance_one=travel | {"value": 60}), dict(distance_one=travel | {"unit": "mm"}),
+                       dict(distance_two=travel), dict(guide_extent="perpendicular_to_path"), dict(parametric=False),
+                       dict(path=path | {"items": [line | {"sketch": sketch | {"ref": ref | {"document_id": "b"}}}]}),
+                       dict(guide_rail=rail | {"items": [edge | {"ref": ref | {"document_id": "b"}}]})):
+            self.assertFalse(valid_result("inspect_feature", result | change, "a"), change)
+        self.assertTrue(valid_result("inspect_feature", result | {"path": None, "guide_rail": None}, "a"))
+        guided_surface = dict(mode="guide_surface", guide_rail=None, guide_extent=None, guide_scaling=None,
+                              guide_direction_flipped=None, guide_distance=None, distance_two=travel)
+        self.assertTrue(valid_result("inspect_feature", result | guided_surface, "a"))
+        self.assertFalse(valid_result("inspect_feature", result | guided_surface | {"guide_direction_flipped": True}, "a"))
+
     def test_mirror_validates_and_exposes_only_document_scoped_refs(self):
         plane = dict(type="ConstructionPlane", name="Center", ref=dict(document_id="a", entity_token="plane"))
         source = dict(index=0, type="Occurrence", name="Bracket:1", ref=dict(document_id="a", entity_token="source"))

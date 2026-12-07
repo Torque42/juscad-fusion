@@ -123,6 +123,7 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
         patterns = ("adsk::fusion::RectangularPatternFeature", "adsk::fusion::CircularPatternFeature")
         revolve = "adsk::fusion::RevolveFeature"
         mirror = "adsk::fusion::MirrorFeature"
+        sweep = "adsk::fusion::SweepFeature"
         for call_id, command, kinds in (
                 ("legacy", {"include_feature_refs": True}, (extrude,)),
                 ("fillets", {"include_feature_refs": True, "feature_ref_types": [extrude, fillet]}, (extrude, fillet)),
@@ -134,8 +135,8 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                  (extrude, fillet, hole, chamfer, shell)),
                 ("patterns", {"include_feature_refs": True, "feature_ref_types": [extrude, *patterns]},
                  (extrude, *patterns)),
-                ("revolves-and-mirrors", {"include_feature_refs": True, "feature_ref_types": [extrude, revolve, mirror]},
-                 (extrude, revolve, mirror))):
+                ("feature-definitions", {"include_feature_refs": True, "feature_ref_types": [extrude, revolve, mirror, sweep]},
+                 (extrude, revolve, mirror, sweep))):
             self.assertEqual((await self.call(call_id, tool=tool, target_document_id="a", arguments=args,
                                              **command))["type"], "tool_received")
             self.assertEqual(await self.dispatched_call(tool, "a", args | {"feature_ref_types": kinds}), call_id)

@@ -35,6 +35,12 @@ class FeatureTests(unittest.TestCase):
             SurfaceContinuityTypes=Object(ConnectedSurfaceContinuityType=0, TangentSurfaceContinuityType=1,
                                           CurvatureSurfaceContinuityType=2),
             Feature=Object(cast=lambda entity: entity if getattr(entity, "native_feature", False) else None),
+            SweepExtentTypes=Object(PerpendicularToPathExtentType=0, FullExtentsExtentType=1),
+            SweepOrientationTypes=Object(PerpendicularOrientationType=1, ParallelOrientationType=0),
+            SweepSolidOrientationTypes=Object(PerpendicularSolidOrientationType=0, RigidSolidOrientationType=1,
+                                              AlignedSolidOrientationType=2),
+            SweepProfileScalingOptions=Object(SweepProfileScaleOption=0, SweepProfileStretchOption=1,
+                                              SweepProfileNoScalingOption=2),
             HoleTypes=Object(SimpleHoleType=0, CounterboreHoleType=1, CountersinkHoleType=2),
             HoleTapTypes=Object(SimpleHoleTapType=0, ClearanceHoleTapType=1, TappedHoleTapType=2, TaperTappedHoleTapType=3),
             ExtentDirections=Object(PositiveExtentDirection=0, NegativeExtentDirection=1),
@@ -60,6 +66,142 @@ class FeatureTests(unittest.TestCase):
     def hole(self, **updates):
         return self.register("HoleFeature", "hole", **(dict(name="Drill", parentComponent=self.component,
             isParametric=True, healthState=0, holeType=0, holeTapType=0) | updates))
+
+    def test_sweep_recovers_owned_fractions_and_reads_ordered_path_when_available(self):
+        sketch = self.register("Sketch", "route", name="Route")
+        line = self.register("SketchLine", "line", parentSketch=sketch, is_sketch_curve=True)
+        edge = self.register("BRepEdge", "edge")
+        sweep = self.register("SweepFeature", "sweep", parentComponent=self.component, isParametric=True, name="Sweep",
+                              guideRail=None, guideSurfaces=[], solidBody=None, orientation=1, isSolid=True,
+                              taperAngle=Object(value=radians(-3)), twistAngle=Object(value=radians(20)), operation=1)
+        other = self.register("SweepFeature", "other", parentComponent=self.component, name="Sweep")
+        first = Object(name="d8", expression="travel", unit="", role="AlongDistance", value=.6, createdBy=sweep)
+        second = Object(name="d9", expression="0.4", unit="", role="AgainstDistance", value=.4, createdBy=sweep)
+        foreign = Object(name="d1", expression="0.2", unit="", role="AlongDistance", value=.2, createdBy=other)
+        self.component.modelParameters = items(foreign, first, second)
+
+        result = inspect_feature(self.doc, "a", "sweep")
+        self.assertEqual((result["operation"], result["mode"], result["orientation"]), ("cut", "single_path", "perpendicular"))
+        self.assertIsNone(result["path"])
+        self.assertEqual(result["distance_one"], dict(name="d8", expression="travel", unit="fraction", value=.6))
+        self.assertEqual(result["distance_two"]["value"], .4)
+        self.assertAlmostEqual(result["taper_angle"]["value"], -3)
+
+        sweep.path = native("Path", count=2, isClosed=False, item=(
+            Object(entity=line, isOpposedToEntity=False), Object(entity=edge, isOpposedToEntity=True)).__getitem__)
+        sweep.distanceOne = Object(name="d10", expression="0.7", value=.7)
+        sweep.distanceTwo = None
+        result = inspect_feature(self.doc, "a", "sweep")
+        path = result["path"]
+        self.assertEqual(path["total"], 2)
+        self.assertIs(path["closed"], False)
+        self.assertEqual([r["ref"]["entity_token"] for r in path["items"]], ["line", "edge"])
+        self.assertEqual([r["opposes_source"] for r in path["items"]], [False, True])
+        self.assertEqual(path["items"][0]["sketch"]["ref"]["entity_token"], "route")
+        self.assertIsNone(path["items"][1]["sketch"])
+        self.assertEqual(result["distance_one"]["value"], .7)
+        self.assertIsNone(result["distance_two"])
+
+        del sweep.distanceOne
+        self.component.modelParameters = items(first, Object(**(vars(first) | {"name": "d11"})))
+        self.assertIsNone(inspect_feature(self.doc, "a", "sweep")["distance_one"])
+
+    def test_sweep_keeps_separate_rail_fraction_and_unavailable_rail_path(self):
+        sweep = self.register("SweepFeature", "sweep", parentComponent=self.component, isParametric=True,
+                              guideRail=None, guideSurfaces=[], extent=1, profileScaling=1,
+                              distanceOne=Object(value=.75, role="AlongDistance"), distanceTwo=None,
+                              taperAngle=Object(value=radians(2)), isSolid=True)
+        rail = Object(name="d3", expression="0.65", value=.65, unit="", role="AlongRailDistance", createdBy=sweep)
+        self.component.modelParameters = items(rail)
+        result = inspect_feature(self.doc, "a", "sweep")
+        self.assertEqual((result["mode"], result["guide_extent"], result["guide_scaling"]),
+                         ("guide_rail", "full_extents", "stretch"))
+        self.assertEqual(result["guide_distance"]["value"], .65)
+        for key in ("guide_rail", "distance_two", "taper_angle", "orientation"):
+            self.assertIsNone(result[key])
+
+        sweep.isParametric = False
+        result = inspect_feature(self.doc, "a", "sweep")
+        self.assertIs(result["is_solid"], True)
+        for key in ("path", "operation", "mode", "distance_one", "guide_distance"):
+            self.assertIsNone(result[key])
+
+    def test_sweep_maps_one_against_fraction_to_side_one_and_keeps_two_guide_surface_sides(self):
+        sweep = self.register("SweepFeature", "sweep", parentComponent=self.component, isParametric=True, isSolid=True,
+                              solidBody=None, guideRail=None, guideSurfaces=[])
+        against = Object(name="d1", expression=".6", value=.6, unit="", role="AgainstDistance", createdBy=sweep)
+        self.component.modelParameters = items(against)
+        result = inspect_feature(self.doc, "a", "sweep")
+        self.assertEqual(result["distance_one"]["value"], .6)
+        self.assertIsNone(result["distance_two"])
+
+        surface = self.register("BRepFace", "guide")
+        sweep.guideSurfaces = [surface]
+        along = Object(name="d2", expression=".35", value=.35, unit="", role="AlongDistance", createdBy=sweep)
+        self.component.modelParameters = items(against, along)
+        result = inspect_feature(self.doc, "a", "sweep")
+        self.assertEqual((result["mode"], result["distance_one"]["value"], result["distance_two"]["value"]),
+                         ("guide_surface", .35, .6))
+        self.assertEqual(result["guide_surfaces"]["items"][0]["ref"]["entity_token"], "guide")
+
+    def test_full_extents_rail_uses_selected_path_side_and_matching_rail_fraction(self):
+        sweep = self.register("SweepFeature", "sweep", parentComponent=self.component, isParametric=True, isSolid=True,
+                              extent=1, guideRail=None, guideSurfaces=[], isDirectionFlipped=False)
+        along = Object(name="d1", value=0, unit="", role="AlongDistance", createdBy=sweep)
+        against = Object(name="d2", value=.6, unit="", role="AgainstDistance", createdBy=sweep)
+        rail = Object(name="d3", value=.8, unit="", role="AgainstRailDistance", createdBy=sweep)
+        self.component.modelParameters = items(along, against, rail)
+        computed = inspect_feature(self.doc, "a", "sweep")
+        self.assertIs(computed["guide_direction_flipped"], False)
+        self.assertEqual((computed["distance_one"]["value"], computed["guide_distance"]["value"]), (.6, .8))
+        self.assertIsNone(computed["distance_two"])
+
+        sweep.distanceOne, sweep.distanceTwo = along, against
+        self.assertEqual(computed, inspect_feature(self.doc, "a", "sweep"))
+        rail.role, along.value, against.value = "AlongRailDistance", .6, 0
+        sweep.isDirectionFlipped = True
+        flipped = inspect_feature(self.doc, "a", "sweep")
+        self.assertIs(flipped["guide_direction_flipped"], True)
+        self.assertEqual(flipped["distance_one"]["name"], "d1")
+        self.assertEqual(flipped["guide_distance"]["value"], .8)
+
+        self.component.modelParameters = items(along, rail)
+        sweep.distanceTwo = None
+        self.assertIsNone(inspect_feature(self.doc, "a", "sweep")["guide_direction_flipped"])
+
+    def test_sweep_withholds_ambiguous_fractions_on_partial_native_reads(self):
+        sweep = self.register("SweepFeature", "sweep", parentComponent=self.component, isParametric=True, isSolid=True,
+                              extent=1, guideRail=None, guideSurfaces=[], isDirectionFlipped=False)
+        along = Object(name="d1", value=0, unit="", role="AlongDistance", createdBy=sweep)
+        against = Object(name="d2", value=.6, unit="", role="AgainstDistance", createdBy=sweep)
+        rail = Object(name="d3", value=.8, unit="", role="AgainstRailDistance", createdBy=sweep)
+
+        def unreadable_collection(index):
+            if index == 1:
+                raise RuntimeError("Fusion parameter temporarily unavailable")
+            return (along, against, rail)[index]
+
+        self.component.modelParameters = Object(count=3, item=unreadable_collection)
+        result = inspect_feature(self.doc, "a", "sweep")
+        for key in ("distance_one", "guide_distance", "guide_direction_flipped"):
+            self.assertIsNone(result[key])
+
+        sweep.distanceOne, sweep.distanceTwo = along, against
+        result = inspect_feature(self.doc, "a", "sweep")
+        self.assertEqual(result["distance_one"]["value"], .6)
+        self.assertIsNone(result["guide_distance"])
+
+        del sweep.extent
+        sweep.guideRail = native("Path", count=0)
+        result = inspect_feature(self.doc, "a", "sweep")
+        self.assertIsNone(result["guide_extent"])
+        self.assertEqual(result["distance_one"]["value"], .6)
+
+        del sweep.guideRail
+        self.component.modelParameters = items(along, against, rail)
+        result = inspect_feature(self.doc, "a", "sweep")
+        for key in ("mode", "distance_one", "distance_two"):
+            self.assertIsNone(result[key])
 
     def test_mirror_reports_requested_combine_and_reads_original_bodies_at_feature_start(self):
         body = self.register("BRepBody", "stock", name="Stock")

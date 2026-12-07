@@ -184,14 +184,14 @@ class NonNegativeLength(LengthParameter):
     value: FiniteFloat | None = Field(ge=0)
 
 
-class FilletPosition(FeatureParameter):
+class FractionParameter(FeatureParameter):
     unit: Literal["fraction"]
     value: FiniteFloat | None = Field(ge=0, le=1)
 
 
 class FilletStation(ToolResultField):
     index: int = Field(ge=0)
-    position: FilletPosition | None
+    position: FractionParameter | None
     radius: NonNegativeLength | None
 
 
@@ -483,13 +483,13 @@ RevolveExtent = Annotated[RevolveAngleExtent | RevolveTwoAngleExtent | SingleTar
                           | UnsupportedDefinition, Field(discriminator="kind")]
 
 
-class RevolvePathCurve(IndexedFeatureEntity):
+class FeaturePathCurve(IndexedFeatureEntity):
     sketch: FeatureEntity | None
 
     @model_validator(mode="after")
     def check_curve(self):
         if self.type not in ("BRepEdge", *SKETCH_CURVE_TYPES):
-            raise ValueError("Unsupported revolve profile curve")
+            raise ValueError("Unsupported feature path curve")
         if self.sketch is not None and (self.type == "BRepEdge" or self.sketch.type != "Sketch"):
             raise ValueError("Only a sketch curve can reference its parent sketch")
         return self
@@ -502,7 +502,7 @@ class Revolve(FeatureInspection):
     axis: FeatureEntity | None
     projected_axis: bool | None
     profiles: IndexedCollection[ProfileInput]
-    profile_path: IndexedCollection[RevolvePathCurve] | None
+    profile_path: IndexedCollection[FeaturePathCurve] | None
     extent: RevolveExtent | None
 
     @model_validator(mode="after")
@@ -514,6 +514,80 @@ class Revolve(FeatureInspection):
             raise ValueError("Unsupported revolve axis")
         if self.profile_path is not None and self.profiles.total is not None:
             raise ValueError("A revolve has either recorded profiles or a profile path")
+        return self
+
+
+class SweepPathSegment(FeaturePathCurve):
+    opposes_source: bool | None
+
+
+class SweepPath(IndexedCollection[SweepPathSegment]):
+    closed: bool | None
+
+
+class SweepGuideFace(IndexedFeatureEntity):
+    type: Literal["BRepFace"]
+
+
+class Sweep(FeatureInspection):
+    type: Literal["SweepFeature"]
+    operation: FeatureOperation | None
+    is_solid: bool | None
+    mode: Literal["single_path", "guide_rail", "guide_surface", "solid_body"] | None
+    profiles: IndexedCollection[ProfileInput]
+    profile_path: SweepPath | None
+    solid_body: FeatureEntity | None
+    path: SweepPath | None
+    guide_rail: SweepPath | None
+    guide_surfaces: IndexedCollection[SweepGuideFace] | None
+    guide_extent: Literal["perpendicular_to_path", "full_extents"] | None
+    guide_scaling: Literal["scale", "stretch", "none"] | None
+    guide_chain: bool | None
+    guide_direction_flipped: bool | None
+    orientation: Literal["perpendicular", "parallel", "aligned"] | None
+    aligned_axis: FeatureEntity | None
+    twist_axis: FeatureEntity | None
+    taper_angle: AngleParameter | None
+    twist_angle: AngleParameter | None
+    distance_one: FractionParameter | None
+    distance_two: FractionParameter | None
+    guide_distance: FractionParameter | None
+
+    @model_validator(mode="after")
+    def check_definition(self):
+        if self.parametric is not True and any(value is not None for value in (
+                self.operation, self.mode, self.profiles.total, self.profile_path, self.path, self.solid_body,
+                self.guide_rail, self.guide_surfaces, self.guide_extent, self.guide_scaling, self.guide_chain,
+                self.guide_direction_flipped, self.orientation, self.aligned_axis, self.twist_axis,
+                self.taper_angle, self.twist_angle, self.distance_one, self.distance_two, self.guide_distance)):
+            raise ValueError("The recorded parametric sweep definition is unavailable")
+        if self.profile_path is not None and self.profiles.total is not None:
+            raise ValueError("A sweep has either recorded profiles or a profile path")
+        if self.mode == "solid_body" and (self.profiles.total is not None or self.profile_path is not None):
+            raise ValueError("A solid-body sweep does not have a profile")
+        if self.solid_body is not None and (self.mode != "solid_body" or self.solid_body.type != "BRepBody"):
+            raise ValueError("A solid-body source requires a solid-body sweep")
+        if self.mode != "guide_rail" and any(value is not None for value in (
+                self.guide_rail, self.guide_extent, self.guide_scaling, self.guide_direction_flipped, self.guide_distance)):
+            raise ValueError("Rail settings require a guide rail sweep")
+        if self.mode != "guide_surface" and (self.guide_surfaces is not None or self.guide_chain is not None):
+            raise ValueError("Guide surfaces require a guide surface sweep")
+        if self.guide_distance is not None and self.guide_extent != "full_extents":
+            raise ValueError("A separate rail distance requires full extents")
+        if self.distance_two is not None and self.mode == "guide_rail":
+            raise ValueError("A guide rail sweep reports the active side only")
+        if self.orientation is not None and self.mode not in ("solid_body", "single_path"):
+            raise ValueError("Guided sweeps have no independent orientation setting")
+        if self.orientation == "aligned" and self.mode != "solid_body":
+            raise ValueError("Aligned orientation requires a solid-body sweep")
+        if self.aligned_axis is not None and (self.orientation != "aligned" or self.aligned_axis.type not in (
+                "ConstructionAxis", "SketchLine", "BRepEdge")):
+            raise ValueError("Unsupported sweep alignment axis")
+        if self.twist_axis is not None and (self.mode != "solid_body" or self.twist_axis.type not in REVOLVE_AXIS_TYPES):
+            raise ValueError("Unsupported sweep twist axis")
+        if ((self.taper_angle is not None and self.mode != "single_path")
+                or (self.twist_angle is not None and self.mode not in ("solid_body", "single_path"))):
+            raise ValueError("Taper or twist does not apply to this sweep mode")
         return self
 
 
@@ -591,8 +665,17 @@ class Hole(FeatureInspection):
 
 FEATURE_MODELS = {"ExtrudeFeature": Extrusion, "FilletFeature": Fillet, "HoleFeature": Hole,
                   "ChamferFeature": Chamfer, "ShellFeature": Shell, "RectangularPatternFeature": RectangularPattern,
-                  "CircularPatternFeature": CircularPattern, "RevolveFeature": Revolve, "MirrorFeature": Mirror}
+                  "CircularPatternFeature": CircularPattern, "RevolveFeature": Revolve, "MirrorFeature": Mirror,
+                  "SweepFeature": Sweep}
 TIMELINE_FEATURE_TYPES = frozenset(f"adsk::fusion::{kind}" for kind in FEATURE_MODELS)
+
+
+def _path_entities(path):
+    if path is not None:
+        for row in path["items"]:
+            yield row
+            if row["sketch"] is not None:
+                yield row["sketch"]
 
 
 def feature_entities(result):
@@ -628,14 +711,19 @@ def feature_entities(result):
         yield item
         if item.get("sketch") is not None:
             yield item["sketch"]
+    if result["type"] == "SweepFeature":
+        for key in ("solid_body", "aligned_axis", "twist_axis"):
+            if result[key] is not None:
+                yield result[key]
+        for key in ("path", "profile_path", "guide_rail"):
+            yield from _path_entities(result[key])
+        if result["guide_surfaces"] is not None:
+            yield from result["guide_surfaces"]["items"]
+        return
     if result["type"] == "RevolveFeature":
         if result["axis"] is not None:
             yield result["axis"]
-        if result["profile_path"] is not None:
-            for row in result["profile_path"]["items"]:
-                yield row
-                if row["sketch"] is not None:
-                    yield row["sketch"]
+        yield from _path_entities(result["profile_path"])
         if result["extent"] is not None:
             for key in ("target", "target_one", "target_two"):
                 if result["extent"].get(key) is not None:
