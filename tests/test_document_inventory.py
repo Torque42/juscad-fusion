@@ -134,6 +134,7 @@ class FusionInventoryTests(unittest.TestCase):
             "insert_linked_component": "Component insertion did not start",
             "switch_component_configuration": "Configuration switch did not start",
             "set_component_visibility": "Component visibility change did not start",
+            "set_component_isolation": "Component isolation change did not start",
             "set_joint_limits": "Joint limits were not edited",
             "check_motion": "Sweep did not start",
         }
@@ -160,7 +161,7 @@ class FusionInventoryTests(unittest.TestCase):
                 _, payload = self.app.fireCustomEvent.call_args.args
                 self.handler.notify(SimpleNamespace(additionalInfo=payload))
                 args = (self.app.data, target_doc, {}) if tool in ("replace_component", "insert_linked_component") else (target_doc, {})
-                if tool == "set_component_visibility":
+                if tool in ("set_component_visibility", "set_component_isolation"):
                     args = (target_doc, self.app.userInterface, {})
                 mutate.assert_called_once_with(*args)
                 self.adapter.client.finished.assert_called_with("ready", {"result": {}})

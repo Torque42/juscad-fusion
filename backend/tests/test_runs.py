@@ -749,6 +749,37 @@ class RunTests(BackendServerCase):
                 else:
                     self.assertEqual(trace["answer"], "Cover:1 is hidden.")
 
+    async def test_component_isolation_exits_without_requiring_a_selection(self):
+        ws, _, adapter = await self.connect_design()
+        ref = {"document_id": "a", "entity_token": "private-occurrence"}
+        path = "Cover:1+Fastener:1"
+        for enter, expected in ((True, "isolated"), (True, "already_isolated"), (False, "exited"),
+                                (False, "not_isolated"), (False, "isolated")):
+            with self.subTest(enter=enter, expected=expected):
+                _, turn = await self.submit(adapter, "isolate the selected component" if enter else "exit isolation")
+                run = turn["run_id"]
+                if enter:
+                    selection = json.loads(await asyncio.wait_for(ws.recv(), 5))
+                    self.assertEqual(selection["tool"], "get_selection")
+                    await self.send(ws, "tool_result", run_id=run, tool_call_id=selection["tool_call_id"],
+                                    result={"document_id": "a", "document_name": "Assembly", "total": 1, "omitted": 0,
+                                            "items": [{"label": path, "type": "Occurrence", "ref": ref}]})
+                command = json.loads(await asyncio.wait_for(ws.recv(), 5))
+                self.assertEqual((command["tool"], command["target_document_id"], command["arguments"]), (
+                    "set_component_isolation", "a", {"entity_token": "private-occurrence" if enter else None}))
+                await self.send(ws, "tool_result", run_id=run, tool_call_id=command["tool_call_id"],
+                                result={"status": expected, "occurrence_path": None if expected == "not_isolated" else path})
+                uncertain = not enter and expected == "isolated"
+                result = await self.state(run, "failed" if uncertain else "completed")
+                self.assertNotIn("private-occurrence", json.dumps(result))
+                self.assertEqual(len(result["tool_calls"]), 2 if enter else 1)
+                if uncertain:
+                    self.assertEqual(result["tool_calls"][-1]["status"], "unknown")
+                else:
+                    self.assertEqual(result["answer"], {"isolated": f"Isolated {path}.", "exited": "Exited isolation.",
+                                                        "already_isolated": f"{path} is already isolated.",
+                                                        "not_isolated": "No component placement is isolated."}[expected])
+
     async def test_component_link_update_preview_then_confirm_across_turns(self):
         ws, _, adapter = await self.connect_design()
         update_id = "a" * 64

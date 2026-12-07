@@ -195,6 +195,7 @@ class RunStore:
                                         WHEN name='insert_linked_component' THEN 'Backend restarted during a linked component insertion'
                                         WHEN name='switch_component_configuration' THEN 'Backend restarted during a configuration switch'
                                         WHEN name='update_component_link' THEN 'Backend restarted during a component link update'
+                                        WHEN name='set_component_isolation' THEN 'Backend restarted during a component isolation change'
                                         WHEN name='set_component_visibility' THEN 'Backend restarted during a component visibility change'
                                         WHEN name='set_component_suppression' THEN 'Backend restarted during a component suppression edit'
                                         WHEN name='set_joint_limits' THEN 'Backend restarted during a joint-limit edit'
@@ -202,7 +203,7 @@ class RunStore:
                                         WHEN name='open_saved_design' THEN 'Backend restarted while opening a saved design'
                                         ELSE 'Backend restarted during an edit to ' || (arguments->>'name') END ||
                                    COALESCE(' in ' || document_name, '') || '. Inspect the design before retrying.'
-                            FROM tool_calls WHERE run_id=r.run_id AND name IN ('set_parameter','check_motion','set_joint_limits','replace_component','insert_linked_component','switch_component_configuration','update_component_link','save_design','open_saved_design','set_component_suppression','set_component_visibility') AND status='unknown'
+                            FROM tool_calls WHERE run_id=r.run_id AND name IN ('set_parameter','check_motion','set_joint_limits','replace_component','insert_linked_component','switch_component_configuration','update_component_link','save_design','open_saved_design','set_component_suppression','set_component_visibility','set_component_isolation') AND status='unknown'
                                 AND (name != 'update_component_link' OR arguments->>'expected_update_id' IS NOT NULL)
                             LIMIT 1), 'backend_restarted'), updated_at=now()
                         WHERE status IN ('running','waiting_for_fusion')
@@ -514,7 +515,7 @@ class RunStore:
                         record["result"].pop("document_id")
                         for item in record["result"]["items"]:
                             item.pop("ref")
-                if record["name"] in ("replace_component", "set_component_visibility"):
+                if record["name"] in ("replace_component", "set_component_visibility", "set_component_isolation"):
                     record["arguments"] = {}
                 if record["name"] == "insert_linked_component":
                     record["arguments"].pop("target_document_id", None)

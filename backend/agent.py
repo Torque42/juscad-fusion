@@ -48,6 +48,7 @@ EDIT_NOT_STARTED = {
     "update_component_link": "Component link update did not start:",
     "set_component_suppression": "Component suppression did not start:",
     "set_component_visibility": "Component visibility change did not start:",
+    "set_component_isolation": "Component isolation change did not start:",
     "set_joint_limits": "Joint limits were not edited:",
     "check_motion": "Sweep did not start:",
 }
@@ -95,6 +96,10 @@ TOOL_DESCRIPTIONS = {
                                 "Fusion design. Use its current-turn occurrence_ref and the desired visible boolean. "
                                 "This changes the Fusion Browser visibility control. Report effective visibility "
                                 "from the result, which can differ from the control state.",
+    "set_component_isolation": "On explicit request, isolate one visible component placement, or end component isolation, in the "
+                               "active Fusion design. Use target with document_id and an exact current-turn entity_token "
+                               "to isolate. For an explicit exit, supply only document_id. Exit uses Fusion's native visibility "
+                               "restoration. A different active component isolation must be exited first.",
     "set_joint_limits": "Edit travel limits only when the engineer explicitly requests a limit change. "
                         "Read list_joints this turn. For each bound provide a number in the joint's unit, "
                         "'keep' to preserve it, or 'remove' to disable it. Preserve every unspecified bound. "
@@ -270,6 +275,7 @@ PARAMETERS = {
     "list_parameters": {"target_document_id": {"type": "string"}, "offset": {"type": "integer", "minimum": 0}},
     "get_design_summary": {key: {"type": ["string", "null"]} for key in ("target_document_id", "file_id")},
     "get_physical_properties": {"target": {"anyOf": [DOCUMENT_TARGET_SCHEMA, REF_SCHEMA]}},
+    "set_component_isolation": {"target": {"anyOf": [DOCUMENT_TARGET_SCHEMA, REF_SCHEMA]}},
     "get_bounding_boxes": {"target_document_id": {"type": "string"},
                            "refs": {"type": ["array", "null"], "minItems": 1, "items": REF_SCHEMA},
                            "offset": {"type": "integer", "minimum": 0, "maximum": MAX_BOX_OFFSET}},
@@ -355,6 +361,15 @@ def valid_result(tool, result, target=None, args=None, *, file_id=None):
                 and type(result["visible"]) is bool and result["light_bulb_on"] is args["visible"]
                 and (not result["visible"] or result["light_bulb_on"])
                 and fits_result_budget(result))
+    if tool == "set_component_isolation":
+        if not isinstance(result, dict) or set(result) != {"status", "occurrence_path"}:
+            return False
+        entering = "entity_token" in args["target"]
+        status, path = result["status"], result["occurrence_path"]
+        if not entering and status == "not_isolated":
+            return path is None
+        return (status in (("isolated", "already_isolated") if entering else ("exited",))
+                and isinstance(path, str) and bool(path.strip()) and fits_result_budget(result))
     if tool == "set_joint_limits":
         try:
             return LimitEdit.model_validate(result).matches(args)
@@ -486,7 +501,7 @@ def validate_call(name, args, documents, refs, parameters, joints=None, versions
         if name == "list_design_configurations" and (type(args["offset"]) is not int or not 0 <= args["offset"] <= MAX_BOX_OFFSET):
             reject("Use a nonnegative page offset within the supported range.")
         return file_id
-    if name == "get_physical_properties":
+    if name in ("get_physical_properties", "set_component_isolation"):
         ref = args["target"]
         if (not isinstance(ref, dict) or set(ref) not in ({"document_id"}, set(REF_PROPERTIES))
                 or not all(isinstance(value, str) and value.strip() for value in ref.values())):
@@ -720,6 +735,9 @@ async def execute(store, session, run, name, args, target_name=None, assistant_t
     elif name == "get_physical_properties":
         target = args["target"]["document_id"]
         arguments = {key: value for key, value in args["target"].items() if key != "document_id"}
+    elif name == "set_component_isolation":
+        target = args["target"]["document_id"]
+        arguments = {"entity_token": args["target"].get("entity_token")}
     else:
         target = args.get("target_document_id")
         arguments = {key: value for key, value in args.items() if key != "target_document_id"}
@@ -935,7 +953,8 @@ async def execute(store, session, run, name, args, target_name=None, assistant_t
                 await store.call_state(call, "failed", error=error)
                 raise ToolError(error, "restored")
             if name in ("replace_component", "set_component_suppression", "switch_component_configuration",
-                        "insert_linked_component", "update_component_link", "set_component_visibility"):
+                        "insert_linked_component", "update_component_link", "set_component_visibility",
+                        "set_component_isolation"):
                 if ((kind == "tool_result" and (error.startswith(EDIT_NOT_STARTED[name]) or error == "fusion_event_unavailable"))
                         or (kind == "error" and error in ("unknown_tool", "invalid_arguments"))):
                     await store.call_state(call, "failed", error=error)
@@ -948,6 +967,7 @@ async def execute(store, session, run, name, args, target_name=None, assistant_t
                              "set_component_suppression": "component suppression edit",
                              "switch_component_configuration": "configuration switch",
                              "set_component_visibility": "component visibility change",
+                             "set_component_isolation": "component isolation change",
                              "update_component_link": "component link update"}[name]
                 await store.finish_edit(run, call, {"status": "inspection_required", "reason": error}, None,
                     f"Fusion could not verify the {operation} in {target_name} ({error}). Inspect the assembly before retrying.",
