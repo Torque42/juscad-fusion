@@ -8,6 +8,19 @@ from backend.inspection import returned_refs
 
 
 class DocumentResultTests(unittest.TestCase):
+    def test_open_saved_design_requires_current_discovery_and_matching_result_identity(self):
+        tool = "open_saved_design"
+        arguments = {"file_id": "file"}
+        for files in (None, {"file": "Inspected configuration source"}):
+            with self.assertRaises(ToolError):
+                validate_call(tool, arguments, {}, set(), {}, files=files)
+        self.assertEqual(validate_call(tool, arguments, {}, set(), {}, catalogue_files={"file"}), "file")
+        result = {"status": "opened", "file_id": "file", "document_id": "tab", "document_name": "Pulley",
+                  "version": 2, "is_modified": False}
+        self.assertTrue(valid_result(tool, result, args=arguments))
+        for change in ({"file_id": "other"}, {"document_id": " "}, {"status": "pending"}, {"version": True}):
+            self.assertFalse(valid_result(tool, result | change, args=arguments))
+
     def test_component_link_page_preserves_independent_status_and_continuation(self):
         tool = "list_component_links"
         args = {"target_document_id": "a", "filter": "attention", "offset": 0}

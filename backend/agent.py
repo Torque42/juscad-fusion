@@ -17,7 +17,10 @@ from .assembly_checks import CHECKS, valid_assembly_result
 from .body_topology import BODY_TOPOLOGY_PAGES, valid_topology_page
 from .bounding_boxes import MAX_OFFSET as MAX_BOX_OFFSET, valid_bounding_boxes
 from .design_summary import valid_summary
-from .files import CataloguePage, ConfigurationSwitch, LinkedInsertion, Replacement, valid_configuration_page, valid_insert_offset
+from .files import (
+    CataloguePage, ConfigurationSwitch, LinkedInsertion, OpenedDesign, Replacement,
+    valid_configuration_page, valid_insert_offset,
+)
 from .angle import AngleResult
 from .distance import DistanceResult
 from .duplicate_placements import valid_duplicate_placements
@@ -37,6 +40,7 @@ from .tool_results import fits_result_budget, model_json
 log = logging.getLogger("uvicorn.error.juscad")
 CATALOGUE = ("search_designs", "list_folder")
 EDIT_NOT_STARTED = {
+    "open_saved_design": "Opening the saved design did not start:",
     "insert_linked_component": "Component insertion did not start:",
     "replace_component": "Replacement did not start:",
     "switch_component_configuration": "Configuration switch did not start:",
@@ -51,6 +55,10 @@ TOOL_DESCRIPTIONS = {
                       "Follow next_offset. Nonzero unreadable_collections means coverage was incomplete.",
     "list_folder": "Browse immediate folders and saved designs. Use null folder_id for the project root or a returned folder ID. "
                    "Use the same target_document_id and project scope as search_designs. Start at offset 0 and follow next_offset.",
+    "open_saved_design": "On explicit request, bring one saved Fusion design into view. Use the exact file_id from this turn's "
+                         "saved design discovery and resolve ambiguous names or paths with the engineer. Reuses an existing "
+                         "standalone tab with its in-memory edits or opens the latest saved version. Returns the active "
+                         "document_id for any explicitly requested follow-up in the opened design.",
     "list_design_configurations": "Read configuration names and row IDs from the latest saved source version reported "
                                   "by Fusion. Use a file_id from discovery or occurrence inspection this turn. Start at offset 0 and "
                                   "follow next_offset. Restart at 0 if the saved version changes. The version ID "
@@ -210,6 +218,7 @@ CATALOGUE_SCOPE = {"target_document_id": {"type": ["string", "null"]},
 PARAMETERS = {
     "search_designs": {**CATALOGUE_SCOPE, "query": {"type": "string", "minLength": 1}},
     "list_folder": {**CATALOGUE_SCOPE, "folder_id": {"type": ["string", "null"]}},
+    "open_saved_design": {"file_id": {"type": "string", "minLength": 1}},
     "list_design_configurations": {"file_id": {"type": "string", "minLength": 1},
                                    "offset": {"type": "integer", "minimum": 0, "maximum": MAX_BOX_OFFSET}},
     "replace_component": {"occurrence_ref": REF_SCHEMA, "replacement_version_id": {"type": "string"}},
@@ -266,6 +275,13 @@ EXPRESSION_REFERENCE = (BACKEND_DIR / "references" / "fusion_design_expressions.
 
 
 def valid_result(tool, result, target=None, args=None, *, file_id=None):
+    if tool == "open_saved_design":
+        try:
+            opened = OpenedDesign.model_validate(result)
+            return (fits_result_budget(result) and opened.file_id == args["file_id"]
+                    and bool(opened.document_id.strip()) and bool(opened.document_name.strip()))
+        except (ValueError, TypeError, KeyError, RecursionError):
+            return False
     if tool == "list_design_configurations":
         return valid_configuration_page(result, args)
     if tool == "switch_component_configuration":
@@ -406,7 +422,7 @@ class ToolError(Exception):
 
 
 def validate_call(name, args, documents, refs, parameters, joints=None, versions=None, files=None, file_refs=None,
-                  suppression_refs=None, *, configuration_rows=None):
+                  suppression_refs=None, *, configuration_rows=None, catalogue_files=None):
     def reject(reason):
         raise ToolError(reason, "rejected_before_execution")
 
@@ -434,11 +450,12 @@ def validate_call(name, args, documents, refs, parameters, joints=None, versions
         argument_shapes += (set(keys) - {"append"},)
     if not isinstance(args, dict) or set(args) not in argument_shapes:
         reject(f"{name} requires exactly these arguments: {', '.join(keys) or '(none)'}.")
-    if name == "list_design_configurations":
+    if name in ("list_design_configurations", "open_saved_design"):
         file_id = args["file_id"]
-        if not isinstance(file_id, str) or file_id not in (files or ()):
+        allowed_files = catalogue_files if name == "open_saved_design" else files
+        if not isinstance(file_id, str) or file_id not in (allowed_files or ()):
             reject("Use a saved design's file_id from discovery this turn.")
-        if type(args["offset"]) is not int or not 0 <= args["offset"] <= MAX_BOX_OFFSET:
+        if name == "list_design_configurations" and (type(args["offset"]) is not int or not 0 <= args["offset"] <= MAX_BOX_OFFSET):
             reject("Use a nonnegative page offset within the supported range.")
         return file_id
     if name == "get_physical_properties":
@@ -584,7 +601,7 @@ class PendingCall:
 
 
 def inspection_file_id(name, args):
-    if name in ("get_design_summary", "list_design_configurations"):
+    if name in ("get_design_summary", "list_design_configurations", "open_saved_design"):
         return args.get("file_id")
     if name == "inspect_entity":
         return args["ref"].get("file_id")
@@ -841,6 +858,16 @@ async def execute(store, session, run, name, args, target_name=None, assistant_t
                                or (kind == "error" and error in ("unknown_tool", "invalid_arguments")))
                 await store.call_state(call, "failed" if not_started else "unknown", error=error)
                 raise ToolError(error, "not_started" if not_started else "selection_unverified")
+            if name == "open_saved_design":
+                if ((kind == "tool_result" and (error.startswith(EDIT_NOT_STARTED[name]) or error == "fusion_event_unavailable"))
+                        or (kind == "error" and error in ("unknown_tool", "invalid_arguments"))):
+                    await store.call_state(call, "failed", error=error)
+                    raise ToolError(error, "not_started")
+                subject = f'“{target_name}”' if target_name else "the saved design"
+                await store.finish_edit(run, call, {"status": "inspection_required", "reason": error}, None,
+                    f"Fusion could not confirm that {subject} opened. Check the active tab before retrying.",
+                    uncertain=True)
+                return None
             if (name == "set_component_suppression" and kind == "tool_result"
                     and message.get("code") == "suppression_rolled_back"):
                 await store.call_state(call, "failed", error=error)
@@ -895,6 +922,7 @@ async def run_agent(store, client, model, session, run, prompt, starting_documen
         known_refs = set()
         known_suppression_refs = set()
         known_files = {}
+        catalogue_files = set()
         configuration_pages = {}
         configuration_rows = {}
         known_file_refs = set()
@@ -970,7 +998,7 @@ async def run_agent(store, client, model, session, run, prompt, starting_documen
                     raise ToolError("Arguments must be a valid JSON object.", "rejected_before_execution")
                 target = validate_call(proposed.name, args, known_documents, known_refs, parameter_reads,
                                        known_joints, known_versions, known_files, known_file_refs, known_suppression_refs,
-                                       configuration_rows=configuration_rows)
+                                       configuration_rows=configuration_rows, catalogue_files=catalogue_files)
                 joint_read = (known_joints[(target, args["ref"]["entity_token"], args["assembly_path"], args["unit"])]
                               if proposed.name == "set_joint_limits" else None)
                 target_names = known_files if inspection_file_id(proposed.name, args) is not None else known_documents
@@ -1011,6 +1039,7 @@ async def run_agent(store, client, model, session, run, prompt, starting_documen
                     if row["kind"] == "design":
                         known_versions.add(row["version_id"])
                         known_files[row["file_id"]] = row["name"]
+                        catalogue_files.add(row["file_id"])
             if proposed.name == "list_design_configurations":
                 configuration_pages[target] = {key: result[key] for key in ("version_id", "version", "total", "next_offset")}
                 version = result["version_id"]
@@ -1045,7 +1074,7 @@ async def run_agent(store, client, model, session, run, prompt, starting_documen
                 parameter_reads.clear()
             if proposed.name == "list_open_documents":
                 known_documents.update((doc["document_id"], doc["name"]) for doc in result["documents"])
-            elif proposed.name == "get_selection" and result["document_id"] is not None:
+            elif proposed.name in ("get_selection", "open_saved_design") and result["document_id"] is not None:
                 known_documents[result["document_id"]] = result["document_name"]
             elif target is not None:
                 name = result.get("document_name") or result.get("name")

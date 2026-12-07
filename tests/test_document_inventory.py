@@ -222,6 +222,124 @@ class FusionInventoryTests(unittest.TestCase):
         self.assertEqual(after, {**before, "is_modified": True, "is_read_only": None})
         self.assertNotIn("is_modified", self.adapter.snapshot()["documents"][0])
 
+    def open_fixture(self):
+        class Documents(list):
+            open = Mock()
+
+        class ReferenceDocument(DesignDocument):
+            @property
+            def documentReferences(self):
+                raise RuntimeError("Cannot get documentReferences of a non-top-level document.")
+
+        file_id = "saved-file"
+        latest = SimpleNamespace(id=file_id, versionId="v2", versionNumber=2, isComplete=True)
+        older = SimpleNamespace(id=file_id, fileExtension="f3d", versionId="v1", versionNumber=1, latestVersion=latest)
+        parent = DesignDocument("Assembly")
+        linked = ReferenceDocument("Linked source")
+        linked.dataFile = older
+        target = DesignDocument("Saved part")
+        target.dataFile = latest
+        target.documentReferences = SimpleNamespace(count=0)
+        target.isModified = False
+        target.close = Mock()
+
+        def activate():
+            self.app.activeDocument = target
+            return True
+
+        def open_latest(file, visible):
+            self.app.documents.append(target)
+            return target
+
+        target.activate = Mock(side_effect=activate)
+        self.app.documents = Documents([parent, linked])
+        self.app.documents.open.side_effect = open_latest
+        self.app.data = SimpleNamespace(findFileById=Mock(return_value=older))
+        self.app.activeDocument = parent
+        self.app.userInterface = SimpleNamespace(activeCommand="SelectCommand")
+        return file_id, older, latest, target
+
+    def run_open(self, file_id):
+        self.adapter.client.session = "session"
+        self.adapter.wake("open", "open_saved_design", arguments={"file_id": file_id})
+        _, payload = self.app.fireCustomEvent.call_args.args
+        self.handler.notify(SimpleNamespace(additionalInfo=payload))
+        return self.adapter.client.finished.call_args.args[1]
+
+    def test_open_saved_uses_latest_when_a_linked_handle_claims_visibility(self):
+        class UnreadableHiddenDocument(DesignDocument):
+            @property
+            def dataFile(self):
+                raise RuntimeError("This hidden handle is unreadable")
+
+            @dataFile.setter
+            def dataFile(self, value):
+                pass
+
+        file_id, _, latest, target = self.open_fixture()
+        self.app.documents.append(UnreadableHiddenDocument("Unrelated hidden document", visible=False))
+        result = self.run_open(file_id)["result"]
+        self.assertEqual({key: value for key, value in result.items() if key != "document_id"},
+                         {"status": "opened", "file_id": file_id, "document_name": "Saved part",
+                          "version": 2, "is_modified": False})
+        self.assertEqual(result["document_id"], self.adapter.snapshot()["active_document_id"])
+        self.assertIs(self.app.activeDocument, target)
+        self.app.documents.open.assert_called_once_with(latest, True)
+        target.close.assert_not_called()
+
+    def test_open_saved_reuses_the_existing_dirty_tab_and_stable_document_id(self):
+        file_id, older, _, target = self.open_fixture()
+        target.dataFile = older
+        target.isModified = True
+        self.app.documents.append(target)
+        first = self.run_open(file_id)["result"]
+        second = self.run_open(file_id)["result"]
+        self.assertEqual(first, second | {"status": "activated"})
+        self.assertEqual(second["status"], "already_active")
+        self.assertEqual((second["is_modified"], second["version"]), (True, 1))
+        self.app.data.findFileById.assert_not_called()
+        self.app.documents.open.assert_not_called()
+        target.activate.assert_called_once()
+        target.close.assert_not_called()
+
+    def test_open_saved_preflights_command_and_ambiguous_tabs_before_opening(self):
+        file_id, _, _, target = self.open_fixture()
+        self.app.userInterface.activeCommand = "Extrude"
+        outcome = self.run_open(file_id)
+        self.assertEqual((outcome["code"], outcome["command_id"]), ("fusion_command_active", "Extrude"))
+        self.app.userInterface.activeCommand = "SelectCommand"
+        other = DesignDocument("Another tab")
+        other.dataFile = target.dataFile
+        other.documentReferences = SimpleNamespace(count=0)
+        self.app.documents.extend([target, other])
+        self.assertIn("Multiple standalone tabs", self.run_open(file_id)["error"])
+        self.app.documents.open.assert_not_called()
+        target.activate.assert_not_called()
+
+    def test_open_saved_reports_missing_version_after_verified_activation(self):
+        class MissingVersion(SimpleNamespace):
+            @property
+            def versionNumber(self):
+                raise RuntimeError("Version unavailable")
+
+        file_id, _, _, target = self.open_fixture()
+        target.dataFile = MissingVersion(id=file_id, versionId="v1")
+        self.app.documents.append(target)
+        result = self.run_open(file_id)["result"]
+        self.assertEqual(result["status"], "activated")
+        self.assertIsNone(result["version"])
+        self.assertIs(self.app.activeDocument, target)
+
+    def test_saved_inspection_prefers_the_standalone_tab_over_a_loaded_link(self):
+        file_id, _, _, target = self.open_fixture()
+        self.run_open(file_id)
+        target.isModified = True
+        with self.module.saved_design(self.app, file_id, self.adapter.background_documents) as doc:
+            self.assertIs(doc, target)
+            self.assertTrue(doc.isModified)
+        self.app.documents.open.assert_called_once()
+        target.close.assert_not_called()
+
     def test_saved_read_uses_live_edits_and_releases_only_its_background_document(self):
         class Documents(list):
             open = Mock()

@@ -88,8 +88,12 @@ export function renderTurn(turn: Turn, previous?: HTMLElement): HTMLElement {
     article.append(answer);
   }
   if (turn.status !== "completed" && !(pending && turn.status === "running")) {
+    const tool = turn.tool_calls.at(-1)?.name ?? "";
+    const fusionPhase = tool === "open_saved_design" ? "Opening in Fusion…" :
+      (["set_parameter", "set_joint_limits", "replace_component", "insert_linked_component", "switch_component_configuration", "set_component_suppression", "check_motion", "save_design"].includes(tool)
+        ? "Updating Fusion…" : "Reading from Fusion…");
     const phase = turn.status === "running" && turn.tool_calls.some(c => ["dispatched","received"].includes(c.status))
-      ? (["set_parameter", "set_joint_limits", "replace_component", "insert_linked_component", "switch_component_configuration", "set_component_suppression", "check_motion", "save_design"].includes(turn.tool_calls.at(-1)?.name ?? "") ? "Updating Fusion…" : "Reading from Fusion…") : phases[turn.status] ?? turn.status;
+      ? fusionPhase : phases[turn.status] ?? turn.status;
     const toolErrors: Record<string, string> = {
       measurement_different_documents: "Select two entities in the same Fusion design.",
       measurement_placement_required: "Select the specific component placement in the assembly and retry.",

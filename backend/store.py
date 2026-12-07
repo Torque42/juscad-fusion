@@ -197,9 +197,10 @@ class RunStore:
                                         WHEN name='set_component_suppression' THEN 'Backend restarted during a component suppression edit'
                                         WHEN name='set_joint_limits' THEN 'Backend restarted during a joint-limit edit'
                                         WHEN name='save_design' THEN 'Backend restarted during a design save'
+                                        WHEN name='open_saved_design' THEN 'Backend restarted while opening a saved design'
                                         ELSE 'Backend restarted during an edit to ' || (arguments->>'name') END ||
                                    COALESCE(' in ' || document_name, '') || '. Inspect the design before retrying.'
-                            FROM tool_calls WHERE run_id=r.run_id AND name IN ('set_parameter','check_motion','set_joint_limits','replace_component','insert_linked_component','switch_component_configuration','save_design','set_component_suppression') AND status='unknown'
+                            FROM tool_calls WHERE run_id=r.run_id AND name IN ('set_parameter','check_motion','set_joint_limits','replace_component','insert_linked_component','switch_component_configuration','save_design','open_saved_design','set_component_suppression') AND status='unknown'
                             LIMIT 1), 'backend_restarted'), updated_at=now()
                         WHERE status IN ('running','waiting_for_fusion')
                     """)
@@ -526,6 +527,11 @@ class RunStore:
                         record["result"].pop("version_id")
                         for row in record["result"]["configurations"]:
                             row.pop("row_id")
+                if record["name"] == "open_saved_design":
+                    record["arguments"].pop("file_id", None)
+                    if record["result"] is not None:
+                        record["result"].pop("file_id", None)
+                        record["result"].pop("document_id", None)
                 if record["name"] == "set_component_suppression":
                     record["arguments"].pop("ref", None)
                     if record["result"] is not None:

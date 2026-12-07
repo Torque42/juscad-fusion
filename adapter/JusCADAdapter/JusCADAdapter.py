@@ -39,7 +39,7 @@ from .timeline import list_timeline
 from .parameters import list_parameters
 from .physical_properties import get_physical_properties
 from .save_design import save_design
-from .saved_design import saved_design
+from .saved_design import OPEN_NOT_STARTED, open_saved_design, saved_design
 from .select_entities import select_entities
 from .selection import read_selection
 from .transport import Adapter
@@ -47,8 +47,10 @@ from .transport import Adapter
 
 _instance = None
 EDIT_TOOLS = {"set_parameter", "set_joint_limits", "replace_component", "switch_component_configuration", "check_motion",
-              "resolve_parameter_warning", "save_design", "set_component_suppression", "insert_linked_component"}
+              "resolve_parameter_warning", "save_design", "open_saved_design", "set_component_suppression",
+              "insert_linked_component"}
 EDIT_NOT_STARTED = {
+    "open_saved_design": OPEN_NOT_STARTED,
     "insert_linked_component": INSERT_NOT_STARTED,
     "replace_component": "Replacement did not start",
     "switch_component_configuration": SWITCH_NOT_STARTED,
@@ -208,7 +210,9 @@ class FusionAdapter:
         if self.edit_session != session:
             self.pending_edit = None
             self.edit_session = session
-        doc = self.target_document(target)
+        doc = None if tool == "open_saved_design" else self.target_document(target)
+        if tool == "open_saved_design" and self.pending_edit:
+            self.snapshot()
         if tool == "resolve_parameter_warning":
             command = self.app.userInterface.activeCommand
             if not self.pending_edit or self.pending_edit[:2] != (call, target):
@@ -238,6 +242,19 @@ class FusionAdapter:
                 # Keep the original error for backends that do not consume the code.
                 raise FusionCommandActive(command, f"{EDIT_NOT_STARTED[tool]}: finish Fusion command {command}")
             return {"status": "rejected", "reason": "fusion_command_active", "command_id": command}
+        if tool == "open_saved_design":
+            opened, status = open_saved_design(self.app, arguments["file_id"])
+            active_id = self.snapshot()["active_document_id"]
+            if active_id is None or not any(candidate == opened and key == active_id for candidate, key in self.open_documents):
+                raise RuntimeError("The requested saved design is no longer active.")
+            file = opened.dataFile
+            try:
+                version = file.versionNumber
+            except READ_ERRORS:
+                version = None
+            return {"status": status, "file_id": file.id, "document_id": active_id, "document_name": opened.name,
+                    "version": version if type(version) is int and version > 0 else None,
+                    "is_modified": document_flags(opened)["is_modified"]}
         if tool == "set_component_suppression":
             return set_component_suppression(doc, target, self.app.userInterface, arguments)
         if tool == "replace_component":

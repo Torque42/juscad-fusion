@@ -646,6 +646,36 @@ class RunTests(BackendServerCase):
         self.assertEqual(stored["arguments"], {"target_document_id": None, "file_id": "pulley"})
         self.assertEqual(stored["result"], summary)
 
+    async def test_open_saved_design_returns_a_target_for_explicit_followup_without_a_starting_tab(self):
+        ws, _, adapter = await self.connect_design()
+        await self.send(ws, "documents", documents=[], active_document_id=None)
+        _, turn = await self.submit(adapter, "open and summarize the saved pulley")
+        run = turn["run_id"]
+        search = json.loads(await asyncio.wait_for(ws.recv(), 5))
+        self.assertEqual(search["tool"], "search_designs")
+        entry = {"kind": "design", "name": "Pulley", "path": "Library/Pulley",
+                 "file_id": "saved-id", "version": 2, "version_id": "pulley-v2"}
+        await self.send(ws, "tool_result", run_id=run, tool_call_id=search["tool_call_id"],
+                        result={"entries": [entry], "next_offset": None, "unreadable_collections": 0,
+                                "folder_id": "root", "project": "Library", "project_id": "library"})
+        command = json.loads(await asyncio.wait_for(ws.recv(), 5))
+        self.assertEqual((command["tool"], command["arguments"]), ("open_saved_design", {"file_id": "saved-id"}))
+        self.assertNotIn("target_document_id", command)
+        opened = {"status": "opened", "file_id": "saved-id", "document_id": "new-tab", "document_name": "Pulley",
+                  "version": 2, "is_modified": False}
+        await self.send(ws, "tool_result", run_id=run, tool_call_id=command["tool_call_id"], result=opened)
+        followup = json.loads(await asyncio.wait_for(ws.recv(), 5))
+        self.assertEqual((followup["tool"], followup["target_document_id"]), ("get_design_summary", "new-tab"))
+        await self.send(ws, "tool_result", run_id=run, tool_call_id=followup["tool_call_id"],
+                        result={"name": "Pulley", "length_unit": "mm", "groups": [], "bodies": [],
+                                "omitted_bodies": 0, "omitted_groups": 0, "omitted_placements": 0})
+        trace = await self.state(run, "completed")
+        self.assertEqual(trace["answer"], "Pulley: 0 groups, 0 bodies, mm.")
+        call = trace["tool_calls"][1]
+        self.assertEqual(call["arguments"], {})
+        self.assertEqual(call["result"], {"status": "opened", "document_name": "Pulley",
+                                          "version": 2, "is_modified": False})
+
     async def test_configuration_discovery_pins_pages_and_keeps_row_ids_internal(self):
         ws, _, adapter = await self.connect_design()
         _, turn = await self.submit(adapter, "list pulley configurations")

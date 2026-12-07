@@ -1,15 +1,75 @@
-"""Borrow a live design or open a temporary background document by file lineage."""
+"""Open saved designs by file lineage, visibly or for background inspection."""
 
 from contextlib import contextmanager
 
 import adsk.fusion
 
 from .diagnostics import event
-from .inspection import InspectionError
+from .inspection import InspectionError, READ_ERRORS
+
+
+OPEN_NOT_STARTED = "Opening the saved design did not start"
 
 
 def file_for(doc):
     return doc.dataFile if doc and doc.isValid else None
+
+
+def _standalone(doc):
+    if not doc or not doc.isValid or not doc.isVisible:
+        return False
+    try:
+        # Fusion can report a loaded assembly reference as visible even when
+        # it has no tab. Only a standalone document exposes its references.
+        doc.documentReferences.count
+    except RuntimeError as exc:
+        if "non-top-level document" not in str(exc).casefold():
+            raise
+        return False
+    return True
+
+
+def open_saved_design(app, file_id):
+    try:
+        matches = []
+        for item in app.documents:
+            existing = adsk.fusion.FusionDocument.cast(item)
+            if not existing or not existing.isValid or not existing.isVisible:
+                continue
+            file = file_for(existing)
+            if file and file.id == file_id and _standalone(existing) and existing not in matches:
+                matches.append(existing)
+        if len(matches) > 1:
+            raise InspectionError("Multiple standalone tabs show this file. Choose a tab in Fusion.")
+        if matches:
+            doc = matches[0]
+            already_active = app.activeDocument == doc
+        else:
+            file = app.data.findFileById(file_id)
+            if not file or file.id != file_id or file.fileExtension.casefold() != "f3d":
+                raise InspectionError("The saved Fusion design is unavailable.")
+            latest = file.latestVersion
+            if not latest or latest.id != file_id or not latest.isComplete or not latest.versionId:
+                raise InspectionError("The latest saved version is unavailable or still processing.")
+            expected_version = latest.versionId
+    except (InspectionError, *READ_ERRORS) as exc:
+        raise InspectionError(f"{OPEN_NOT_STARTED}: {exc}") from exc
+
+    if matches:
+        status = "already_active" if already_active else "activated"
+    else:
+        event("design.visible_open")
+        doc = adsk.fusion.FusionDocument.cast(app.documents.open(latest, True))
+        status = "opened"
+    file = file_for(doc)
+    if (not file or file.id != file_id or not _standalone(doc)
+            or (status == "opened" and file.versionId != expected_version)):
+        raise RuntimeError("Fusion did not open the requested design as a standalone tab.")
+    if app.activeDocument != doc:
+        event("design.activate")
+        if not doc.activate() or app.activeDocument != doc:
+            raise RuntimeError("Fusion did not activate the requested design.")
+    return doc, status
 
 
 def release_background(app, file_id, background_documents):
@@ -41,7 +101,11 @@ def saved_design(app, file_id, background_documents):
         if file and file.id == file_id:
             matches.append(doc)
     if len(matches) > 1:
-        raise InspectionError("Multiple open designs share this saved file ID. Choose an open design.")
+        # Opening a linked source by name can leave the assembly's loaded
+        # document beside the engineer's standalone tab.
+        matches = [doc for doc in matches if _standalone(doc)]
+        if len(matches) != 1:
+            raise InspectionError("Multiple open designs share this saved file ID. Choose an open design.")
     if matches:
         event("design.borrow_open")
         yield matches[0]

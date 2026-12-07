@@ -22,7 +22,7 @@ def reply(answer):
 
 @app.post("/v1/responses")
 async def respond(body: dict, request: Request):
-    assert {t["name"] for t in body["tools"]} == {"list_timeline", "list_component_links", "select_entities", "replace_component", "switch_component_configuration", "insert_linked_component", "set_component_suppression", "list_folder", "search_designs", "list_design_configurations", "set_joint_limits", "check_motion", "list_joints", "check_target_interference", "check_assembly", "read_chat_turn", "list_open_documents", "get_active_document_name", "get_design_summary", "get_selection", "inspect_entity", "measure_distance", "measure_angle", "get_bounding_boxes", "list_body_faces", "list_body_edges", "list_body_vertices", "list_body_holes", "get_physical_properties", "list_parameters", "get_fusion_expression_reference", "set_parameter", "save_design"}
+    assert {t["name"] for t in body["tools"]} == {"list_timeline", "open_saved_design", "list_component_links", "select_entities", "replace_component", "switch_component_configuration", "insert_linked_component", "set_component_suppression", "list_folder", "search_designs", "list_design_configurations", "set_joint_limits", "check_motion", "list_joints", "check_target_interference", "check_assembly", "read_chat_turn", "list_open_documents", "get_active_document_name", "get_design_summary", "get_selection", "inspect_entity", "measure_distance", "measure_angle", "get_bounding_boxes", "list_body_faces", "list_body_edges", "list_body_vertices", "list_body_holes", "get_physical_properties", "list_parameters", "get_fusion_expression_reference", "set_parameter", "save_design"}
     inputs = body["input"]
     prompt = next(item["content"] for item in reversed(inputs) if item.get("role") == "user")
     last = inputs[-1]
@@ -81,6 +81,10 @@ async def respond(body: dict, request: Request):
                 output = reply("Open designs: " + ", ".join(names) if names else "No open designs.")
         elif inputs[-2]["name"] == "search_designs" and prompt == "inspect saved pulley":
             output = call("get_design_summary", target_document_id=None, file_id=result["entries"][0]["file_id"])
+        elif inputs[-2]["name"] == "search_designs" and prompt == "open and summarize the saved pulley":
+            output = call("open_saved_design", file_id=result["entries"][0]["file_id"])
+        elif inputs[-2]["name"] == "open_saved_design":
+            output = call("get_design_summary", target_document_id=result["document_id"], file_id=None)
         elif inputs[-2]["name"] == "search_designs" and prompt == "list pulley configurations":
             output = call("list_design_configurations", file_id=result["entries"][0]["file_id"], offset=1)
         elif inputs[-2]["name"] == "search_designs" and prompt == "insert the pulley at an offset":
@@ -267,7 +271,8 @@ async def respond(body: dict, request: Request):
         else:
             name = result["name"]
             output = reply(f"The active design is {name}." if name is not None else "No design is active.")
-    elif prompt in ("replace the selected pulley", "inspect saved pulley", "list pulley configurations", "insert the pulley at an offset"):
+    elif prompt in ("replace the selected pulley", "inspect saved pulley", "list pulley configurations",
+                    "insert the pulley at an offset", "open and summarize the saved pulley"):
         start = json.loads(inputs[-2]["content"])
         output = call("search_designs", query="pulley", project=None, offset=0,
                       target_document_id=start["starting_document_id"]

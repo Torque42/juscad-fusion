@@ -413,6 +413,20 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.call("one", "get_tool_status"), outcome)
         self.assertTrue(self.dispatched.empty())
 
+    async def test_open_saved_design_is_session_scoped_and_replayed_without_reopening(self):
+        fields = {"tool": "open_saved_design", "arguments": {"file_id": "saved"}}
+        for change in ({"target_document_id": "parent"}, {"arguments": {}}, {"arguments": {"file_id": " "}}):
+            self.assertEqual((await self.call("one", **(fields | change)))["code"], "invalid_arguments")
+        self.assertEqual((await self.call("one", **fields))["type"], "tool_received")
+        self.assertEqual(await self.dispatched_call(fields["tool"], None, fields["arguments"]), "one")
+        self.adapter.finished("one", {"result": {"status": "opened"}})
+        reply = await self.read()
+        await self.socket.close()
+        await self.connect("reconnect")
+        self.assertEqual(await self.call("one", "get_tool_status"), reply)
+        self.assertEqual(await self.call("one", **fields), reply)
+        self.assertTrue(self.dispatched.empty())
+
     async def test_saved_inspection_routes_one_file_and_replays_its_outcome(self):
         args = {"file_id": "lineage", "entity_token": "face"}
         fields = {"tool": "inspect_entity", "arguments": args}

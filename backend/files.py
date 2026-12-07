@@ -80,6 +80,15 @@ class Replacement(ToolResultField):
     siblings_verified: int = Field(ge=0)
 
 
+class OpenedDesign(ToolResultField):
+    status: Literal["opened", "activated", "already_active"]
+    file_id: str = Field(min_length=1)
+    document_id: str = Field(min_length=1)
+    document_name: str = Field(min_length=1)
+    version: int | None = Field(ge=1)
+    is_modified: bool | None
+
+
 def valid_insert_offset(offset):
     try:
         return offset is None or (

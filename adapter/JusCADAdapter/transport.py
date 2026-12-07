@@ -33,9 +33,10 @@ LOG = logging.getLogger(__name__)
 VERSION = 1
 CATALOGUE = ("search_designs", "list_folder")
 DESIGN_READS = {"get_design_summary": set(), "inspect_entity": {"entity_token"}}
-TOOLS = (*CATALOGUE, *DESIGN_READS, *BODY_TOPOLOGY_TOOLS, "list_component_links", "list_design_configurations", "replace_component", "switch_component_configuration", "insert_linked_component", "get_active_document_name", "list_open_documents", "get_selection", "measure_distance", "measure_angle", "get_bounding_boxes", "get_physical_properties", "list_parameters", "set_parameter", "list_joints", "list_timeline", "set_joint_limits", "check_motion", "check_target_interference", "check_assembly", "select_entities", "save_design", "set_component_suppression")
+TOOLS = (*CATALOGUE, *DESIGN_READS, *BODY_TOPOLOGY_TOOLS, "list_component_links", "list_design_configurations", "open_saved_design", "replace_component", "switch_component_configuration", "insert_linked_component", "get_active_document_name", "list_open_documents", "get_selection", "measure_distance", "measure_angle", "get_bounding_boxes", "get_physical_properties", "list_parameters", "set_parameter", "list_joints", "list_timeline", "set_joint_limits", "check_motion", "check_target_interference", "check_assembly", "select_entities", "save_design", "set_component_suppression")
 TARGETED_TOOLS = {*BODY_TOPOLOGY_TOOLS, "list_component_links", "replace_component", "switch_component_configuration", "insert_linked_component", "measure_distance", "measure_angle", "get_bounding_boxes", "get_physical_properties", "list_parameters", "set_parameter", "list_joints", "list_timeline", "set_joint_limits", "check_motion", "check_target_interference", "check_assembly", "select_entities", "save_design", "set_component_suppression"}
 TOKEN_ARGUMENTS = {"replace_component": {"entity_token", "replacement_version_id"},
+                   "open_saved_design": {"file_id"},
                    "switch_component_configuration": {"entity_token", "file_id", "version_id", "row_id"},
                    "measure_distance": {"first_token", "second_token"}, "measure_angle": {"first_token", "second_token"}}
 
