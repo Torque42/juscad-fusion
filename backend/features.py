@@ -259,11 +259,101 @@ class Fillet(FeatureInspection):
         return self
 
 
-FEATURE_MODELS = {"ExtrudeFeature": Extrusion, "FilletFeature": Fillet}
+class HoleObjectExtent(ToolResultField):
+    kind: Literal["to_object"]
+    target: FeatureEntity | None
+    match_shape: bool | None
+
+    @model_validator(mode="after")
+    def check_target(self):
+        if self.target is not None and self.target.type not in (
+                "ConstructionPlane", "ConstructionPoint", "BRepFace", "BRepBody", "BRepVertex"):
+            raise ValueError("Unsupported hole termination target")
+        return self
+
+
+HoleExtent = Annotated[DistanceExtent | ThroughAllExtent | HoleObjectExtent | UnsupportedDefinition,
+                       Field(discriminator="kind")]
+
+
+class Counterbore(ToolResultField):
+    diameter: LengthParameter | None
+    depth: LengthParameter | None
+
+
+class Countersink(ToolResultField):
+    diameter: LengthParameter | None
+    angle: AngleParameter | None
+
+
+class HolePosition(ToolResultField):
+    type: str = Field(min_length=1)
+    sketch_point_count: int | None = Field(ge=0)
+
+    @model_validator(mode="after")
+    def check_points(self):
+        if self.sketch_point_count is None or self.type == "SketchPointsHolePositionDefinition":
+            return self
+        if self.type != "SketchPointHolePositionDefinition" or self.sketch_point_count != 1:
+            raise ValueError("Invalid count for this hole position definition")
+        return self
+
+
+class HoleThread(ToolResultField):
+    standard: str | None = Field(max_length=256)
+    designation: str | None = Field(max_length=256)
+    thread_class: str | None = Field(max_length=256)
+    right_handed: bool | None
+    tapered: bool | None
+    modeled: bool | None
+    full_length: bool | None
+    length: LengthParameter | None
+    offset: LengthParameter | None
+
+    @model_validator(mode="after")
+    def check_length(self):
+        if self.full_length is not False and (self.length is not None or self.offset is not None):
+            raise ValueError("Explicit thread length and offset apply only to partial threads")
+        return self
+
+
+class Hole(FeatureInspection):
+    type: Literal["HoleFeature"]
+    hole_kind: Literal["simple", "counterbore", "countersink"] | None
+    tap_kind: Literal["simple", "clearance", "tapped", "taper_tapped"] | None
+    diameter_parameter: LengthParameter | None
+    tip_angle: AngleParameter | None
+    counterbore: Counterbore | None
+    countersink: Countersink | None
+    extent: HoleExtent | None
+    position_definition: HolePosition | None
+    thread: HoleThread | None
+
+    @model_validator(mode="after")
+    def check_definition(self):
+        if self.parametric is not True and any(value is not None for value in (
+                self.hole_kind, self.tap_kind, self.diameter_parameter, self.tip_angle, self.counterbore,
+                self.countersink, self.extent, self.position_definition, self.thread)):
+            raise ValueError("The recorded parametric hole definition is unavailable")
+        if (self.counterbore is not None) != (self.hole_kind == "counterbore"):
+            raise ValueError("Counterbore geometry requires a counterbored hole")
+        if (self.countersink is not None) != (self.hole_kind == "countersink"):
+            raise ValueError("Countersink geometry requires a countersunk hole")
+        if self.thread is not None and self.tap_kind not in ("tapped", "taper_tapped"):
+            raise ValueError("Thread settings require a tapped hole")
+        return self
+
+
+FEATURE_MODELS = {"ExtrudeFeature": Extrusion, "FilletFeature": Fillet, "HoleFeature": Hole}
 TIMELINE_FEATURE_TYPES = frozenset(f"adsk::fusion::{kind}" for kind in FEATURE_MODELS)
 
 
 def feature_entities(result):
+    if result["type"] == "HoleFeature":
+        extent = result["extent"]
+        if extent and extent.get("target") is not None:
+            yield extent["target"]
+        return
     if result["type"] == "FilletFeature":
         yield from result["generated_faces"]["items"]
         for edge_set in result["edge_sets"]["items"]:

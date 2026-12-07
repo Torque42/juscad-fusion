@@ -8,6 +8,29 @@ from backend.inspection import returned_refs
 
 
 class DocumentResultTests(unittest.TestCase):
+    def test_hole_feature_validates_termination_thread_and_position_semantics(self):
+        target = dict(type="ConstructionPoint", name="Stop", ref=dict(document_id="a", entity_token="stop"))
+        position = dict(type="SketchPointsHolePositionDefinition", sketch_point_count=2)
+        extent = dict(kind="to_object", target=target, match_shape=False)
+        thread = dict(standard="ISO Metric profile", designation="M6x1", thread_class="6H", right_handed=True,
+                      tapered=False, modeled=False, full_length=True, length=None, offset=None)
+        result = dict(document_id="a", document_name="Design", type="HoleFeature", name="Drill",
+                      component_name="Plate", parametric=True, health="healthy", message=None,
+                      hole_kind="simple", tap_kind="tapped", diameter_parameter=None, tip_angle=None,
+                      counterbore=None, countersink=None, extent=extent, position_definition=position, thread=thread)
+        self.assertTrue(valid_result("inspect_feature", result, "a"))
+        single = dict(type="SketchPointHolePositionDefinition", sketch_point_count=1)
+        self.assertTrue(valid_result("inspect_feature", result | {"position_definition": single}, "a"))
+        self.assertFalse(valid_result("inspect_feature", result | {
+            "position_definition": single | {"sketch_point_count": 2}}, "a"))
+        self.assertEqual(list(returned_refs("inspect_feature", result)), [target["ref"]])
+        for change in ({"parametric": False}, {"hole_kind": "counterbore"}, {"tap_kind": "simple"},
+                       {"position_definition": position | {"type": "PointHolePositionDefinition"}},
+                       {"extent": extent | {"target": target | {"ref": target["ref"] | {"document_id": "b"}}}},
+                       {"extent": extent | {"target": target | {"type": "Occurrence"}}},
+                       {"thread": thread | {"length": dict(name=None, expression=None, value=8, unit="mm")}}):
+            self.assertFalse(valid_result("inspect_feature", result | change, "a"), change)
+
     def test_fillet_returns_only_evidenced_geometry_and_valid_native_station_units(self):
         face = dict(index=0, type="BRepFace", name=None, ref=dict(document_id="a", entity_token="face"))
         radius = dict(name="d3", expression="2 mm", value=2, unit="mm")

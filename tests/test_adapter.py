@@ -117,10 +117,12 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
         args = {"filter": "all", "offset": 0}
         extrude = "adsk::fusion::ExtrudeFeature"
         fillet = "adsk::fusion::FilletFeature"
+        hole = "adsk::fusion::HoleFeature"
         for call_id, command, kinds in (
                 ("legacy", {"include_feature_refs": True}, (extrude,)),
-                ("expanded", {"include_feature_refs": True, "feature_ref_types": [extrude, fillet, "unsupported"]},
-                 (extrude, fillet))):
+                ("fillets", {"include_feature_refs": True, "feature_ref_types": [extrude, fillet]}, (extrude, fillet)),
+                ("expanded", {"include_feature_refs": True, "feature_ref_types": [extrude, fillet, hole, "unsupported"]},
+                 (extrude, fillet, hole))):
             self.assertEqual((await self.call(call_id, tool=tool, target_document_id="a", arguments=args,
                                              **command))["type"], "tool_received")
             self.assertEqual(await self.dispatched_call(tool, "a", args | {"feature_ref_types": kinds}), call_id)

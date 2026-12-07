@@ -29,6 +29,9 @@ class FeatureTests(unittest.TestCase):
             SurfaceContinuityTypes=Object(ConnectedSurfaceContinuityType=0, TangentSurfaceContinuityType=1,
                                           CurvatureSurfaceContinuityType=2),
             Feature=Object(cast=lambda entity: entity if getattr(entity, "native_feature", False) else None),
+            HoleTypes=Object(SimpleHoleType=0, CounterboreHoleType=1, CountersinkHoleType=2),
+            HoleTapTypes=Object(SimpleHoleTapType=0, ClearanceHoleTapType=1, TappedHoleTapType=2, TaperTappedHoleTapType=3),
+            ExtentDirections=Object(PositiveExtentDirection=0, NegativeExtentDirection=1),
         )
         stub = patch.dict(sys.modules, {"adsk": Object(fusion=fusion), "adsk.fusion": fusion})
         stub.start()
@@ -47,6 +50,10 @@ class FeatureTests(unittest.TestCase):
         return self.register("ExtrudeFeature", "extrude", **(dict(name="Cut plate", parentComponent=self.component,
             isParametric=True, healthState=0, operation=1, isSolid=True,
             startExtent=native("ProfilePlaneStartDefinition"), extentType=0) | updates))
+
+    def hole(self, **updates):
+        return self.register("HoleFeature", "hole", **(dict(name="Drill", parentComponent=self.component,
+            isParametric=True, healthState=0, holeType=0, holeTapType=0) | updates))
 
     def test_two_sides_keep_signed_parameter_and_termination_object_distinct(self):
         sketch = self.register("Sketch", "layout", name="Layout")
@@ -137,6 +144,51 @@ class FeatureTests(unittest.TestCase):
         inputs = inspect_feature(self.doc, "a", "fillet")["edge_sets"]["items"][0]["inputs"]
         self.assertEqual(inputs["total"], 2)
         self.assertEqual([(row["type"], row["role"]) for row in inputs["items"]], [("CopyPasteBody", "feature")])
+
+    def test_hole_separates_drill_dimensions_from_partial_thread_settings(self):
+        feature = self.hole(holeType=1, holeTapType=2, holeDiameter=Object(value=.6, name="d1"),
+                           tipAngle=Object(value=radians(118)), counterboreDiameter=Object(value=1.1),
+                           counterboreDepth=Object(value=.4),
+                           extentDefinition=native("DistanceExtentDefinition", distance=Object(value=1.4, expression="depth")),
+                           holePositionDefinition=native("SketchPointsHolePositionDefinition", sketchPoints=items(1, 2)),
+                           tappedHoleInfo=Object(threadType="ISO Metric profile", threadDesignation="M6x1", threadClass="6H",
+                                                 isRightHanded=True, isTapered=False),
+                           thread=Object(isModeled=False, isFullLength=False, threadLength=Object(value=.8),
+                                         threadOffset=Object(value=.2)))
+        result = inspect_feature(self.doc, "a", "hole")
+        self.assertEqual((result["hole_kind"], result["tap_kind"]), ("counterbore", "tapped"))
+        self.assertEqual(result["diameter_parameter"]["value"], 6)
+        self.assertAlmostEqual(result["tip_angle"]["value"], 118)
+        self.assertEqual(result["extent"]["distance"]["expression"], "depth")
+        self.assertEqual(result["position_definition"]["sketch_point_count"], 2)
+        self.assertEqual(result["counterbore"]["depth"]["value"], 4)
+        self.assertEqual((result["thread"]["designation"], result["thread"]["length"]["value"],
+                          result["thread"]["offset"]["value"]), ("M6x1", 8, 2))
+        feature.thread.isFullLength = True
+        full = inspect_feature(self.doc, "a", "hole")["thread"]
+        self.assertIs(full["full_length"], True)
+        self.assertIsNone(full["length"])
+        self.assertIsNone(full["offset"])
+
+    def test_single_sketch_point_count_requires_a_native_point(self):
+        position = native("SketchPointHolePositionDefinition", sketchPoint=native("SketchPoint"))
+        self.hole(holePositionDefinition=position)
+        self.assertEqual(inspect_feature(self.doc, "a", "hole")["position_definition"]["sketch_point_count"], 1)
+        position.sketchPoint = None
+        self.assertIsNone(inspect_feature(self.doc, "a", "hole")["position_definition"]["sketch_point_count"])
+
+    def test_hole_uses_native_legacy_terminations_and_withholds_direct_history(self):
+        plane = self.register("ConstructionPlane", "stop", name="Drill stop")
+        feature = self.hole(extentDefinition=native("OneSideToExtentDefinition", toEntity=plane, matchShape=False))
+        to_object = inspect_feature(self.doc, "a", "hole")["extent"]
+        self.assertEqual(to_object["target"]["ref"]["entity_token"], "stop")
+        self.assertNotIn("distance", to_object)
+        feature.extentDefinition = native("AllExtentDefinition", direction=0)
+        self.assertEqual(inspect_feature(self.doc, "a", "hole")["extent"], {"kind": "through_all", "positive_direction": True})
+        feature.isParametric = False
+        result = inspect_feature(self.doc, "a", "hole")
+        self.assertIsNone(result["extent"])
+        self.assertIsNone(result["hole_kind"])
 
     def test_multiple_profile_results_preserve_native_count_in_a_bounded_result(self):
         sketch = self.register("Sketch", "齒" * 700, name="⚙" * 512)

@@ -8,7 +8,8 @@ from .result_budget import ResultBudget, json_size
 
 EXTRUDE_TYPE = "adsk::fusion::ExtrudeFeature"
 FILLET_TYPE = "adsk::fusion::FilletFeature"
-SUPPORTED_FEATURE_TYPES = (EXTRUDE_TYPE, FILLET_TYPE)
+HOLE_TYPE = "adsk::fusion::HoleFeature"
+SUPPORTED_FEATURE_TYPES = (EXTRUDE_TYPE, FILLET_TYPE, HOLE_TYPE)
 MAX_REF_BYTES = 3072
 MAX_TEXT = 256
 MAX_PARAMETER_TEXT = 160
@@ -16,6 +17,7 @@ MAX_PROFILES = 100
 PROFILE_TYPES = ("Profile", "BRepFace")
 START_TARGETS = ("ConstructionPlane", "BRepFace")
 END_TARGETS = (*START_TARGETS, "Profile", "BRepBody", "BRepVertex")
+HOLE_TARGETS = (*START_TARGETS, "BRepBody", "BRepVertex", "ConstructionPoint")
 FILLET_INPUT_BYTES = 4096
 FILLET_STATION_BYTES = 4096
 MAX_FILLET_ITEMS = 100
@@ -260,6 +262,75 @@ def _inspect_fillet(result, feature, design, document_id, timeline_item):
                      lambda entity: _entity_summary(design, document_id, entity, ("BRepFace",)))
 
 
+def _hole_extent(definition, design, document_id):
+    from adsk.fusion import ExtentDirections as Direction
+
+    kind = _type(definition)
+    if kind == "DistanceExtentDefinition":
+        return {"kind": "distance", "distance": _parameter(_read(lambda: definition.distance), "mm")}
+    if kind == "AllExtentDefinition":
+        direction = _read(lambda: definition.direction)
+        positive = {Direction.PositiveExtentDirection: True, Direction.NegativeExtentDirection: False}.get(direction)
+        return {"kind": "through_all", "positive_direction": positive}
+    if kind == "ThroughAllExtentDefinition":
+        return {"kind": "through_all", "positive_direction": _bool(_read(lambda: definition.isPositiveDirection))}
+    if kind == "OneSideToExtentDefinition":
+        target = _entity_summary(design, document_id, _read(lambda: definition.toEntity), HOLE_TARGETS)
+        return {"kind": "to_object", "target": target, "match_shape": _bool(_read(lambda: definition.matchShape))}
+    return {"kind": "unsupported", "type": kind} if kind else None
+
+
+def _hole_thread(feature):
+    definition = _read(lambda: feature.tappedHoleInfo)
+    companion = _read(lambda: feature.thread)
+    if definition is None and companion is None:
+        return None
+    full_length = _bool(_read(lambda: companion.isFullLength))
+    return {"standard": _text(_read(lambda: definition.threadType)),
+            "designation": _text(_read(lambda: definition.threadDesignation)),
+            "thread_class": _text(_read(lambda: definition.threadClass)),
+            "right_handed": _bool(_read(lambda: definition.isRightHanded)),
+            "tapered": _bool(_read(lambda: definition.isTapered)),
+            "modeled": _bool(_read(lambda: companion.isModeled)), "full_length": full_length,
+            "length": _parameter(_read(lambda: companion.threadLength), "mm") if full_length is False else None,
+            "offset": _parameter(_read(lambda: companion.threadOffset), "mm") if full_length is False else None}
+
+
+def _inspect_hole(result, feature, design, document_id):
+    from adsk.fusion import HoleTapTypes as Tap, HoleTypes as Type
+
+    result.update(hole_kind=None, tap_kind=None, diameter_parameter=None, tip_angle=None, counterbore=None,
+                  countersink=None, extent=None, position_definition=None, thread=None)
+    if result["parametric"] is not True:
+        return
+    kinds = {Type.SimpleHoleType: "simple", Type.CounterboreHoleType: "counterbore", Type.CountersinkHoleType: "countersink"}
+    tap_kinds = {Tap.SimpleHoleTapType: "simple", Tap.ClearanceHoleTapType: "clearance", Tap.TappedHoleTapType: "tapped",
+                 Tap.TaperTappedHoleTapType: "taper_tapped"}
+    kind = kinds.get(_read(lambda: feature.holeType))
+    tap_kind = tap_kinds.get(_read(lambda: feature.holeTapType))
+    position = _read(lambda: feature.holePositionDefinition)
+    position_type = _type(position)
+    if position_type:
+        count = None
+        if position_type == "SketchPointsHolePositionDefinition":
+            count = _read(lambda: position.sketchPoints.count)
+        elif position_type == "SketchPointHolePositionDefinition" and _type(_read(lambda: position.sketchPoint)) == "SketchPoint":
+            count = 1
+        result["position_definition"] = {"type": position_type, "sketch_point_count": count}
+    result.update(hole_kind=kind, tap_kind=tap_kind,
+                  diameter_parameter=_parameter(_read(lambda: feature.holeDiameter), "mm"),
+                  tip_angle=_parameter(_read(lambda: feature.tipAngle), "deg"),
+                  extent=_hole_extent(_read(lambda: feature.extentDefinition), design, document_id))
+    if kind == "counterbore":
+        result["counterbore"] = {"diameter": _parameter(_read(lambda: feature.counterboreDiameter), "mm"),
+                                 "depth": _parameter(_read(lambda: feature.counterboreDepth), "mm")}
+    elif kind == "countersink":
+        result["countersink"] = {"diameter": _parameter(_read(lambda: feature.countersinkDiameter), "mm"),
+                                 "angle": _parameter(_read(lambda: feature.countersinkAngle), "deg")}
+    if tap_kind in ("tapped", "taper_tapped"):
+        result["thread"] = _hole_thread(feature)
+
+
 def inspect_feature(doc, document_id, token):
     from adsk.fusion import FeatureHealthStates as Health
 
@@ -291,6 +362,8 @@ def inspect_feature(doc, document_id, token):
               "message": _text(_read(lambda: feature.errorOrWarningMessage)) if health in ("warning", "error") else None}
     if feature_type == EXTRUDE_TYPE:
         _inspect_extrusion(result, feature, design, document_id)
-    else:
+    elif feature_type == FILLET_TYPE:
         _inspect_fillet(result, feature, design, document_id, timeline_item)
+    else:
+        _inspect_hole(result, feature, design, document_id)
     return result

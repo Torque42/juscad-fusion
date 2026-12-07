@@ -223,14 +223,16 @@ async def respond(body: dict, request: Request):
                 output = reply(f'Checked {len(result["samples"])} positions; restored.')
         elif inputs[-2]["name"] == "list_timeline":
             args = json.loads(inputs[-2]["arguments"])
-            if prompt in ("what defines the Cut extrusion", "inspect the Edge Round fillet"):
+            if prompt in ("what defines the Cut extrusion", "inspect the Edge Round fillet", "where does Spot Drill stop"):
                 output = call("inspect_feature", feature_ref=result["entries"][0]["ref"])
             elif result["next_offset"] is None:
                 output = reply(f'{result["document_name"]}: {result["warnings"]} warnings and {result["errors"]} errors.')
             else:
                 output = call("list_timeline", **(args | {"offset": result["next_offset"]}))
         elif inputs[-2]["name"] == "inspect_feature":
-            if result["type"] == "FilletFeature":
+            if result["type"] == "HoleFeature":
+                output = reply(f"{result['name']} stops at {result['extent']['target']['name']}.")
+            elif result["type"] == "FilletFeature":
                 radius = result["edge_sets"]["items"][0]["radius"]["value"]
                 output = reply(f"{result['name']} uses a {radius:g} mm radius.")
             else:
@@ -374,7 +376,7 @@ async def respond(body: dict, request: Request):
     elif prompt == "check timeline issues":
         start = json.loads(inputs[-2]["content"])
         output = call("list_timeline", target_document_id=start["starting_document_id"], filter="issues", offset=0)
-    elif prompt in ("what defines the Cut extrusion", "inspect the Edge Round fillet"):
+    elif prompt in ("what defines the Cut extrusion", "inspect the Edge Round fillet", "where does Spot Drill stop"):
         start = json.loads(inputs[-2]["content"])
         output = call("list_timeline", target_document_id=start["starting_document_id"], filter="all", offset=0)
     elif prompt == "which sketches are underconstrained":
