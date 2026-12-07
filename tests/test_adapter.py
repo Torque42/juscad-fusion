@@ -236,6 +236,23 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await self.call(call_id, **fields, arguments=args), outcome)
             self.assertTrue(self.dispatched.empty())
 
+    async def test_component_link_update_accepts_preview_and_exact_update_id(self):
+        tool = "update_component_link"
+        fields = {"tool": tool, "target_document_id": "assembly"}
+        args = {"entity_token": "placed", "expected_update_id": None}
+        for invalid in ({}, args | {"expected_update_id": True}, args | {"expected_update_id": "unexpected"}):
+            self.assertEqual((await self.call("bad", **fields, arguments=invalid))["code"], "invalid_arguments")
+        self.assertEqual((await self.call("bad", tool=tool, arguments=args))["code"], "invalid_arguments")
+        for call_id, expected in (("preview", None), ("apply", "a" * 64)):
+            supplied = args | {"expected_update_id": expected}
+            receipt = await self.call(call_id, **fields, arguments=supplied)
+            self.assertEqual(receipt["type"], "tool_received")
+            self.assertEqual(await self.dispatched_call(tool, "assembly", supplied), call_id)
+            self.adapter.finished(call_id, {"result": {}})
+            outcome = await self.read()
+            self.assertEqual(await self.call(call_id, **fields, arguments=supplied), outcome)
+        self.assertTrue(self.dispatched.empty())
+
     async def test_parameter_decision_is_bound_to_the_original_run_and_replayed(self):
         fields = {"tool": "set_parameter", "arguments": {"name": "width", "expected_expression": "8 mm",
                                                          "expression": "4 mm"}, "target_document_id": "doc"}

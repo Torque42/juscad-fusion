@@ -19,6 +19,7 @@ from .files import catalogue, list_design_configurations
 from .configuration_switch import SWITCH_NOT_STARTED, switch_component_configuration
 from .component_insertion import NOT_STARTED as INSERT_NOT_STARTED, insert_linked_component
 from .component_links import list_component_links
+from .component_link_update import NOT_STARTED as LINK_UPDATE_NOT_STARTED, LinkUpdatePlans, update_component_link
 from .replacement import replace_component
 from .design_summary import design_summary
 from .bounding_boxes import get_bounding_boxes
@@ -48,12 +49,13 @@ from .transport import Adapter
 _instance = None
 EDIT_TOOLS = {"set_parameter", "set_joint_limits", "replace_component", "switch_component_configuration", "check_motion",
               "resolve_parameter_warning", "save_design", "open_saved_design", "set_component_suppression",
-              "insert_linked_component"}
+              "insert_linked_component", "update_component_link"}
 EDIT_NOT_STARTED = {
     "open_saved_design": OPEN_NOT_STARTED,
     "insert_linked_component": INSERT_NOT_STARTED,
     "replace_component": "Replacement did not start",
     "switch_component_configuration": SWITCH_NOT_STARTED,
+    "update_component_link": LINK_UPDATE_NOT_STARTED,
     "set_component_suppression": SUPPRESSION_NOT_STARTED,
     "set_joint_limits": "Joint limits were not edited",
     "check_motion": "Sweep did not start",
@@ -71,6 +73,10 @@ def backend_url():
     if not endpoint.hostname or not (endpoint.scheme == "wss" or (local and endpoint.scheme == "ws")):
         raise ValueError("Use wss:// for a remote backend or ws:// for localhost.")
     return url
+
+
+def is_edit_tool(tool, arguments):
+    return tool in EDIT_TOOLS and (tool != "update_component_link" or arguments["expected_update_id"] is not None)
 
 
 class DocumentChanged(adsk.core.DocumentEventHandler):
@@ -134,7 +140,7 @@ class Execute(adsk.core.CustomEventHandler):
         started = time.monotonic()
         trace_event("fusion.enter", target_document_id=target)
         try:
-            if tool in EDIT_TOOLS:
+            if is_edit_tool(tool, arguments):
                 value = owner.edit_tool(session[0], call, tool, target, arguments)
             elif tool == "select_entities":
                 doc = owner.target_document(target)
@@ -179,6 +185,7 @@ class FusionAdapter:
         self.open_documents = []
         self.unavailable_documents = []
         self.background_documents = {}
+        self.link_update_plans = LinkUpdatePlans()
         self.pending_edit = None
         self.edit_session = None
         self.client = None
@@ -306,6 +313,8 @@ class FusionAdapter:
             return insert_linked_component(self.app.data, doc, arguments)
         if tool == "switch_component_configuration":
             return switch_component_configuration(doc, arguments)
+        if tool == "update_component_link":
+            return update_component_link(self.app, doc, target, arguments, self.link_update_plans)
         if tool == "set_joint_limits":
             return set_joint_limits(doc, arguments)
         if tool == "check_motion":
@@ -316,6 +325,8 @@ class FusionAdapter:
         return result
 
     def read_tool(self, tool, target=None, arguments=None):
+        if tool == "update_component_link":
+            return update_component_link(self.app, self.target_document(target), target, arguments, self.link_update_plans)
         if tool in ("search_designs", "list_folder"):
             return catalogue(self.app.data, self.target_document(target) if target else None, tool, arguments)
         if tool == "list_design_configurations":
@@ -411,7 +422,7 @@ class FusionAdapter:
         # On Fusion 2706.1.17 for macOS this returns False even when notify runs.
         # The handler's completion is the authoritative result.
         payload = [call, tool, target, arguments or {}]
-        if tool in EDIT_TOOLS:
+        if is_edit_tool(tool, payload[3]):
             payload.append(self.client.session)
         self.app.fireCustomEvent(self.event_id, json.dumps(payload))
 

@@ -719,6 +719,41 @@ class RunTests(BackendServerCase):
             "SELECT result FROM tool_calls WHERE run_id=$1 AND name='list_design_configurations' AND arguments->>'offset'='1'", run)
         self.assertEqual(stored["result"]["configurations"], [{"name": "40 mm", "row_id": "row-b"}])
 
+    async def test_component_link_update_preview_then_confirm_across_turns(self):
+        ws, _, adapter = await self.connect_design()
+        update_id = "a" * 64
+        plan = {"status": "preview", "document_name": "Assembly", "source_name": "Block", "configuration": "Narrow",
+                "from_version": 1, "to_version": 2, "affected_placements": ["Block:1", "Block:2"],
+                "update_id": update_id}
+        ref = {"document_id": "a", "entity_token": "private-occurrence"}
+        conversation = None
+        for confirmed in (False, True):
+            prompt = "yes, update both copies" if confirmed else "update the selected link"
+            _, turn = await self.submit(adapter, prompt, conversation)
+            run, conversation = turn["run_id"], turn["conversation_id"]
+            selection = json.loads(await asyncio.wait_for(ws.recv(), 5))
+            self.assertEqual(selection["tool"], "get_selection")
+            await self.send(ws, "tool_result", run_id=run, tool_call_id=selection["tool_call_id"],
+                            result={"document_id": "a", "document_name": "Assembly", "total": 1, "omitted": 0,
+                                    "items": [{"label": "Block:1", "type": "Occurrence", "ref": ref}]})
+            command = json.loads(await asyncio.wait_for(ws.recv(), 5))
+            self.assertEqual((command["tool"], command["target_document_id"], command["arguments"]), (
+                "update_component_link", "a", {"entity_token": "private-occurrence",
+                                               "expected_update_id": update_id if confirmed else None}))
+            outcome = plan if not confirmed else plan | {
+                "status": "updated", "recompute_verified": True, "moved_placements": ["Block:2"], "omitted_moved_placements": 0,
+                "issues": [], "omitted_issues": 0,
+            }
+            await self.send(ws, "tool_result", run_id=run, tool_call_id=command["tool_call_id"], result=outcome)
+            trace = await self.state(run, "completed")
+            self.assertEqual(trace["answer"], "Updated to v2. Moved: Block:2" if confirmed else
+                             "Update together: Block:1, Block:2?")
+            self.assertEqual([call["name"] for call in trace["tool_calls"]], ["get_selection", "update_component_link"])
+            self.assertNotIn(update_id, json.dumps(trace))
+            self.assertNotIn("private-occurrence", json.dumps(trace))
+            self.assertEqual(await self.app.state.store.pool.fetchval(
+                "SELECT result FROM tool_calls WHERE tool_call_id=$1", command["tool_call_id"]), outcome)
+
     async def dispatch_configuration_switch(self):
         ws, identity, adapter = await self.connect_design()
         _, turn = await self.submit(adapter, "switch selected component to 40 mm")

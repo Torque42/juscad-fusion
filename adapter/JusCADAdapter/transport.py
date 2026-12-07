@@ -11,6 +11,7 @@ from pathlib import Path
 
 from .diagnostics import ADAPTER_BUILD, event
 from .component_insertion import valid_arguments as valid_insertion_arguments
+from .component_link_update import valid_arguments as valid_link_update_arguments
 from .component_links import valid_arguments as valid_link_arguments
 from .component_suppression import valid_arguments as valid_suppression_arguments
 from .assembly_checks import valid_checks
@@ -33,8 +34,8 @@ LOG = logging.getLogger(__name__)
 VERSION = 1
 CATALOGUE = ("search_designs", "list_folder")
 DESIGN_READS = {"get_design_summary": set(), "inspect_entity": {"entity_token"}}
-TOOLS = (*CATALOGUE, *DESIGN_READS, *BODY_TOPOLOGY_TOOLS, "list_component_links", "list_design_configurations", "open_saved_design", "replace_component", "switch_component_configuration", "insert_linked_component", "get_active_document_name", "list_open_documents", "get_selection", "measure_distance", "measure_angle", "get_bounding_boxes", "get_physical_properties", "list_parameters", "set_parameter", "list_joints", "list_timeline", "set_joint_limits", "check_motion", "check_target_interference", "check_assembly", "select_entities", "save_design", "set_component_suppression")
-TARGETED_TOOLS = {*BODY_TOPOLOGY_TOOLS, "list_component_links", "replace_component", "switch_component_configuration", "insert_linked_component", "measure_distance", "measure_angle", "get_bounding_boxes", "get_physical_properties", "list_parameters", "set_parameter", "list_joints", "list_timeline", "set_joint_limits", "check_motion", "check_target_interference", "check_assembly", "select_entities", "save_design", "set_component_suppression"}
+TOOLS = (*CATALOGUE, *DESIGN_READS, *BODY_TOPOLOGY_TOOLS, "list_component_links", "list_design_configurations", "open_saved_design", "replace_component", "switch_component_configuration", "insert_linked_component", "update_component_link", "get_active_document_name", "list_open_documents", "get_selection", "measure_distance", "measure_angle", "get_bounding_boxes", "get_physical_properties", "list_parameters", "set_parameter", "list_joints", "list_timeline", "set_joint_limits", "check_motion", "check_target_interference", "check_assembly", "select_entities", "save_design", "set_component_suppression")
+TARGETED_TOOLS = {*BODY_TOPOLOGY_TOOLS, "list_component_links", "replace_component", "switch_component_configuration", "insert_linked_component", "update_component_link", "measure_distance", "measure_angle", "get_bounding_boxes", "get_physical_properties", "list_parameters", "set_parameter", "list_joints", "list_timeline", "set_joint_limits", "check_motion", "check_target_interference", "check_assembly", "select_entities", "save_design", "set_component_suppression"}
 TOKEN_ARGUMENTS = {"replace_component": {"entity_token", "replacement_version_id"},
                    "open_saved_design": {"file_id"},
                    "switch_component_configuration": {"entity_token", "file_id", "version_id", "row_id"},
@@ -279,6 +280,8 @@ class Adapter:
             reject("invalid_arguments")
         elif tool == "insert_linked_component" and not valid_insertion_arguments(arguments):
             reject("invalid_arguments")
+        elif tool == "update_component_link" and not valid_link_update_arguments(arguments):
+            reject("invalid_arguments")
         elif tool in TOKEN_ARGUMENTS and not (
                 isinstance(arguments, dict) and set(arguments) == TOKEN_ARGUMENTS[tool]
                 and all(isinstance(token, str) and token.strip() for token in arguments.values())):
@@ -326,7 +329,7 @@ class Adapter:
                 isinstance(arguments, dict) and set(arguments) == {"name", "expected_expression", "expression"}
                 and all(isinstance(value, str) and value.strip() for value in arguments.values())):
             reject("invalid_arguments")
-        elif tool not in (*CATALOGUE, *DESIGN_READS, *BODY_TOPOLOGY_TOOLS, "list_component_links", "list_design_configurations", "insert_linked_component", "get_bounding_boxes", "get_physical_properties", "list_parameters", "set_parameter", "list_joints", "list_timeline", "set_joint_limits", "set_component_suppression", "check_motion", "check_target_interference", "check_assembly", "select_entities") and tool not in TOKEN_ARGUMENTS and arguments != {}:
+        elif tool not in (*CATALOGUE, *DESIGN_READS, *BODY_TOPOLOGY_TOOLS, "list_component_links", "list_design_configurations", "insert_linked_component", "update_component_link", "get_bounding_boxes", "get_physical_properties", "list_parameters", "set_parameter", "list_joints", "list_timeline", "set_joint_limits", "set_component_suppression", "check_motion", "check_target_interference", "check_assembly", "select_entities") and tool not in TOKEN_ARGUMENTS and arguments != {}:
             reject("invalid_arguments")
         elif tool in TARGETED_TOOLS and not (isinstance(target, str) and target.strip()):
             reject("invalid_arguments")

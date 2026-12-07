@@ -11,6 +11,7 @@ from pydantic import ValidationError
 from starlette.websockets import WebSocketDisconnect
 
 from .diagnostics import event, model_evidence
+from .component_link_update import valid_link_update, valid_update_id
 from .component_links import FILTERS as LINK_FILTERS, valid_link_page
 from .component_suppression import valid_suppression
 from .assembly_checks import CHECKS, valid_assembly_result
@@ -44,6 +45,7 @@ EDIT_NOT_STARTED = {
     "insert_linked_component": "Component insertion did not start:",
     "replace_component": "Replacement did not start:",
     "switch_component_configuration": "Configuration switch did not start:",
+    "update_component_link": "Component link update did not start:",
     "set_component_suppression": "Component suppression did not start:",
     "set_joint_limits": "Joint limits were not edited:",
     "check_motion": "Sweep did not start:",
@@ -76,6 +78,13 @@ TOOL_DESCRIPTIONS = {
                                       "source and read list_design_configurations this turn. Use its exact occurrence_ref and "
                                       "the chosen row's file_id, version_id and row_id as configuration_ref. If discovery "
                                       "shows a newer source version, ask the engineer to update the link in Fusion first.",
+    "update_component_link": "Update a top-level external link to the latest saved version in the active assembly. "
+                             "Use an exact current-turn occurrence_ref. First pass expected_update_id=null to preview "
+                             "the source versions and all affected placements. Apply with the returned update_id only "
+                             "on explicit request. If the request names one placement and the preview lists more, "
+                             "name the affected copies and obtain confirmation before applying. The update preserves "
+                             "configuration row identity, can move placements through joint solving, and leaves "
+                             "saving to the engineer. Report movement and new Fusion diagnostics.",
     "set_component_suppression": "Suppress or restore one exact independent top-level occurrence in an open parametric "
                                  "design on explicit request. Use the current-turn occurrence ref to suppress, or the "
                                  "suppression ref from the open design summary to restore. A ref returned by this edit "
@@ -208,6 +217,7 @@ FILE_REF_SCHEMA = {"type": "object", "properties": FILE_REF_PROPERTIES,
                    "required": list(FILE_REF_PROPERTIES), "additionalProperties": False}
 REF_KEYS = {"inspect_entity": ("ref",), "measure_distance": ("first", "second"), "measure_angle": ("first", "second"),
             "switch_component_configuration": ("occurrence_ref",),
+            "update_component_link": ("occurrence_ref",),
             **dict.fromkeys(BODY_TOPOLOGY_PAGES, ("body_ref",))}
 CONFIGURATION_REF_PROPERTIES = {key: {"type": "string", "minLength": 1} for key in ("file_id", "version_id", "row_id")}
 CONFIGURATION_REF_SCHEMA = {"type": "object", "properties": CONFIGURATION_REF_PROPERTIES,
@@ -259,6 +269,8 @@ PARAMETERS = {
                            "offset": {"type": "integer", "minimum": 0, "maximum": MAX_BOX_OFFSET}},
     **{tool: {key: REF_SCHEMA for key in keys} for tool, keys in REF_KEYS.items()},
     "switch_component_configuration": {"occurrence_ref": REF_SCHEMA, "configuration_ref": CONFIGURATION_REF_SCHEMA},
+    "update_component_link": {"occurrence_ref": REF_SCHEMA,
+                              "expected_update_id": {"type": ["string", "null"], "pattern": "^[0-9a-f]{64}$"}},
     **{tool: {"body_ref": REF_SCHEMA, "offset": {"type": "integer", "minimum": 0, "maximum": MAX_BOX_OFFSET}}
        for tool in BODY_TOPOLOGY_PAGES},
     "inspect_entity": {"ref": {"anyOf": [REF_SCHEMA, FILE_REF_SCHEMA]}},
@@ -312,6 +324,8 @@ def valid_result(tool, result, target=None, args=None, *, file_id=None):
             return False
     if tool == "list_component_links":
         return valid_link_page(result, args)
+    if tool == "update_component_link":
+        return valid_link_update(result, args["expected_update_id"])
     if tool in (*CATALOGUE, "replace_component", "insert_linked_component"):
         try:
             if not fits_result_budget(result):
@@ -522,6 +536,8 @@ def validate_call(name, args, documents, refs, parameters, joints=None, versions
         seen = (configuration_rows or {}).get(configuration["file_id"])
         if seen is None or seen[0] != configuration["version_id"] or configuration["row_id"] not in seen[1]:
             reject("Use an exact row returned by configuration discovery this turn.")
+    if name == "update_component_link" and not valid_update_id(args["expected_update_id"]):
+        reject("Use null to preview or use the exact update ID returned by the preview.")
     if name == "set_parameter":
         if not all(isinstance(v, str) and v.strip() for v in args.values()):
             reject("The parameter name and both expressions must be nonempty strings.")
@@ -651,6 +667,10 @@ async def execute(store, session, run, name, args, target_name=None, assistant_t
     elif name == "switch_component_configuration":
         target = args["occurrence_ref"]["document_id"]
         arguments = {"entity_token": args["occurrence_ref"]["entity_token"], **args["configuration_ref"]}
+    elif name == "update_component_link":
+        target = args["occurrence_ref"]["document_id"]
+        arguments = {"entity_token": args["occurrence_ref"]["entity_token"],
+                     "expected_update_id": args["expected_update_id"]}
     elif name == "get_bounding_boxes":
         target = args["target_document_id"]
         references = args["refs"]
@@ -794,6 +814,24 @@ async def execute(store, session, run, name, args, target_name=None, assistant_t
                             f"Fusion could not verify restoration after the motion sweep in {target_name}. "
                             "Inspect the assembly position before retrying.")
                         return None
+                    if name == "update_component_link" and result["status"] == "inspection_required":
+                        moved = result["moved_placements"]
+                        move_count = len(moved) + result["omitted_moved_placements"]
+                        issue_count = len(result["issues"]) + result["omitted_issues"]
+                        details = []
+                        if not result["recompute_verified"]:
+                            details.append("Fusion did not confirm the recompute.")
+                        if move_count:
+                            details.append(f"Placements that moved ({move_count}): " +
+                                           (", ".join(moved[:3]) if moved else "see tool details") + ".")
+                        if issue_count:
+                            details.append(f"New diagnostics: {issue_count}.")
+                        details.extend(f'{issue["feature"]} ({issue["severity"]}): {issue["message"]}'
+                                       for issue in result["issues"][:2])
+                        await store.finish_edit(run, call, result, None,
+                            f'Fusion applied the link update in “{result["document_name"]}”, but the assembly needs '
+                            'inspection before continuing or saving. ' + " ".join(details), uncertain=True)
+                        return None
                     if name == "set_parameter" and result["status"] == "warning_pending":
                         warning = {**result, "document_name": target_name}
                         blocked = result.get("reason") in ("fusion_command_active", "fusion_event_unavailable",
@@ -877,15 +915,20 @@ async def execute(store, session, run, name, args, target_name=None, assistant_t
                     and message.get("code") == "suppression_rolled_back"):
                 await store.call_state(call, "failed", error=error)
                 raise ToolError(error, "restored")
-            if name in ("replace_component", "set_component_suppression", "switch_component_configuration", "insert_linked_component"):
+            if name in ("replace_component", "set_component_suppression", "switch_component_configuration",
+                        "insert_linked_component", "update_component_link"):
                 if ((kind == "tool_result" and (error.startswith(EDIT_NOT_STARTED[name]) or error == "fusion_event_unavailable"))
                         or (kind == "error" and error in ("unknown_tool", "invalid_arguments"))):
                     await store.call_state(call, "failed", error=error)
                     raise ToolError(error, "not_started")
+                if name == "update_component_link" and args["expected_update_id"] is None:
+                    await store.call_state(call, "failed", error=error)
+                    raise ToolError(error, "read_failed")
                 operation = {"replace_component": "replacement",
                              "insert_linked_component": "component insertion",
                              "set_component_suppression": "component suppression edit",
-                             "switch_component_configuration": "configuration switch"}[name]
+                             "switch_component_configuration": "configuration switch",
+                             "update_component_link": "component link update"}[name]
                 await store.finish_edit(run, call, {"status": "inspection_required", "reason": error}, None,
                     f"Fusion could not verify the {operation} in {target_name} ({error}). Inspect the assembly before retrying.",
                     uncertain=True)
@@ -1060,7 +1103,8 @@ async def run_agent(store, client, model, session, run, prompt, starting_documen
                         and isinstance(source_name, str) and source_name.strip()):
                     known_files[file_id] = source_name
             if (proposed.name in ("replace_component", "set_component_suppression", "insert_linked_component")
-                    or proposed.name == "switch_component_configuration" and result["status"] == "switched"):
+                    or proposed.name == "switch_component_configuration" and result["status"] == "switched"
+                    or proposed.name == "update_component_link" and result["status"] == "updated"):
                 known_refs.clear()
                 known_file_refs.clear()
                 known_joints.clear()

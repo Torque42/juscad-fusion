@@ -5,7 +5,7 @@ type EditWarning = {
   document_name: string; before: Reading; current: Reading; issues: {feature: string; message: string}[];
   reason?: string; command_id?: string;
 };
-type ToolCall = {tool_call_id: string; name: string; status: string; arguments: {name?: string};
+type ToolCall = {tool_call_id: string; name: string; status: string; arguments: {name?: string; apply?: boolean};
   result: unknown; error: string | null; warning?: EditWarning | null; decision?: string | null};
 export type Turn = {
   run_id: string; conversation_id: string; adapter_session_id: string; prompt: string;
@@ -71,7 +71,8 @@ export function renderTurn(turn: Turn, previous?: HTMLElement): HTMLElement {
     detail.open = previous?.querySelector("details")?.open ?? false;
     detail.append(node("summary", "", turn.tool_calls.length === 1 ? "1 tool call" : turn.tool_calls.length + " tool calls"));
     for (const tool of turn.tool_calls) {
-      const showResult = tool.result !== null && (!tool.error || tool.name === "select_entities");
+      const showResult = tool.result !== null &&
+        (!tool.error || ["select_entities", "update_component_link"].includes(tool.name));
       const data = [tool.error, showResult ? JSON.stringify(tool.result, null, 2) : null].filter(Boolean).join("\n");
       detail.append(node("pre", "", tool.name + " · " + tool.status + (data ? "\n" + data : "")));
     }
@@ -90,9 +91,11 @@ export function renderTurn(turn: Turn, previous?: HTMLElement): HTMLElement {
     article.append(answer);
   }
   if (turn.status !== "completed" && !(pending && turn.status === "running")) {
-    const tool = turn.tool_calls.at(-1)?.name ?? "";
+    const lastCall = turn.tool_calls.at(-1);
+    const tool = lastCall?.name ?? "";
+    const updatingLink = tool === "update_component_link" && lastCall?.arguments.apply;
     const fusionPhase = tool === "open_saved_design" ? "Opening in Fusion…" :
-      (["set_parameter", "set_joint_limits", "replace_component", "insert_linked_component", "switch_component_configuration", "set_component_suppression", "check_motion", "save_design"].includes(tool)
+      (updatingLink || ["set_parameter", "set_joint_limits", "replace_component", "insert_linked_component", "switch_component_configuration", "set_component_suppression", "check_motion", "save_design"].includes(tool)
         ? "Updating Fusion…" : "Reading from Fusion…");
     const phase = turn.status === "running" && turn.tool_calls.some(c => ["dispatched","received"].includes(c.status))
       ? fusionPhase : phases[turn.status] ?? turn.status;

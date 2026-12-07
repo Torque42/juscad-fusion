@@ -162,6 +162,23 @@ class FusionInventoryTests(unittest.TestCase):
                 mutate.assert_called_once_with(*args)
                 self.adapter.client.finished.assert_called_with("ready", {"result": {}})
 
+    def test_link_preview_is_read_only_while_active_command_blocks_apply(self):
+        _, _, target, _ = self.save_fixture()
+        self.app.userInterface.activeCommand = "Extrude"
+        args = {"entity_token": "placement", "expected_update_id": None}
+        with patch.object(self.module, "update_component_link", return_value={"status": "preview"}) as update:
+            self.adapter.wake("preview", "update_component_link", target, args)
+            _, payload = self.app.fireCustomEvent.call_args.args
+            self.assertEqual(len(json.loads(payload)), 4)
+            self.handler.notify(SimpleNamespace(additionalInfo=payload))
+            self.adapter.client.finished.assert_called_with("preview", {"result": {"status": "preview"}})
+            self.adapter.wake("apply", "update_component_link", target, args | {"expected_update_id": "a" * 64})
+            _, payload = self.app.fireCustomEvent.call_args.args
+            self.assertEqual(len(json.loads(payload)), 5)
+            self.handler.notify(SimpleNamespace(additionalInfo=payload))
+            self.assertEqual(self.adapter.client.finished.call_args.args[1]["code"], "fusion_command_active")
+            update.assert_called_once()
+
     def test_active_command_does_not_block_active_document_read(self):
         self.app.activeDocument = DesignDocument("Target")
         self.app.userInterface = SimpleNamespace(activeCommand="Extrude")
