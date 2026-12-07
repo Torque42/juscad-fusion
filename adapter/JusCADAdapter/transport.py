@@ -61,7 +61,10 @@ def valid_sketch_arguments(tool, arguments):
     keys = {"filter", "offset"}
     if tool == "list_sketch_entities":
         keys.add("entity_token")
-    if not isinstance(arguments, dict) or set(arguments) != keys:
+    if not isinstance(arguments, dict):
+        return False
+    allowed = (keys, keys | {"include_relationships"}) if tool == "list_sketch_entities" else (keys,)
+    if set(arguments) not in allowed or type(arguments.get("include_relationships", False)) is not bool:
         return False
     return (("entity_token" not in keys or isinstance(arguments["entity_token"], str) and arguments["entity_token"].strip())
             and arguments["filter"] in SKETCH_FILTERS

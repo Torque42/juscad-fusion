@@ -145,8 +145,10 @@ TOOL_DESCRIPTIONS = {
                             "Rows identify geometry in sketch-local millimeters and exclude the implicit origin. "
                             "Curves and their points can have different statuses. These are native flags, "
                             "with unverified status for a deferred or otherwise unverified sketch. "
+                            "Set include_relationships=true to read attached constraints and dimensions on each returned entity "
+                            "and on a curve's start, end and center points where available. "
                             "Text boundaries may appear as construction curves. Start at offset 0 and follow next_offset "
-                            "for the same sketch and filter. Restart if the sketch changes.",
+                            "with the same sketch, filter and option. Restart if the sketch changes.",
     "list_component_links": "Report externally linked occurrences in an open design, including nested placements. "
                             "Use filter=null (or 'attention') to show newer source versions, unverified source versions, "
                             "or links Fusion flags as out of date. Use 'all' for the full inventory. Compare linked and latest "
@@ -319,7 +321,8 @@ PARAMETERS = {
                            "offset": {"type": "integer", "minimum": 0, "maximum": MAX_BOX_OFFSET}},
     **{tool: {key: REF_SCHEMA for key in keys} for tool, keys in REF_KEYS.items()},
     "list_sketch_entities": {"sketch_ref": REF_SCHEMA, "filter": {"type": "string", "enum": list(SKETCH_FILTERS)},
-                             "offset": {"type": "integer", "minimum": 0, "maximum": MAX_BOX_OFFSET}},
+                             "offset": {"type": "integer", "minimum": 0, "maximum": MAX_BOX_OFFSET},
+                             "include_relationships": {"type": "boolean"}},
     "switch_component_configuration": {"occurrence_ref": REF_SCHEMA, "configuration_ref": CONFIGURATION_REF_SCHEMA},
     "update_component_link": {"occurrence_ref": REF_SCHEMA,
                               "expected_update_id": {"type": ["string", "null"], "pattern": "^[0-9a-f]{64}$"}},
@@ -541,6 +544,8 @@ def validate_call(name, args, documents, refs, parameters, joints=None, versions
         argument_shapes += (set(keys) - {"positions"}, set(keys) - set(RANGE_FIELDS))
     if name == "select_entities":
         argument_shapes += (set(keys) - {"append"},)
+    if name == "list_sketch_entities":
+        argument_shapes += (set(keys) - {"include_relationships"},)
     if not isinstance(args, dict) or set(args) not in argument_shapes:
         reject(f"{name} requires exactly these arguments: {', '.join(keys) or '(none)'}.")
     if name in ("list_design_configurations", "open_saved_design"):
@@ -588,6 +593,8 @@ def validate_call(name, args, documents, refs, parameters, joints=None, versions
             reject("Use sketch filter all or underconstrained.")
         if type(args["offset"]) is not int or not 0 <= args["offset"] <= MAX_BOX_OFFSET:
             reject("Use a nonnegative page offset within the supported range.")
+        if type(args.get("include_relationships", False)) is not bool:
+            reject("include_relationships must be true or false.")
     if name == "list_component_links":
         if args["filter"] not in (*LINK_FILTERS, None):
             reject("Use link filter attention or all, or null for attention.")
@@ -789,6 +796,8 @@ async def execute(store, session, run, name, args, target_name=None, assistant_t
     elif name == "list_sketch_entities":
         target = args["sketch_ref"]["document_id"]
         arguments = {"entity_token": args["sketch_ref"]["entity_token"], "filter": args["filter"], "offset": args["offset"]}
+        if args.get("include_relationships", False):
+            arguments["include_relationships"] = True
     elif name in ("check_target_interference", "select_entities"):
         key = "refs" if name == "select_entities" else "targets"
         target = args["target_document_id"]

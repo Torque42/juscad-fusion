@@ -1,7 +1,7 @@
 """Validate the read-only Fusion sketch inventory and its continuation."""
 
 from collections import Counter
-from typing import Annotated, Literal
+from typing import Annotated, Generic, Literal, TypeVar
 
 from pydantic import Field, FiniteFloat, model_validator
 
@@ -86,12 +86,73 @@ def valid_sketch_page(result, target, args):
 SketchPointMM = Annotated[list[FiniteFloat], Field(min_length=3, max_length=3)]
 EntityStatus = Literal["fully_constrained", "underconstrained", "unverified"]
 EntityKind = Literal["curve", "point"]
+Relationship = TypeVar("Relationship")
 
 
 class SketchEntityCounts(ToolResultField):
     fully_constrained: int = Field(ge=0)
     underconstrained: int = Field(ge=0)
     unverified: int = Field(ge=0)
+
+
+class SketchDimensionAttachment(ToolResultField):
+    type: str = Field(min_length=1)
+    driving: bool | None
+    value: FiniteFloat | None
+    unit: Literal["mm", "deg"] | None
+    parameter_name: str | None = Field(max_length=160)
+    expression: str | None = Field(max_length=160)
+    metadata_omitted: bool
+
+    @model_validator(mode="after")
+    def check_units(self):
+        if (self.value is not None and self.unit is None
+                or self.unit == "deg" and self.type != "SketchAngularDimension"
+                or self.unit == "mm" and self.type == "SketchAngularDimension"):
+            raise ValueError("Invalid sketch dimension unit")
+        return self
+
+
+class SketchAttachmentList(ToolResultField, Generic[Relationship]):
+    total: int | None = Field(ge=0)
+    items: list[Relationship] = Field(max_length=32)
+
+    @model_validator(mode="after")
+    def check_count(self):
+        if len(self.items) > (self.total or 0):
+            raise ValueError("Attachment list exceeds its native count")
+        return self
+
+
+class SketchAttachments(ToolResultField):
+    constraints: SketchAttachmentList[Annotated[str, Field(min_length=1)]]
+    dimensions: SketchAttachmentList[SketchDimensionAttachment]
+
+
+class SketchPointAttachments(SketchAttachments):
+    shared: bool | None
+
+
+class SketchCurvePointAttachments(SketchPointAttachments):
+    role: Literal["start", "end", "center"]
+    point_index: int | None = Field(ge=0, le=MAX_OFFSET)
+    implicit_origin: bool | None
+
+    @model_validator(mode="after")
+    def check_origin(self):
+        if self.implicit_origin is True and self.point_index is not None:
+            raise ValueError("The implicit origin does not have a returned point row")
+        return self
+
+
+class SketchCurveAttachments(SketchAttachments):
+    points: list[SketchCurvePointAttachments] = Field(max_length=3)
+
+    @model_validator(mode="after")
+    def check_point_roles(self):
+        if len({point.role for point in self.points}) != len(self.points):
+            raise ValueError("Each curve point role can occur only once")
+        return self
 
 
 class SketchEntityEntry(ToolResultField):
@@ -106,6 +167,7 @@ class SketchEntityEntry(ToolResultField):
 class SketchPointEntry(SketchEntityEntry):
     kind: Literal["point"]
     position_mm: SketchPointMM | None
+    relationships: SketchPointAttachments | None = None
 
 
 class SketchCurveEntry(SketchEntityEntry):
@@ -115,6 +177,7 @@ class SketchCurveEntry(SketchEntityEntry):
     end_mm: SketchPointMM | None
     center_mm: SketchPointMM | None
     radius_mm: FiniteFloat | None = Field(gt=0)
+    relationships: SketchCurveAttachments | None = None
 
     @model_validator(mode="after")
     def check_circular_geometry(self):
@@ -138,7 +201,7 @@ class SketchEntityPage(ToolResultField):
     entries: list[Annotated[SketchPointEntry | SketchCurveEntry, Field(discriminator="kind")]] = Field(max_length=100)
     next_offset: int | None = Field(gt=0, le=MAX_OFFSET)
 
-    def matches(self, target, view, offset):
+    def matches(self, target, view, offset, include_relationships):
         counts = self.counts.model_dump()
         if self.document_id != target or self.filter != view or self.total != sum(counts.values()):
             return False
@@ -155,6 +218,10 @@ class SketchEntityPage(ToolResultField):
             return False
         if self.next_offset != (end if end < matched else None):
             return False
+        if include_relationships and any(row.relationships is None for row in self.entries):
+            return False
+        if not include_relationships and any("relationships" in row.model_fields_set for row in self.entries):
+            return False
         order = [(row.kind, row.index) for row in self.entries]
         unavailable = set(self.unavailable_collections)
         if (len(unavailable) != len(self.unavailable_collections) or order != sorted(set(order))
@@ -168,6 +235,7 @@ class SketchEntityPage(ToolResultField):
 def valid_sketch_entity_page(result, target, args):
     try:
         return (fits_result_budget(result)
-                and SketchEntityPage.model_validate(result).matches(target, args["filter"], args["offset"]))
+                and SketchEntityPage.model_validate(result).matches(target, args["filter"], args["offset"],
+                                                                 args.get("include_relationships", False)))
     except (ValueError, TypeError, KeyError):
         return False

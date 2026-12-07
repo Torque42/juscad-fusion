@@ -12,12 +12,13 @@ def json_size(value):
 
 
 class ResultBudget:
-    def __init__(self, result):
+    def __init__(self, result, *, max_bytes=MAX_BYTES):
         self.result = result
+        self.max_bytes = max_bytes
         self.size = json_size(result)
         self.reported_truncation = False
-        if self.size > MAX_BYTES:
-            event("result.metadata_over_budget", required_bytes=self.size, limit_bytes=MAX_BYTES)
+        if self.size > self.max_bytes:
+            event("result.metadata_over_budget", required_bytes=self.size, limit_bytes=self.max_bytes)
             raise ValueError("Required metadata exceeds the tool result budget")
 
     def append(self, items, item, counter=None, *, counters=None):
@@ -27,10 +28,10 @@ class ResultBudget:
         if counter is not None:
             old = counters[counter]
             delta += len(str(old - 1)) - len(str(old))
-        if self.size + delta > MAX_BYTES:
+        if self.size + delta > self.max_bytes:
             if not self.reported_truncation:
                 event("result.truncated", omission_counter=counter, used_bytes=self.size,
-                      next_item_bytes=delta, limit_bytes=MAX_BYTES)
+                      next_item_bytes=delta, limit_bytes=self.max_bytes)
                 self.reported_truncation = True
             return False
         items.append(item)

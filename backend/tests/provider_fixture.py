@@ -33,6 +33,8 @@ async def respond(body: dict, request: Request):
     }
     assignment = next(tool["parameters"] for tool in body["tools"] if tool["name"] == "set_body_material")
     assert set(assignment["required"]) == {"body_ref", "material_ref", "expected_change_id"}
+    sketch = next(tool["parameters"] for tool in body["tools"] if tool["name"] == "list_sketch_entities")
+    assert sketch["properties"]["include_relationships"] == {"type": "boolean"}
     inputs = body["input"]
     prompt = next(item["content"] for item in reversed(inputs) if item.get("role") == "user")
     last = inputs[-1]
@@ -227,8 +229,9 @@ async def respond(body: dict, request: Request):
                 output = call("list_timeline", **(args | {"offset": result["next_offset"]}))
         elif inputs[-2]["name"] == "list_sketches":
             args = json.loads(inputs[-2]["arguments"])
-            if prompt == "what is underconstrained in sketch Layout":
-                output = call("list_sketch_entities", sketch_ref=result["entries"][0]["ref"], filter="underconstrained", offset=0)
+            if prompt == "what constrains sketch Layout":
+                output = call("list_sketch_entities", sketch_ref=result["entries"][0]["ref"], filter="all",
+                              offset=0, include_relationships=True)
             elif result["next_offset"] is None:
                 output = reply(f'{result["document_name"]}: {result["counts"]["underconstrained"]} underconstrained sketches.')
             else:
@@ -364,7 +367,7 @@ async def respond(body: dict, request: Request):
     elif prompt == "which sketches are underconstrained":
         start = json.loads(inputs[-2]["content"])
         output = call("list_sketches", target_document_id=start["starting_document_id"], filter="underconstrained", offset=0)
-    elif prompt == "what is underconstrained in sketch Layout":
+    elif prompt == "what constrains sketch Layout":
         start = json.loads(inputs[-2]["content"])
         output = call("list_sketches", target_document_id=start["starting_document_id"], filter="all", offset=0)
     elif prompt == "which links have newer versions":

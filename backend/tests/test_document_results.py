@@ -32,7 +32,8 @@ class DocumentResultTests(unittest.TestCase):
         ref = {"document_id": "a", "entity_token": "layout"}
         args = {"sketch_ref": ref, "filter": "underconstrained", "offset": 0}
         self.assertEqual(validate_call(tool, args, {"a": "Housing"}, {("a", "layout")}, {}), "a")
-        for changed in (args | {"filter": None}, args | {"offset": True}, args | {"sketch_ref": ref | {"document_id": "b"}}):
+        for changed in (args | {"filter": None}, args | {"offset": True}, args | {"include_relationships": 1},
+                        args | {"sketch_ref": ref | {"document_id": "b"}}):
             with self.assertRaises(ToolError):
                 validate_call(tool, changed, {"a": "Housing"}, {("a", "layout")}, {})
 
@@ -48,6 +49,16 @@ class DocumentResultTests(unittest.TestCase):
         for change in ({"document_id": "b"}, {"compute_deferred": True}, {"unavailable_collections": ["point"]},
                        {"entries": [row | {"position_mm": [0, 1]}]}, {"entries": [row], "next_offset": 1}):
             self.assertFalse(valid_result(tool, page | change, "a", args), change)
+        detail_args = args | {"include_relationships": True}
+        attachments = {"constraints": {"total": 1, "items": ["CoincidentConstraint"]},
+                       "dimensions": {"total": 0, "items": []}, "shared": True}
+        detail = page | {"entries": [row | {"relationships": attachments}]}
+        self.assertTrue(valid_result(tool, detail, "a", detail_args))
+        self.assertFalse(valid_result(tool, detail, "a", args))
+        self.assertFalse(valid_result(tool, page | {"entries": [row | {"relationships": None}]}, "a", args))
+        self.assertFalse(valid_result(tool, page, "a", detail_args))
+        invalid = attachments | {"constraints": {"total": 0, "items": ["CoincidentConstraint"]}}
+        self.assertFalse(valid_result(tool, page | {"entries": [row | {"relationships": invalid}]}, "a", detail_args))
 
     def test_open_saved_design_requires_current_discovery_and_matching_result_identity(self):
         tool = "open_saved_design"

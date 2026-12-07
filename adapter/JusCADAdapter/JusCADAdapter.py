@@ -399,7 +399,8 @@ class FusionAdapter:
             return list_body_holes(self.target_document(target), target, arguments["entity_token"], arguments["offset"])
         if tool == "list_sketch_entities":
             return list_sketch_entities(self.target_document(target), target, arguments["entity_token"],
-                                        arguments["filter"], arguments["offset"])
+                                        arguments["filter"], arguments["offset"],
+                                        include_relationships=arguments.get("include_relationships", False))
         if tool in ("measure_distance", "measure_angle", "list_parameters", "list_joints", "list_timeline", "list_sketches",
                     "list_component_links", "check_assembly", "check_target_interference"):
             doc = self.target_document(target)

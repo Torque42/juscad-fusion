@@ -20,6 +20,10 @@ class Collection:
         return value
 
 
+class NativePoint(Object):
+    __eq__ = object.__eq__
+
+
 def sketch(name, *, curves=0, texts=0, points=None, deferred=False, constrained=False, health=0, message=None):
     origin = object()
     return Object(name=name, sketchCurves=Object(count=curves), sketchTexts=Object(count=texts),
@@ -99,8 +103,8 @@ class SketchInventoryTests(unittest.TestCase):
     def entity_design(self, *, deferred=False, extra_points=0):
         s = sketch("Layout", deferred=deferred)
         flags = dict(isFixed=False, isLinked=False, isReference=False, isFullyConstrained=False)
-        start = Object(objectType="adsk::fusion::SketchPoint", geometry=Object(x=1, y=2, z=0), **flags)
-        end = Object(objectType="adsk::fusion::SketchPoint", geometry=Object(x=3, y=2, z=0), **flags)
+        start = NativePoint(objectType="adsk::fusion::SketchPoint", geometry=Object(x=1, y=2, z=0), **flags)
+        end = NativePoint(objectType="adsk::fusion::SketchPoint", geometry=Object(x=3, y=2, z=0), **flags)
         line = Object(objectType="adsk::fusion::SketchLine", startSketchPoint=start, endSketchPoint=end,
                       isConstruction=True, **(flags | {"isFixed": True, "isFullyConstrained": True}))
         s.sketchCurves = Collection(line)
@@ -154,3 +158,55 @@ class SketchInventoryTests(unittest.TestCase):
         entries = first["entries"] + second["entries"]
         self.assertEqual([(r["kind"], r["index"]) for r in entries],
                          [("curve", 0)] + [("point", i) for i in range(1, 103)])
+
+    def test_relationships_distinguish_curve_point_and_reference_dimensions(self):
+        doc, sketch_item = self.entity_design()
+        line = sketch_item.sketchCurves.item(0)
+        start = line.startSketchPoint
+        lookalike = NativePoint(**vars(start))
+        lookalike.connectedEntities = None
+        sketch_item.sketchPoints = Collection(sketch_item.originPoint, lookalike, start, line.endSketchPoint)
+        line.geometricConstraints = Collection(Object(objectType="adsk::fusion::HorizontalConstraint"))
+        line.sketchDimensions = Collection()
+        start.connectedEntities = Collection(line, Object())
+        start.sketchDimensions = Collection(
+            Object(objectType="adsk::fusion::SketchLinearDimension", isDriving=True, value=2,
+                   parameter=Object(name="d1", expression="width")),
+            Object(objectType="adsk::fusion::SketchAngularDimension", isDriving=False, value=1.5707963267948966,
+                   parameter=None))
+        plain = list_sketch_entities(doc, "a", "layout", "all", 0)
+        self.assertNotIn("relationships", plain["entries"][0])
+        page = list_sketch_entities(doc, "a", "layout", "all", 0, include_relationships=True)
+        curve, separate, point, _ = page["entries"]
+        attachments = curve["relationships"]
+        self.assertEqual(attachments["constraints"], {"total": 1, "items": ["HorizontalConstraint"]})
+        self.assertEqual(attachments["dimensions"], {"total": 0, "items": []})
+        endpoint = attachments["points"][0]
+        self.assertEqual((endpoint["role"], endpoint["point_index"], endpoint["shared"]), ("start", point["index"], True))
+        self.assertNotEqual(endpoint["point_index"], separate["index"])
+        self.assertIsNone(separate["relationships"]["shared"])
+        self.assertEqual(endpoint["dimensions"], point["relationships"]["dimensions"])
+        self.assertEqual([(entry["driving"], entry["value"], entry["unit"], entry["parameter_name"])
+                          for entry in endpoint["dimensions"]["items"]], [(True, 20, "mm", "d1"), (False, 90, "deg", None)])
+
+    def test_relationship_lists_are_bounded_with_native_totals_preserved(self):
+        doc, sketch_item = self.entity_design(extra_points=120)
+        start = sketch_item.sketchCurves.item(0).startSketchPoint
+        start.sketchDimensions = Collection(*(Object(objectType="adsk::fusion::SketchLinearDimension", isDriving=True,
+            value=2, parameter=Object(name=f"d{i}", expression="齒" * (160 if i else 161))) for i in range(40)))
+        first = list_sketch_entities(doc, "a", "layout", "all", 0, include_relationships=True)
+        second = list_sketch_entities(doc, "a", "layout", "all", first["next_offset"], include_relationships=True)
+        self.assertTrue(second["entries"])
+        self.assertLessEqual(json_size(first), MAX_BYTES)
+        dims = first["entries"][0]["relationships"]["points"][0]["dimensions"]
+        self.assertEqual(dims["total"], 40)
+        self.assertLess(len(dims["items"]), 40)
+        self.assertTrue(dims["items"][0]["metadata_omitted"])
+        self.assertIsNone(dims["items"][0]["expression"])
+
+    def test_point_only_pages_skip_the_curve_point_identity_index(self):
+        doc, _ = self.entity_design(extra_points=120)
+        with patch("adapter.JusCADAdapter.sketches._point_key", side_effect=AssertionError("unused point index")):
+            page = list_sketch_entities(doc, "a", "layout", "all", 101, include_relationships=True)
+        self.assertEqual(len(page["entries"]), 22)
+        self.assertTrue(all(row["kind"] == "point" and "relationships" in row for row in page["entries"]))
