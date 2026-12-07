@@ -9,6 +9,7 @@ from .result_budget import ResultBudget, json_size
 EXTRUDE_TYPE = "adsk::fusion::ExtrudeFeature"
 REVOLVE_TYPE = "adsk::fusion::RevolveFeature"
 SWEEP_TYPE = "adsk::fusion::SweepFeature"
+LOFT_TYPE = "adsk::fusion::LoftFeature"
 FILLET_TYPE = "adsk::fusion::FilletFeature"
 HOLE_TYPE = "adsk::fusion::HoleFeature"
 CHAMFER_TYPE = "adsk::fusion::ChamferFeature"
@@ -18,7 +19,7 @@ RECTANGULAR_PATTERN_TYPE = "adsk::fusion::RectangularPatternFeature"
 CIRCULAR_PATTERN_TYPE = "adsk::fusion::CircularPatternFeature"
 PATTERN_TYPES = (RECTANGULAR_PATTERN_TYPE, CIRCULAR_PATTERN_TYPE)
 SUPPORTED_FEATURE_TYPES = (EXTRUDE_TYPE, FILLET_TYPE, HOLE_TYPE, CHAMFER_TYPE, SHELL_TYPE, *PATTERN_TYPES,
-                           REVOLVE_TYPE, MIRROR_TYPE, SWEEP_TYPE)
+                           REVOLVE_TYPE, MIRROR_TYPE, SWEEP_TYPE, LOFT_TYPE)
 MAX_REF_BYTES = 3072
 MAX_TEXT = 256
 MAX_PARAMETER_TEXT = 160
@@ -326,7 +327,7 @@ def _sweep_distances(feature, component, mode, guide_extent):
     return {"distance_one": _sweep_fraction(first), "distance_two": _sweep_fraction(second)}
 
 
-def _sweep_path_summary(path):
+def _ordered_path_summary(path):
     if _type(path) != "Path":
         return None
     count = _read(lambda: path.count)
@@ -334,7 +335,7 @@ def _sweep_path_summary(path):
             "closed": _bool(_read(lambda: path.isClosed))}
 
 
-def _sweep_path_segment(segment, design, document_id):
+def _ordered_path_segment(segment, design, document_id):
     item = _profile_path_curve(segment, design, document_id)
     if item is not None:
         item["opposes_source"] = _bool(_read(lambda: segment.isOpposedToEntity))
@@ -375,7 +376,7 @@ def _inspect_sweep(result, feature, design, document_id, component):
     else:
         mode = None
 
-    result.update(operation=_feature_operation(feature), mode=mode, path=_sweep_path_summary(path))
+    result.update(operation=_feature_operation(feature), mode=mode, path=_ordered_path_summary(path))
     axes = ("ConstructionAxis", "SketchLine", "BRepEdge")
     if mode == "solid_body":
         orientations = {SolidOrientation.PerpendicularSolidOrientationType: "perpendicular",
@@ -396,7 +397,7 @@ def _inspect_sweep(result, feature, design, document_id, component):
     elif mode == "guide_rail":
         scales = {Scaling.SweepProfileScaleOption: "scale", Scaling.SweepProfileStretchOption: "stretch",
                   Scaling.SweepProfileNoScalingOption: "none"}
-        result.update(guide_rail=_sweep_path_summary(rail), guide_extent=extent,
+        result.update(guide_rail=_ordered_path_summary(rail), guide_extent=extent,
                       guide_scaling=scales.get(_read(lambda: feature.profileScaling)))
     elif mode == "guide_surface":
         result.update(guide_surfaces={"total": len(surfaces), "items": []},
@@ -404,19 +405,146 @@ def _inspect_sweep(result, feature, design, document_id, component):
 
     result.update(_sweep_distances(feature, component, mode, result["guide_extent"]))
     if section_type == "Path":
-        result["profile_path"] = _sweep_path_summary(section)
+        result["profile_path"] = _ordered_path_summary(section)
     elif mode != "solid_body":
         _fill_profiles(result, section, design, document_id)
     budget = ResultBudget(result)
     for key, source in (("path", path), ("profile_path", section), ("guide_rail", rail)):
         if result[key] is not None:
             _fill_indexed_entities(source, result[key], budget,
-                                   lambda segment: _sweep_path_segment(segment, design, document_id))
+                                   lambda segment: _ordered_path_segment(segment, design, document_id))
     if mode == "guide_surface":
         for index, face in enumerate(surfaces[:MAX_FEATURE_ITEMS]):
             item = _entity_summary(design, document_id, face, ("BRepFace",))
             if item is not None and not budget.append(result["guide_surfaces"]["items"], {**item, "index": index}):
                 break
+
+
+def _loft_count(collection):
+    count = _read(lambda: collection.count)
+    return count if type(count) is int and count >= 0 else None
+
+
+def _loft_entity(entity, design, document_id):
+    kind = _type(entity)
+    if not kind:
+        return None
+    item = _named_entity(design, document_id, entity, kind)
+    sketch = _read(lambda: entity.parentSketch) if kind == "Profile" or kind.startswith("Sketch") else None
+    return {**item, "sketch": _entity_summary(design, document_id, sketch, ("Sketch",))}
+
+
+def _loft_source(entity, design, document_id, *, guide):
+    from adsk.fusion import SketchCurve
+
+    kind = _type(entity)
+    if kind == "Path":
+        return {"kind": "path", "path": _ordered_path_summary(entity)}
+    if not guide and kind == "ObjectCollection":
+        return {"kind": "profiles", "profiles": {"total": _loft_count(entity), "items": []}}
+    allowed = ("Profile", "BRepEdge") if guide else ("Profile", "BRepFace", "BRepEdge", "SketchPoint", "ConstructionPoint")
+    if kind in allowed or (kind and _read(lambda: SketchCurve.cast(entity)) is not None):
+        return {"kind": "entity", "entity": _loft_entity(entity, design, document_id)}
+    return None
+
+
+def _loft_end_condition(condition):
+    kinds = {"LoftFreeEndCondition": "free", "LoftDirectionEndCondition": "direction",
+             "LoftTangentEndCondition": "tangent", "LoftSmoothEndCondition": "smooth",
+             "LoftPointSharpEndCondition": "point_sharp", "LoftPointTangentEndCondition": "point_tangent"}
+    kind = kinds.get(_type(condition))
+    if kind is None:
+        return None
+    angle = _parameter(_read(lambda: condition.angle), "deg") if kind == "direction" else None
+    weight = _parameter(_read(lambda: condition.weight), "unitless") if kind not in ("free", "point_sharp") else None
+    if weight is not None and weight["value"] is not None and weight["value"] <= 0:
+        weight["value"] = None
+    return {"kind": kind, "angle": angle, "weight": weight}
+
+
+def _loft_uses_edges(entity, source):
+    if source is None:
+        return False
+    if source["kind"] == "entity":
+        return source["entity"]["type"] == "BRepEdge"
+    if source["kind"] != "path":
+        return False
+    count = source["path"]["total"]
+    return count is not None and 0 < count <= MAX_FEATURE_ITEMS and all(
+        _type(_read(lambda: entity.item(index).entity)) == "BRepEdge" for index in range(count))
+
+
+def _inspect_loft(result, feature, design, document_id):
+    from adsk.fusion import LoftEdgeAlignments as Alignment, LoftRailEdgeConditions as Continuity
+
+    result.update(is_solid=_bool(_read(lambda: feature.isSolid)), operation=None,
+                  is_closed=None, tangent_edges_merged=None,
+                  sections={"total": None, "items": []}, guides={"total": None, "items": []})
+    if result["parametric"] is not True:
+        return
+
+    sections = _read(lambda: feature.loftSections)
+    guides = _read(lambda: feature.centerLineOrRails)
+    section_count = _loft_count(sections)
+    result.update(operation=_feature_operation(feature), is_closed=_bool(_read(lambda: feature.isClosed)),
+                  tangent_edges_merged=_bool(_read(lambda: feature.isTangentEdgesMerged)))
+    result["sections"]["total"] = section_count
+    result["guides"]["total"] = _loft_count(guides)
+    budget = ResultBudget(result)
+    nested = []
+
+    alignments = {Alignment.FreeEdgesLoftEdgeAlignment: "free_edges", Alignment.AlignEdgesLoftEdgeAlignment: "align_edges",
+                  Alignment.AlignToSurfaceLoftEdgeAlignment: "align_to_surface"}
+    for index in range(min(section_count or 0, MAX_FEATURE_ITEMS)):
+        section = _read(lambda: sections.item(index))
+        if section is None:
+            continue
+        entity = _read(lambda: section.entity)
+        source = _loft_source(entity, design, document_id, guide=False)
+        condition = None
+        alignment = None
+        if result["is_closed"] is False and index in (0, section_count - 1):
+            condition = _loft_end_condition(_read(lambda: section.endCondition))
+            if (condition and condition["kind"] in ("tangent", "smooth")
+                    and (_type(entity) == "BRepFace" or _loft_uses_edges(entity, source))):
+                native = (_read(lambda: feature.startLoftEdgeAlignment) if index == 0
+                          else _read(lambda: feature.endLoftEdgeAlignment))
+                alignment = alignments.get(native)
+        row = {"index": index, "source": source, "end_condition": condition, "edge_alignment": alignment}
+        if not budget.append(result["sections"]["items"], row):
+            break
+        nested.append((entity, source))
+
+    edge_conditions = {Continuity.G0LoftRailEdgeCondition: "g0", Continuity.G1LoftRailEdgeCondition: "g1",
+                       Continuity.G2LoftRailEdgeCondition: "g2"}
+    centerline = _bool(_read(lambda: guides.isCenterLine))
+    for index in range(min(result["guides"]["total"] or 0, MAX_FEATURE_ITEMS)):
+        guide = _read(lambda: guides.item(index))
+        if guide is None:
+            continue
+        guide_centerline = _bool(_read(lambda: guide.isCenterLine))
+        if guide_centerline is None:
+            guide_centerline = centerline
+        kind = {True: "centerline", False: "rail"}.get(guide_centerline)
+        entity = _read(lambda: guide.entity)
+        source = _loft_source(entity, design, document_id, guide=True)
+        continuity = None
+        if kind == "rail" and _loft_uses_edges(entity, source):
+            continuity = edge_conditions.get(_read(lambda: guide.edgeCondition))
+        row = {"index": index, "kind": kind, "source": source, "edge_condition": continuity}
+        if not budget.append(result["guides"]["items"], row):
+            break
+        nested.append((entity, source))
+
+    for entity, source in nested:
+        if source is None:
+            continue
+        if source["kind"] == "path":
+            _fill_indexed_entities(entity, source["path"], budget,
+                                   lambda segment: _ordered_path_segment(segment, design, document_id))
+        elif source["kind"] == "profiles":
+            _fill_indexed_entities(entity, source["profiles"], budget,
+                                   lambda item: _loft_entity(item, design, document_id) if _type(item) == "Profile" else None)
 
 
 def _edge_set_inputs(edge_set, design, document_id, *, before_feature, edges_only=False):
@@ -804,6 +932,8 @@ def inspect_feature(doc, document_id, token):
         _inspect_revolve(result, feature, design, document_id)
     elif feature_type == SWEEP_TYPE:
         _inspect_sweep(result, feature, design, document_id, component)
+    elif feature_type == LOFT_TYPE:
+        _inspect_loft(result, feature, design, document_id)
     elif feature_type == FILLET_TYPE:
         _inspect_fillet(result, feature, design, document_id, timeline_item)
     elif feature_type == CHAMFER_TYPE:

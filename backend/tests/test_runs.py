@@ -627,6 +627,40 @@ class RunTests(BackendServerCase):
         detail = record["tool_calls"][1]["result"]
         self.assertNotIn("ref", detail["generated_faces"]["items"][0])
 
+    async def test_loft_timeline_ref_routes_and_redacts_section_refs(self):
+        ws, _, adapter = await self.connect_design()
+        _, turn = await self.submit(adapter, "inspect the Housing Loft")
+        run = turn["run_id"]
+        command = json.loads(await asyncio.wait_for(ws.recv(), 4))
+        kind = "adsk::fusion::LoftFeature"
+        ref = {"document_id": "a", "entity_token": "loft"}
+        self.assertEqual((command["tool"], command["target_document_id"]), ("list_timeline", "a"))
+        self.assertIn(kind, command["feature_ref_types"])
+        await self.send(ws, "tool_result", run_id=run, tool_call_id=command["tool_call_id"], result={
+            "document_name": "Housing_A", "filter": "all", "timeline_status": "available", "total": 1,
+            "warnings": 0, "errors": 0, "unknown_health": 0, "unreadable_groups": 0, "next_offset": None,
+            "entries": [dict(index=0, group_index=None, name="Housing Loft", type=kind, health="healthy",
+                             message=None, ref=ref)],
+        })
+        command = json.loads(await asyncio.wait_for(ws.recv(), 4))
+        self.assertEqual((command["tool"], command["target_document_id"], command["arguments"]),
+                         ("inspect_feature", "a", {"entity_token": "loft"}))
+        sketch = dict(type="Sketch", name="Start", ref=ref | {"entity_token": "sketch"})
+        profile = dict(type="Profile", name=None, ref=ref | {"entity_token": "section"}, sketch=sketch)
+        condition = dict(kind="direction", weight=None, angle=dict(name="d2", expression="-6 deg", unit="deg", value=-6))
+        section = dict(index=0, source=dict(kind="entity", entity=profile), end_condition=condition, edge_alignment=None)
+        await self.send(ws, "tool_result", run_id=run, tool_call_id=command["tool_call_id"], result=dict(
+            document_id="a", document_name="Housing_A", type="LoftFeature", name="Housing Loft",
+            component_name="Housing", parametric=True, health="healthy", message=None, operation="new_body", is_solid=True,
+            is_closed=False, tangent_edges_merged=True, sections=dict(total=2, items=[section]), guides=dict(total=0, items=[]),
+        ))
+        record = await self.state(run, "completed")
+        self.assertEqual(record["answer"], "Housing Loft starts at -6 degrees.")
+        detail = record["tool_calls"][1]["result"]["sections"]["items"][0]
+        self.assertEqual(detail["end_condition"], condition)
+        self.assertNotIn("ref", detail["source"]["entity"])
+        self.assertNotIn("ref", detail["source"]["entity"]["sketch"])
+
     async def test_sweep_timeline_ref_routes_and_preserves_distance_with_unavailable_path(self):
         ws, _, adapter = await self.connect_design()
         _, turn = await self.submit(adapter, "inspect the Slot Sweep")

@@ -8,6 +8,50 @@ from backend.inspection import returned_refs
 
 
 class DocumentResultTests(unittest.TestCase):
+    def test_loft_validates_nested_references_and_applicable_end_settings(self):
+        ref = dict(document_id="a", entity_token="section")
+        sketch = dict(type="Sketch", name="Sketch", ref=ref | {"entity_token": "sketch"})
+        profile = dict(index=0, type="Profile", name=None, ref=ref, sketch=sketch)
+        line = dict(index=0, type="SketchLine", name=None, ref=ref | {"entity_token": "line"}, sketch=sketch,
+                    opposes_source=True)
+        edge = dict(type="BRepEdge", name=None, ref=ref | {"entity_token": "rail"}, sketch=None)
+        path = dict(kind="path", path=dict(total=1, items=[line], closed=False))
+        first = dict(index=0, source=path, end_condition=dict(kind="direction", weight=None,
+                     angle=dict(name="d3", unit="deg", expression="-6 deg", value=-6)), edge_alignment=None)
+        last = dict(index=2, source=dict(kind="profiles", profiles=dict(total=2, items=[profile])),
+                    end_condition=None, edge_alignment=None)
+        rail = dict(index=0, kind="rail", source=dict(kind="entity", entity=edge), edge_condition="g1")
+        result = dict(type="LoftFeature", document_id="a", document_name="Design", name="Transition", component_name="Root",
+                      parametric=True, health="healthy", message=None, operation="new_body", is_solid=False,
+                      is_closed=False, tangent_edges_merged=True, sections=dict(total=3, items=[first, last]),
+                      guides=dict(total=1, items=[rail]))
+        self.assertTrue(valid_result("inspect_feature", result, "a"))
+        self.assertEqual(list(returned_refs("inspect_feature", result)), [line["ref"], sketch["ref"], ref, sketch["ref"], edge["ref"]])
+        for change in (dict(is_closed=True), dict(is_closed=None), dict(parametric=False),
+                       dict(sections=dict(total=3, items=[first | {"index": 1}, last])),
+                       dict(sections=dict(total=3, items=[first | {"edge_alignment": "align_edges"}, last])),
+                       dict(guides=dict(total=1, items=[rail | {"kind": "centerline"}])),
+                       dict(guides=dict(total=1, items=[rail | {"source": path}])),
+                       dict(guides=dict(total=1, items=[rail | {"source": dict(kind="entity", entity=edge | {
+                           "ref": ref | {"document_id": "different"}})}]))):
+            self.assertFalse(valid_result("inspect_feature", result | change, "a"), change)
+        for path_keys in (("sections", "items", 0, "source", "path", "items", 0, "sketch"),
+                          ("sections", "items", 1, "source", "profiles", "items", 0)):
+            payload = deepcopy(result)
+            row = payload
+            for key in path_keys:
+                row = row[key]
+            row["ref"]["document_id"] = "different"
+            self.assertFalse(valid_result("inspect_feature", payload, "a"), path_keys)
+        tangent = first | dict(source=dict(kind="entity", entity=edge), edge_alignment="align_edges",
+                               end_condition=dict(kind="tangent", angle=None, weight=None))
+        self.assertTrue(valid_result("inspect_feature", result | dict(sections=dict(total=3, items=[tangent, last])), "a"))
+        face = tangent | dict(source=dict(kind="entity", entity=edge | {"type": "BRepFace"}))
+        self.assertTrue(valid_result("inspect_feature", result | dict(sections=dict(total=3, items=[face, last])), "a"))
+        absent = dict(total=None, items=[])
+        self.assertTrue(valid_result("inspect_feature", result | dict(parametric=False, operation=None, is_closed=None,
+                         tangent_edges_merged=None, sections=absent, guides=absent), "a"))
+
     def test_sweep_validates_path_and_guide_refs_and_fraction_roles(self):
         ref = dict(document_id="a", entity_token="line")
         sketch = dict(type="Sketch", name="Route", ref=ref | {"entity_token": "sketch"})

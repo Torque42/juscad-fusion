@@ -517,11 +517,11 @@ class Revolve(FeatureInspection):
         return self
 
 
-class SweepPathSegment(FeaturePathCurve):
+class DirectedPathSegment(FeaturePathCurve):
     opposes_source: bool | None
 
 
-class SweepPath(IndexedCollection[SweepPathSegment]):
+class OrderedFeaturePath(IndexedCollection[DirectedPathSegment]):
     closed: bool | None
 
 
@@ -535,10 +535,10 @@ class Sweep(FeatureInspection):
     is_solid: bool | None
     mode: Literal["single_path", "guide_rail", "guide_surface", "solid_body"] | None
     profiles: IndexedCollection[ProfileInput]
-    profile_path: SweepPath | None
+    profile_path: OrderedFeaturePath | None
     solid_body: FeatureEntity | None
-    path: SweepPath | None
-    guide_rail: SweepPath | None
+    path: OrderedFeaturePath | None
+    guide_rail: OrderedFeaturePath | None
     guide_surfaces: IndexedCollection[SweepGuideFace] | None
     guide_extent: Literal["perpendicular_to_path", "full_extents"] | None
     guide_scaling: Literal["scale", "stretch", "none"] | None
@@ -588,6 +588,123 @@ class Sweep(FeatureInspection):
         if ((self.taper_angle is not None and self.mode != "single_path")
                 or (self.twist_angle is not None and self.mode not in ("solid_body", "single_path"))):
             raise ValueError("Taper or twist does not apply to this sweep mode")
+        return self
+
+
+LOFT_SECTION_TYPES = ("Profile", "BRepFace", "BRepEdge", "SketchPoint", "ConstructionPoint", *SKETCH_CURVE_TYPES)
+LOFT_GUIDE_TYPES = ("Profile", "BRepEdge", *SKETCH_CURVE_TYPES)
+
+
+class LoftEntity(FeatureEntity):
+    sketch: FeatureEntity | None
+
+    @model_validator(mode="after")
+    def check_sketch(self):
+        if self.sketch is not None and (self.sketch.type != "Sketch" or self.type not in (
+                "Profile", "SketchPoint", *SKETCH_CURVE_TYPES)):
+            raise ValueError("Only loft sketch inputs reference a parent sketch")
+        return self
+
+
+class LoftEntitySource(ToolResultField):
+    kind: Literal["entity"]
+    entity: LoftEntity
+
+
+class LoftPathSource(ToolResultField):
+    kind: Literal["path"]
+    path: OrderedFeaturePath
+
+
+class LoftGroupedProfile(ProfileInput):
+    type: Literal["Profile"]
+
+
+class LoftProfilesSource(ToolResultField):
+    kind: Literal["profiles"]
+    profiles: IndexedCollection[LoftGroupedProfile]
+
+
+LoftSectionSource = Annotated[LoftEntitySource | LoftPathSource | LoftProfilesSource, Field(discriminator="kind")]
+LoftGuideSource = Annotated[LoftEntitySource | LoftPathSource, Field(discriminator="kind")]
+
+
+def _loft_uses_edges(source):
+    if isinstance(source, LoftPathSource):
+        return bool(source.path.total) and all(row.type == "BRepEdge" for row in source.path.items)
+    return isinstance(source, LoftEntitySource) and source.entity.type == "BRepEdge"
+
+
+class LoftWeight(FeatureParameter):
+    unit: Literal["unitless"]
+    value: FiniteFloat | None = Field(gt=0)
+
+
+class LoftEndCondition(ToolResultField):
+    kind: Literal["free", "direction", "tangent", "smooth", "point_sharp", "point_tangent"]
+    angle: AngleParameter | None
+    weight: LoftWeight | None
+
+    @model_validator(mode="after")
+    def check_settings(self):
+        if (self.angle is not None and self.kind != "direction"
+                or self.weight is not None and self.kind in ("free", "point_sharp")):
+            raise ValueError("Unsupported settings for this loft end condition")
+        return self
+
+
+class LoftSection(ToolResultField):
+    index: int = Field(ge=0)
+    source: LoftSectionSource | None
+    end_condition: LoftEndCondition | None
+    edge_alignment: Literal["free_edges", "align_edges", "align_to_surface"] | None
+
+    @model_validator(mode="after")
+    def check_source(self):
+        entity_type = self.source.entity.type if isinstance(self.source, LoftEntitySource) else None
+        if entity_type is not None and entity_type not in LOFT_SECTION_TYPES:
+            raise ValueError("Unsupported loft section entity")
+        if self.edge_alignment is not None and (self.end_condition is None or self.end_condition.kind not in (
+                "tangent", "smooth") or (entity_type != "BRepFace" and not _loft_uses_edges(self.source))):
+            raise ValueError("Loft edge alignment requires a tangent or smooth section on a body edge or face")
+        return self
+
+
+class LoftGuide(ToolResultField):
+    index: int = Field(ge=0)
+    kind: Literal["centerline", "rail"] | None
+    source: LoftGuideSource | None
+    edge_condition: Literal["g0", "g1", "g2"] | None
+
+    @model_validator(mode="after")
+    def check_source(self):
+        if isinstance(self.source, LoftEntitySource) and self.source.entity.type not in LOFT_GUIDE_TYPES:
+            raise ValueError("Unsupported loft guide entity")
+        if self.edge_condition is not None and (self.kind != "rail" or not _loft_uses_edges(self.source)):
+            raise ValueError("Loft rail continuity requires an edge rail")
+        return self
+
+
+class Loft(FeatureInspection):
+    type: Literal["LoftFeature"]
+    operation: FeatureOperation | None
+    is_solid: bool | None
+    is_closed: bool | None
+    tangent_edges_merged: bool | None
+    sections: IndexedCollection[LoftSection]
+    guides: IndexedCollection[LoftGuide]
+
+    @model_validator(mode="after")
+    def check_definition(self):
+        if self.parametric is not True and any(value is not None for value in (
+                self.operation, self.is_closed, self.tangent_edges_merged, self.sections.total, self.guides.total)):
+            raise ValueError("The recorded parametric loft definition is unavailable")
+        if any((row.end_condition is not None or row.edge_alignment is not None)
+               and (self.is_closed is not False or row.index not in (0, self.sections.total - 1))
+               for row in self.sections.items):
+            raise ValueError("End settings require an endpoint of an open loft")
+        if self.guides.total != 1 and any(row.kind == "centerline" for row in self.guides.items):
+            raise ValueError("A loft centerline is the only guide")
         return self
 
 
@@ -666,7 +783,7 @@ class Hole(FeatureInspection):
 FEATURE_MODELS = {"ExtrudeFeature": Extrusion, "FilletFeature": Fillet, "HoleFeature": Hole,
                   "ChamferFeature": Chamfer, "ShellFeature": Shell, "RectangularPatternFeature": RectangularPattern,
                   "CircularPatternFeature": CircularPattern, "RevolveFeature": Revolve, "MirrorFeature": Mirror,
-                  "SweepFeature": Sweep}
+                  "SweepFeature": Sweep, "LoftFeature": Loft}
 TIMELINE_FEATURE_TYPES = frozenset(f"adsk::fusion::{kind}" for kind in FEATURE_MODELS)
 
 
@@ -676,6 +793,20 @@ def _path_entities(path):
             yield row
             if row["sketch"] is not None:
                 yield row["sketch"]
+
+
+def _loft_entities(rows):
+    for row in rows:
+        source = row["source"]
+        if source is None:
+            continue
+        if source["kind"] == "entity":
+            entity = source["entity"]
+            yield entity
+            if entity["sketch"] is not None:
+                yield entity["sketch"]
+        else:
+            yield from _path_entities(source[source["kind"]])
 
 
 def feature_entities(result):
@@ -698,6 +829,10 @@ def feature_entities(result):
         if result["plane"] is not None:
             yield result["plane"]
         yield from result["inputs"]["items"]
+        return
+    if result["type"] == "LoftFeature":
+        yield from _loft_entities(result["sections"]["items"])
+        yield from _loft_entities(result["guides"]["items"])
         return
     if result["type"] in ("RectangularPatternFeature", "CircularPatternFeature"):
         for direction in (result.get("direction_one"), result.get("direction_two")):

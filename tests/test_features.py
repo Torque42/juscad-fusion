@@ -41,6 +41,10 @@ class FeatureTests(unittest.TestCase):
                                               AlignedSolidOrientationType=2),
             SweepProfileScalingOptions=Object(SweepProfileScaleOption=0, SweepProfileStretchOption=1,
                                               SweepProfileNoScalingOption=2),
+            LoftEdgeAlignments=Object(FreeEdgesLoftEdgeAlignment=0, AlignEdgesLoftEdgeAlignment=1,
+                                      AlignToSurfaceLoftEdgeAlignment=2),
+            LoftRailEdgeConditions=Object(G0LoftRailEdgeCondition=0, G1LoftRailEdgeCondition=1,
+                                         G2LoftRailEdgeCondition=2),
             HoleTypes=Object(SimpleHoleType=0, CounterboreHoleType=1, CountersinkHoleType=2),
             HoleTapTypes=Object(SimpleHoleTapType=0, ClearanceHoleTapType=1, TappedHoleTapType=2, TaperTappedHoleTapType=3),
             ExtentDirections=Object(PositiveExtentDirection=0, NegativeExtentDirection=1),
@@ -66,6 +70,74 @@ class FeatureTests(unittest.TestCase):
     def hole(self, **updates):
         return self.register("HoleFeature", "hole", **(dict(name="Drill", parentComponent=self.component,
             isParametric=True, healthState=0, holeType=0, holeTapType=0) | updates))
+
+    def test_loft_keeps_section_order_grouped_profiles_and_open_end_conditions(self):
+        sketch = self.register("Sketch", "sketch", name="Sections")
+        profiles = [self.register("Profile", token, parentSketch=sketch) for token in ("profile-a", "profile-b")]
+        face = self.register("BRepFace", "face")
+        tip = self.register("SketchPoint", "point", parentSketch=sketch)
+        sections = items(Object(entity=face, endCondition=native("LoftFreeEndCondition")),
+                         Object(entity=native("ObjectCollection", **vars(items(*profiles))),
+                                endCondition=native("LoftFreeEndCondition")),
+                         Object(entity=tip, endCondition=native("LoftPointTangentEndCondition", weight=Object(value=1.2))))
+        loft = self.register("LoftFeature", "loft", parentComponent=self.component, isParametric=True,
+                             loftSections=sections, centerLineOrRails=items(), isClosed=False, isSolid=True,
+                             isTangentEdgesMerged=False, operation=3, startLoftEdgeAlignment=1, endLoftEdgeAlignment=0)
+
+        result = inspect_feature(self.doc, "a", "loft")
+        first, middle, last = result["sections"]["items"]
+        self.assertEqual([first["index"], middle["index"], last["index"]], [0, 1, 2])
+        self.assertIsNone(first["edge_alignment"])
+        self.assertEqual(first["end_condition"]["kind"], "free")
+        self.assertIsNone(middle["end_condition"])
+        group = middle["source"]["profiles"]
+        self.assertEqual(group["total"], 2)
+        self.assertEqual([row["ref"]["entity_token"] for row in group["items"]], ["profile-a", "profile-b"])
+        self.assertEqual(last["source"]["entity"]["sketch"]["ref"]["entity_token"], "sketch")
+        self.assertEqual(last["end_condition"]["weight"], dict(name=None, expression=None, value=1.2, unit="unitless"))
+        self.assertFalse(result["tangent_edges_merged"])
+
+        sections.item(0).endCondition = native("LoftTangentEndCondition", weight=Object(value=1))
+        result = inspect_feature(self.doc, "a", "loft")
+        self.assertEqual(result["sections"]["items"][0]["edge_alignment"], "align_edges")
+        loft.isClosed = True
+        result = inspect_feature(self.doc, "a", "loft")
+        self.assertTrue(result["is_closed"])
+        self.assertTrue(all(row["end_condition"] is row["edge_alignment"] is None for row in result["sections"]["items"]))
+        loft.isParametric = False
+        result = inspect_feature(self.doc, "a", "loft")
+        self.assertTrue(result["is_solid"])
+        self.assertIsNone(result["operation"])
+        self.assertEqual(result["sections"], {"total": None, "items": []})
+        self.assertEqual(result["guides"], {"total": None, "items": []})
+
+    def test_loft_reports_exact_guide_paths_and_continuity_only_for_edge_rails(self):
+        sketch = self.register("Sketch", "guide-sketch")
+        line = self.register("SketchLine", "guide-line", parentSketch=sketch, is_sketch_curve=True)
+        edge = self.register("BRepEdge", "guide-edge")
+        edge_path = native("Path", isClosed=False, **vars(items(Object(entity=edge, isOpposedToEntity=True))))
+        rail = Object(entity=edge_path, isCenterLine=False, edgeCondition=2)
+        guides = items(rail, Object(entity=line, isCenterLine=False, edgeCondition=0))
+        loft = self.register("LoftFeature", "loft", parentComponent=self.component, isParametric=True,
+                             centerLineOrRails=guides, isClosed=False, endLoftEdgeAlignment=1,
+                             loftSections=items(Object(entity=line), Object(entity=edge,
+                                                endCondition=native("LoftSmoothEndCondition", weight=Object(value=1)))))
+        result = inspect_feature(self.doc, "a", "loft")
+        self.assertEqual(result["sections"]["items"][0]["source"]["entity"]["ref"]["entity_token"], "guide-line")
+        self.assertEqual(result["sections"]["items"][1]["edge_alignment"], "align_edges")
+        first, second = result["guides"]["items"]
+        self.assertEqual(first["edge_condition"], "g2")
+        segment, = first["source"]["path"]["items"]
+        self.assertEqual(segment["ref"]["entity_token"], "guide-edge")
+        self.assertIs(segment["opposes_source"], True)
+        self.assertIsNone(second["edge_condition"])
+        self.assertEqual(second["source"]["entity"]["sketch"]["ref"]["entity_token"], "guide-sketch")
+
+        rail.isCenterLine = True
+        loft.centerLineOrRails = items(rail)
+        centerline, = inspect_feature(self.doc, "a", "loft")["guides"]["items"]
+        self.assertEqual(centerline["kind"], "centerline")
+        self.assertIsNone(centerline["edge_condition"])
 
     def test_sweep_recovers_owned_fractions_and_reads_ordered_path_when_available(self):
         sketch = self.register("Sketch", "route", name="Route")
