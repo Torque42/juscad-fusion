@@ -28,6 +28,10 @@ class FeatureTests(unittest.TestCase):
             FilletFeatureTypes=Object(FilletFeatureType=0, RuleFilletFeatureType=1, FullRoundFilletFeatureType=2),
             ChamferCornerTypes=Object(ChamferCornerType=0, MiterCornerType=1, BlendCornertype=2),
             ShellTypes=Object(SharpOffsetShellType=0, RoundedOffsetShellType=1),
+            PatternDistanceType=Object(ExtentPatternDistanceType=0, SpacingPatternDistanceType=1),
+            PatternEntityTypes=Object(FacesPatternType=0, FeaturesPatternType=1, BodiesPatternType=2,
+                                      OccurrencesPatternType=3, ConstructionGeometryPatternType=4),
+            SketchCurve=Object(cast=lambda entity: entity if getattr(entity, "is_sketch_curve", False) else None),
             SurfaceContinuityTypes=Object(ConnectedSurfaceContinuityType=0, TangentSurfaceContinuityType=1,
                                           CurvatureSurfaceContinuityType=2),
             Feature=Object(cast=lambda entity: entity if getattr(entity, "native_feature", False) else None),
@@ -56,6 +60,68 @@ class FeatureTests(unittest.TestCase):
     def hole(self, **updates):
         return self.register("HoleFeature", "hole", **(dict(name="Drill", parentComponent=self.component,
             isParametric=True, healthState=0, holeType=0, holeTapType=0) | updates))
+
+    def test_rectangular_pattern_reads_signed_directions_and_retains_native_position_count(self):
+        axis = self.register("ConstructionAxis", "axis", name="X axis")
+        first = self.register("Occurrence", "component-1", name="Bracket:1")
+        second = self.register("Occurrence", "component-2", name="Screw:1")
+        timeline = self.doc.design.timeline = Object(markerPosition=7)
+        self.register("RectangularPatternFeature", "pattern", parentComponent=self.component, isParametric=True,
+                      healthState=0, timelineObject=Object(index=4), patternEntityType=3, patternDistanceType=0,
+                      quantityOne=Object(name="d4", expression="columns", value=4.0),
+                      distanceOne=Object(value=-12.0), directionOneEntity=axis, isSymmetricInDirectionOne=True,
+                      quantityTwo=Object(value=2.0), distanceTwo=Object(value=0.0), isSymmetricInDirectionTwo=False,
+                      patternElements=items(*(Object(isSuppressed=index == 2) for index in range(8))),
+                      inputEntities=items(first, second))
+        at_end = inspect_feature(self.doc, "a", "pattern")
+        self.assertEqual((at_end["distance_mode"], at_end["input_kind"], at_end["position_count"]),
+                         ("extent", "occurrences", 8))
+        direction = at_end["direction_one"]
+        self.assertEqual(direction["quantity"], {"name": "d4", "expression": "columns", "value": 4, "unit": "count"})
+        self.assertEqual(direction["distance"]["value"], -120)
+        self.assertTrue(direction["symmetric"])
+        self.assertEqual(direction["entity"]["ref"]["entity_token"], "axis")
+        self.assertIsNone(at_end["direction_two"]["entity"])
+        self.assertEqual(at_end["direction_two"]["distance"]["value"], 0)
+        self.assertEqual(at_end["suppressed_position_count"], 1)
+        self.assertEqual(at_end["inputs"], {"total": None, "items": []})
+        self.assertEqual(timeline.markerPosition, 7)
+        timeline.markerPosition = 4
+        at_start = inspect_feature(self.doc, "a", "pattern")
+        self.assertTrue(at_start["inputs_at_feature_start"])
+        self.assertEqual([e["ref"]["entity_token"] for e in at_start["inputs"]["items"]], ["component-1", "component-2"])
+        self.assertEqual(at_start["position_count"], 8)
+        self.assertEqual(timeline.markerPosition, 4)
+        del sys.modules["adsk.fusion"].PatternEntityTypes.ConstructionGeometryPatternType
+        self.assertEqual(inspect_feature(self.doc, "a", "pattern"), at_start)
+
+    def test_circular_pattern_reports_suppressed_positions_and_direct_history_as_unavailable(self):
+        axis = self.register("SketchCircle", "axis", is_sketch_curve=True)
+        feature = self.register("CircularPatternFeature", "pattern", parentComponent=self.component, isParametric=True,
+                                quantity=Object(value=5.0), totalAngle=Object(value=radians(-120)), isSymmetric=True,
+                                axis=axis, patternElements=items(Object(isSuppressed=True), Object(isSuppressed=False),
+                                    Object(isSuppressed=False), Object(isSuppressed=True), Object(isSuppressed=False)),
+                                suppressedElementsIds=[0, 3, 87])
+        result = inspect_feature(self.doc, "a", "pattern")
+        self.assertEqual((result["position_count"], result["suppressed_position_count"], result["quantity"]["value"]), (5, 2, 5))
+        self.assertAlmostEqual(result["total_angle"]["value"], -120)
+        self.assertTrue(result["symmetric"])
+        self.assertEqual(result["axis"]["type"], "SketchCircle")
+        feature.quantity.value = 2.5
+        feature.patternElements = items(Object(isSuppressed=False), Object())
+        malformed = inspect_feature(self.doc, "a", "pattern")
+        self.assertIsNone(malformed["quantity"]["value"])
+        self.assertIsNone(malformed["suppressed_position_count"])
+        feature.patternElements = Object(count=1001, item=lambda index: self.fail("Scanned a large pattern"))
+        large = inspect_feature(self.doc, "a", "pattern")
+        self.assertEqual(large["position_count"], 1001)
+        self.assertIsNone(large["suppressed_position_count"])
+        feature.isParametric = False
+        direct = inspect_feature(self.doc, "a", "pattern")
+        self.assertEqual(direct["position_count"], 1001)
+        self.assertFalse(direct["inputs_at_feature_start"])
+        for field in ("axis", "quantity", "total_angle", "symmetric", "input_kind", "suppressed_position_count"):
+            self.assertIsNone(direct[field])
 
     def test_shell_reports_settings_and_only_reads_original_inputs_at_feature_start(self):
         source_face = self.register("BRepFace", "opening")

@@ -11,7 +11,10 @@ FILLET_TYPE = "adsk::fusion::FilletFeature"
 HOLE_TYPE = "adsk::fusion::HoleFeature"
 CHAMFER_TYPE = "adsk::fusion::ChamferFeature"
 SHELL_TYPE = "adsk::fusion::ShellFeature"
-SUPPORTED_FEATURE_TYPES = (EXTRUDE_TYPE, FILLET_TYPE, HOLE_TYPE, CHAMFER_TYPE, SHELL_TYPE)
+RECTANGULAR_PATTERN_TYPE = "adsk::fusion::RectangularPatternFeature"
+CIRCULAR_PATTERN_TYPE = "adsk::fusion::CircularPatternFeature"
+PATTERN_TYPES = (RECTANGULAR_PATTERN_TYPE, CIRCULAR_PATTERN_TYPE)
+SUPPORTED_FEATURE_TYPES = (EXTRUDE_TYPE, FILLET_TYPE, HOLE_TYPE, CHAMFER_TYPE, SHELL_TYPE, *PATTERN_TYPES)
 MAX_REF_BYTES = 3072
 MAX_TEXT = 256
 MAX_PARAMETER_TEXT = 160
@@ -20,9 +23,12 @@ PROFILE_TYPES = ("Profile", "BRepFace")
 START_TARGETS = ("ConstructionPlane", "BRepFace")
 END_TARGETS = (*START_TARGETS, "Profile", "BRepBody", "BRepVertex")
 HOLE_TARGETS = (*START_TARGETS, "BRepBody", "BRepVertex", "ConstructionPoint")
+PATTERN_INPUT_TYPES = ("BRepFace", "BRepBody", "Occurrence", "ConstructionPoint", "ConstructionAxis", "ConstructionPlane")
+PATTERN_DIRECTION_TYPES = ("BRepEdge", "ConstructionAxis", "SketchLine", "RectangularPatternFeature")
 EDGE_SET_INPUT_BYTES = 4096
 FILLET_STATION_BYTES = 4096
 MAX_FEATURE_ITEMS = 100
+MAX_PATTERN_SUPPRESSION_POSITIONS = 1000
 
 
 def _read(get):
@@ -341,6 +347,88 @@ def _inspect_shell(result, feature, design, document_id, timeline_item):
                            lambda entity: _entity_summary(design, document_id, entity, ("BRepFace",)))
 
 
+def _pattern_quantity(parameter):
+    setting = _parameter(parameter, "count")
+    if setting is not None and setting["value"] is not None:
+        value = setting["value"]
+        setting["value"] = int(value) if value >= 1 and value == int(value) else None
+    return setting
+
+
+def _pattern_input(design, document_id, entity):
+    from adsk.fusion import Feature
+
+    kind = _type(entity)
+    if kind and (kind in PATTERN_INPUT_TYPES or _read(lambda: Feature.cast(entity)) is not None):
+        return _named_entity(design, document_id, entity, kind)
+    return None
+
+
+def _pattern_direction(feature, design, document_id, suffix):
+    return {"quantity": _pattern_quantity(_read(lambda: getattr(feature, f"quantity{suffix}"))),
+            "distance": _parameter(_read(lambda: getattr(feature, f"distance{suffix}")), "mm"),
+            "symmetric": _bool(_read(lambda: getattr(feature, f"isSymmetricInDirection{suffix}"))),
+            "entity": _entity_summary(design, document_id, _read(lambda: getattr(feature, f"direction{suffix}Entity")),
+                                      PATTERN_DIRECTION_TYPES)}
+
+
+def _pattern_axis(feature, design, document_id):
+    from adsk.fusion import SketchCurve
+
+    entity = _read(lambda: feature.axis)
+    kind = _type(entity)
+    if kind and (kind in ("BRepEdge", "BRepFace", "ConstructionAxis")
+                 or _read(lambda: SketchCurve.cast(entity)) is not None):
+        return _named_entity(design, document_id, entity, kind)
+    return None
+
+
+def _pattern_suppressed_count(elements, position_count):
+    if position_count is None or position_count > MAX_PATTERN_SUPPRESSION_POSITIONS:
+        return None
+    # Fusion can retain suppressed IDs for positions removed by a quantity change.
+    suppressed = 0
+    for index in range(position_count):
+        flag = _bool(_read(lambda: elements.item(index).isSuppressed))
+        if flag is None:
+            return None
+        suppressed += flag
+    return suppressed
+
+
+def _inspect_pattern(result, feature, design, document_id, timeline_item, *, rectangular):
+    from adsk.fusion import PatternDistanceType as Distance, PatternEntityTypes as Entity
+
+    parametric = result["parametric"] is True
+    before_feature = parametric and _at_feature_start(design, timeline_item)
+    inputs = _read(lambda: feature.inputEntities) if before_feature else None
+    originals = {"total": _read(lambda: inputs.count), "items": []}
+    elements = _read(lambda: feature.patternElements)
+    position_count = _read(lambda: elements.count)
+    if type(position_count) is not int or position_count < 0:
+        position_count = None
+    types = {Entity.FacesPatternType: "faces", Entity.FeaturesPatternType: "features",
+             Entity.BodiesPatternType: "bodies", Entity.OccurrencesPatternType: "occurrences"}
+    construction_type = getattr(Entity, "ConstructionGeometryPatternType", None)
+    if construction_type is not None:
+        types[construction_type] = "construction_geometry"
+    result.update(input_kind=types.get(_read(lambda: feature.patternEntityType)) if parametric else None,
+                  inputs_at_feature_start=before_feature, inputs=originals, position_count=position_count,
+                  suppressed_position_count=_pattern_suppressed_count(elements, position_count) if parametric else None)
+    if rectangular:
+        distance_modes = {Distance.ExtentPatternDistanceType: "extent", Distance.SpacingPatternDistanceType: "spacing"}
+        result.update(distance_mode=distance_modes.get(_read(lambda: feature.patternDistanceType)) if parametric else None,
+                      direction_one=_pattern_direction(feature, design, document_id, "One") if parametric else None,
+                      direction_two=_pattern_direction(feature, design, document_id, "Two") if parametric else None)
+    else:
+        result.update(quantity=_pattern_quantity(_read(lambda: feature.quantity)) if parametric else None,
+                      total_angle=_parameter(_read(lambda: feature.totalAngle), "deg") if parametric else None,
+                      symmetric=_bool(_read(lambda: feature.isSymmetric)) if parametric else None,
+                      axis=_pattern_axis(feature, design, document_id) if parametric else None)
+    _fill_indexed_entities(inputs, originals, ResultBudget(result),
+                           lambda entity: _pattern_input(design, document_id, entity))
+
+
 def _hole_extent(definition, design, document_id):
     from adsk.fusion import ExtentDirections as Direction
 
@@ -447,6 +535,9 @@ def inspect_feature(doc, document_id, token):
         _inspect_chamfer(result, feature, design, document_id, timeline_item)
     elif feature_type == SHELL_TYPE:
         _inspect_shell(result, feature, design, document_id, timeline_item)
+    elif feature_type in PATTERN_TYPES:
+        _inspect_pattern(result, feature, design, document_id, timeline_item,
+                         rectangular=feature_type == RECTANGULAR_PATTERN_TYPE)
     else:
         _inspect_hole(result, feature, design, document_id)
     return result

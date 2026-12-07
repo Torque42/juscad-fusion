@@ -8,6 +8,35 @@ from backend.inspection import returned_refs
 
 
 class DocumentResultTests(unittest.TestCase):
+    def test_pattern_settings_and_inputs_use_their_own_units_and_document_scope(self):
+        axis_ref = dict(document_id="a", entity_token="z-axis")
+        axis = dict(type="ConstructionAxis", name="Z axis", ref=axis_ref)
+        body = dict(index=0, type="BRepBody", name="Seed", ref=axis_ref | {"entity_token": "seed"})
+        qty = dict(name="d3", expression="repeatCount", value=5, unit="count")
+        angle = dict(name="d4", expression="-120 deg", value=-120, unit="deg")
+        length = dict(name="d4", expression="-30 mm", value=-30, unit="mm")
+        common = dict(document_id="a", document_name="Design", name="Pattern", component_name="Plate",
+                      parametric=True, health="rolled_back", message=None, input_kind="bodies",
+                      inputs_at_feature_start=True, inputs=dict(total=1, items=[body]), position_count=5)
+        circular = common | dict(type="CircularPatternFeature", quantity=qty, total_angle=angle, symmetric=True,
+                                 axis=axis, suppressed_position_count=1)
+        self.assertTrue(valid_result("inspect_feature", circular, "a"))
+        self.assertEqual(list(returned_refs("inspect_feature", circular)), [axis_ref, body["ref"]])
+        for change in (dict(quantity=qty | {"value": 1.5}), dict(total_angle=length), dict(suppressed_position_count=6),
+                       dict(position_count=None), dict(inputs_at_feature_start=False), dict(parametric=False),
+                       dict(position_count=1001), dict(axis=axis | {"type": "Joint"}),
+                       dict(axis=axis | {"type": "SketchPoint"}),
+                       dict(inputs=dict(total=1, items=[body | {"type": "SketchPoint"}])),
+                       dict(axis=axis | {"ref": axis_ref | {"document_id": "b"}})):
+            self.assertFalse(valid_result("inspect_feature", circular | change, "a"), change)
+        direction = dict(quantity=qty, distance=length, symmetric=False, entity=axis)
+        rect = common | dict(type="RectangularPatternFeature", distance_mode="spacing", direction_one=direction,
+                             direction_two=None, suppressed_position_count=1)
+        self.assertTrue(valid_result("inspect_feature", rect, "a"))
+        self.assertEqual(list(returned_refs("inspect_feature", rect)), [axis_ref, body["ref"]])
+        self.assertFalse(valid_result("inspect_feature", rect | {"suppressed_position_count": 6}, "a"))
+        self.assertFalse(valid_result("inspect_feature", rect | {"direction_one": direction | {"distance": angle}}, "a"))
+
     def test_shell_validates_recorded_settings_history_and_scoped_geometry(self):
         ref = dict(document_id="a", entity_token="stock")
         body = dict(index=0, type="BRepBody", name="Closed stock", ref=ref)

@@ -8,6 +8,12 @@ from .tool_results import EntityRef, ToolResultField, fits_result_budget
 
 
 IndexedItem = TypeVar("IndexedItem")
+MAX_PATTERN_SUPPRESSION_POSITIONS = 1000
+PATTERN_SOURCE_TYPES = {"faces": ("BRepFace",), "bodies": ("BRepBody",), "occurrences": ("Occurrence",),
+                        "construction_geometry": ("ConstructionPoint", "ConstructionAxis", "ConstructionPlane")}
+CIRCULAR_AXIS_TYPES = ("BRepEdge", "BRepFace", "ConstructionAxis", "SketchArc", "SketchCircle", "SketchConicCurve",
+                       "SketchControlPointSpline", "SketchEllipse", "SketchEllipticalArc", "SketchFittedSpline",
+                       "SketchFixedSpline", "SketchLine")
 
 
 class FeatureEntity(ToolResultField):
@@ -52,6 +58,11 @@ class LengthParameter(FeatureParameter):
 
 class AngleParameter(FeatureParameter):
     unit: Literal["deg"]
+
+
+class CountParameter(FeatureParameter):
+    unit: Literal["count"]
+    value: int | None = Field(ge=1)
 
 
 class ProfilePlaneStart(ToolResultField):
@@ -339,6 +350,74 @@ class Shell(FeatureInspection):
         return self
 
 
+class PatternDirection(ToolResultField):
+    quantity: CountParameter | None
+    distance: LengthParameter | None
+    symmetric: bool | None
+    entity: FeatureEntity | None
+
+    @model_validator(mode="after")
+    def check_entity(self):
+        if self.entity is not None and self.entity.type not in (
+                "BRepEdge", "ConstructionAxis", "SketchLine", "RectangularPatternFeature"):
+            raise ValueError("Unsupported rectangular pattern direction")
+        return self
+
+
+class Pattern(FeatureInspection):
+    input_kind: Literal["faces", "features", "bodies", "occurrences", "construction_geometry"] | None
+    inputs_at_feature_start: bool
+    inputs: IndexedCollection[IndexedFeatureEntity]
+    position_count: int | None = Field(ge=0)
+    suppressed_position_count: int | None = Field(ge=0)
+
+    @model_validator(mode="after")
+    def check_pattern(self):
+        if self.parametric is not True and (self.inputs_at_feature_start or self.input_kind is not None
+                                            or self.suppressed_position_count is not None):
+            raise ValueError("The recorded parametric pattern definition is unavailable")
+        if not self.inputs_at_feature_start and self.inputs.total is not None:
+            raise ValueError("Original inputs are unavailable at this timeline position")
+        if self.suppressed_position_count is not None and (self.position_count is None
+                or not self.suppressed_position_count <= self.position_count <= MAX_PATTERN_SUPPRESSION_POSITIONS):
+            raise ValueError("Suppressed positions require a complete, bounded scan")
+        allowed_types = PATTERN_SOURCE_TYPES.get(self.input_kind)
+        if allowed_types is not None and any(row.type not in allowed_types for row in self.inputs.items):
+            raise ValueError("Original pattern inputs disagree with the recorded input kind")
+        return self
+
+
+class RectangularPattern(Pattern):
+    type: Literal["RectangularPatternFeature"]
+    distance_mode: Literal["extent", "spacing"] | None
+    direction_one: PatternDirection | None
+    direction_two: PatternDirection | None
+
+    @model_validator(mode="after")
+    def check_direction_settings(self):
+        if self.parametric is not True and any(value is not None for value in (
+                self.distance_mode, self.direction_one, self.direction_two)):
+            raise ValueError("The recorded rectangular pattern settings are unavailable")
+        return self
+
+
+class CircularPattern(Pattern):
+    type: Literal["CircularPatternFeature"]
+    quantity: CountParameter | None
+    total_angle: AngleParameter | None
+    symmetric: bool | None
+    axis: FeatureEntity | None
+
+    @model_validator(mode="after")
+    def check_circular_settings(self):
+        if self.parametric is not True and any(value is not None for value in (
+                self.quantity, self.total_angle, self.symmetric, self.axis)):
+            raise ValueError("The recorded circular pattern settings are unavailable")
+        if self.axis is not None and self.axis.type not in CIRCULAR_AXIS_TYPES:
+            raise ValueError("Unsupported circular pattern axis")
+        return self
+
+
 class HoleObjectExtent(ToolResultField):
     kind: Literal["to_object"]
     target: FeatureEntity | None
@@ -425,7 +504,8 @@ class Hole(FeatureInspection):
 
 
 FEATURE_MODELS = {"ExtrudeFeature": Extrusion, "FilletFeature": Fillet, "HoleFeature": Hole,
-                  "ChamferFeature": Chamfer, "ShellFeature": Shell}
+                  "ChamferFeature": Chamfer, "ShellFeature": Shell, "RectangularPatternFeature": RectangularPattern,
+                  "CircularPatternFeature": CircularPattern}
 TIMELINE_FEATURE_TYPES = frozenset(f"adsk::fusion::{kind}" for kind in FEATURE_MODELS)
 
 
@@ -443,6 +523,14 @@ def feature_entities(result):
         return
     if result["type"] == "ShellFeature":
         yield from result["generated_faces"]["items"]
+        yield from result["inputs"]["items"]
+        return
+    if result["type"] in ("RectangularPatternFeature", "CircularPatternFeature"):
+        for direction in (result.get("direction_one"), result.get("direction_two")):
+            if direction is not None and direction["entity"] is not None:
+                yield direction["entity"]
+        if result.get("axis") is not None:
+            yield result["axis"]
         yield from result["inputs"]["items"]
         return
     for item in result["profiles"]["items"]:

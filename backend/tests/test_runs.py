@@ -627,6 +627,41 @@ class RunTests(BackendServerCase):
         detail = record["tool_calls"][1]["result"]
         self.assertNotIn("ref", detail["generated_faces"]["items"][0])
 
+    async def test_pattern_inspection_routes_timeline_ref_and_redacts_axis_and_source(self):
+        ws, _, adapter = await self.connect_design()
+        _, turn = await self.submit(adapter, "inspect the Bolt Pattern")
+        run = turn["run_id"]
+        command = json.loads(await asyncio.wait_for(ws.recv(), 4))
+        kind = "adsk::fusion::CircularPatternFeature"
+        self.assertEqual((command["tool"], command["target_document_id"]), ("list_timeline", "a"))
+        self.assertIn(kind, command["feature_ref_types"])
+        self.assertIn("adsk::fusion::RectangularPatternFeature", command["feature_ref_types"])
+        ref = {"document_id": "a", "entity_token": "pattern"}
+        await self.snapshot(ws, "b")
+        await self.send(ws, "tool_result", run_id=run, tool_call_id=command["tool_call_id"], result={
+            "document_name": "Housing_A", "filter": "all", "timeline_status": "available", "total": 1,
+            "warnings": 0, "errors": 0, "unknown_health": 0, "unreadable_groups": 0, "next_offset": None,
+            "entries": [dict(index=0, group_index=None, name="Bolt Pattern", type=kind, health="rolled_back", message=None, ref=ref)],
+        })
+        command = json.loads(await asyncio.wait_for(ws.recv(), 4))
+        self.assertEqual((command["tool"], command["target_document_id"], command["arguments"]),
+                         ("inspect_feature", "a", {"entity_token": "pattern"}))
+        await self.send(ws, "tool_result", run_id=run, tool_call_id=command["tool_call_id"], result=dict(
+            document_id="a", document_name="Housing_A", type="CircularPatternFeature", name="Bolt Pattern",
+            component_name="Housing", parametric=True, health="rolled_back", message=None, input_kind="features",
+            inputs_at_feature_start=True, inputs=dict(total=1, items=[dict(index=0, type="HoleFeature",
+                name="Bolt hole", ref=ref | {"entity_token": "hole"})]), position_count=5, suppressed_position_count=1,
+            quantity=dict(name="d3", expression="5", value=5, unit="count"),
+            total_angle=dict(name="d4", expression="360 deg", value=360, unit="deg"), symmetric=False,
+            axis=dict(type="ConstructionAxis", name="Z", ref=ref | {"entity_token": "z"}),
+        ))
+        record = await self.state(run, "completed")
+        self.assertEqual(record["answer"], "Bolt Pattern has 5 positions across 360 degrees.")
+        detail = record["tool_calls"][1]["result"]
+        self.assertNotIn("ref", detail["axis"])
+        self.assertNotIn("ref", detail["inputs"]["items"][0])
+        self.assertNotIn("document_id", detail)
+
     async def test_shell_inspection_routes_timeline_ref_and_redacts_original_inputs(self):
         ws, _, adapter = await self.connect_design()
         _, turn = await self.submit(adapter, "inspect the Housing Shell")
