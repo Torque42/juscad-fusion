@@ -558,6 +558,28 @@ class RunTests(BackendServerCase):
                          [{"filter": "issues", "offset": 0}, {"filter": "issues", "offset": 1}])
         self.assertEqual([c["result"]["entries"][0] for c in record["tool_calls"]], [warning, error])
 
+    async def test_sketch_pages_keep_the_filter_and_original_document(self):
+        ws, _, adapter = await self.connect_design()
+        _, turn = await self.submit(adapter, "which sketches are underconstrained")
+        run = turn["run_id"]
+        page = {"document_name": "Housing_A", "filter": "underconstrained", "total": 4,
+                "counts": dict(fully_constrained=0, underconstrained=2, empty=1, deferred=1, inactive=0, unverified=0),
+                "timeline_status": "at_end", "unreadable_components": 0, "unreadable_sketches": 0}
+        row = {"name": "Profile", "component_name": "Housing", "constraint_status": "underconstrained",
+               "health": "healthy", "message": None, "metadata_truncated": False}
+        for offset, name in enumerate(("Profile", "Layout")):
+            call = json.loads(await asyncio.wait_for(ws.recv(), 4))
+            self.assertEqual((call["tool"], call["target_document_id"], call["arguments"]),
+                             ("list_sketches", "a", {"filter": "underconstrained", "offset": offset}))
+            if offset == 0:
+                await self.snapshot(ws, "b")
+            await self.send(ws, "tool_result", run_id=run, tool_call_id=call["tool_call_id"],
+                            result={**page, "entries": [row | {"name": name}], "next_offset": 1 if offset == 0 else None})
+        record = await self.state(run, "completed")
+        self.assertEqual(record["answer"], "Housing_A: 2 underconstrained sketches.")
+        self.assertEqual([c["arguments"] for c in record["tool_calls"]],
+                         [{"filter": "underconstrained", "offset": 0}, {"filter": "underconstrained", "offset": 1}])
+
     async def test_component_link_report_dispatches_default_filter_on_the_original_document(self):
         ws, _, adapter = await self.connect_design()
         _, turn = await self.submit(adapter, "which links have newer versions")

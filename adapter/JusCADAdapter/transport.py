@@ -17,12 +17,13 @@ from .component_link_update import valid_arguments as valid_link_update_argument
 from .component_links import valid_arguments as valid_link_arguments
 from .component_suppression import valid_arguments as valid_suppression_arguments
 from .assembly_checks import valid_checks
-from .bounding_boxes import valid_box_arguments
+from .bounding_boxes import MAX_OFFSET, valid_box_arguments
 from .body_topology import BODY_TOPOLOGY_TOOLS, valid_topology_arguments
 from .files import valid_configuration_arguments
 from .joint_limits import valid_arguments as valid_limit_arguments
 from .materials import valid_assignment_arguments, valid_search_arguments
 from .motion import valid_arguments as valid_motion_arguments
+from .sketches import SKETCH_FILTERS
 
 # The wheel is pure Python. Fusion doesn't need pip or a system Python.
 _wheel = str(Path(__file__).parent / "vendor" / "websockets-16.0-py3-none-any.whl")
@@ -37,8 +38,8 @@ LOG = logging.getLogger(__name__)
 VERSION = 1
 CATALOGUE = ("search_designs", "list_folder")
 DESIGN_READS = {"get_design_summary": set(), "inspect_entity": {"entity_token"}}
-TOOLS = (*CATALOGUE, *DESIGN_READS, *BODY_TOPOLOGY_TOOLS, "list_component_links", "search_materials", "list_design_configurations", "open_saved_design", "replace_component", "switch_component_configuration", "insert_linked_component", "update_component_link", "get_active_document_name", "list_open_documents", "get_selection", "measure_distance", "measure_angle", "get_bounding_boxes", "get_physical_properties", "list_parameters", "set_parameter", "list_joints", "list_timeline", "set_joint_limits", "check_motion", "check_target_interference", "check_assembly", "select_entities", "save_design", "set_component_suppression", "set_component_visibility", "set_component_isolation", "set_body_material")
-TARGETED_TOOLS = {*BODY_TOPOLOGY_TOOLS, "list_component_links", "replace_component", "switch_component_configuration", "insert_linked_component", "update_component_link", "measure_distance", "measure_angle", "get_bounding_boxes", "get_physical_properties", "list_parameters", "set_parameter", "list_joints", "list_timeline", "set_joint_limits", "check_motion", "check_target_interference", "check_assembly", "select_entities", "save_design", "set_component_suppression", "set_component_visibility", "set_component_isolation", "set_body_material"}
+TOOLS = (*CATALOGUE, *DESIGN_READS, *BODY_TOPOLOGY_TOOLS, "list_component_links", "search_materials", "list_design_configurations", "open_saved_design", "replace_component", "switch_component_configuration", "insert_linked_component", "update_component_link", "get_active_document_name", "list_open_documents", "get_selection", "measure_distance", "measure_angle", "get_bounding_boxes", "get_physical_properties", "list_parameters", "set_parameter", "list_joints", "list_timeline", "list_sketches", "set_joint_limits", "check_motion", "check_target_interference", "check_assembly", "select_entities", "save_design", "set_component_suppression", "set_component_visibility", "set_component_isolation", "set_body_material")
+TARGETED_TOOLS = {*BODY_TOPOLOGY_TOOLS, "list_component_links", "replace_component", "switch_component_configuration", "insert_linked_component", "update_component_link", "measure_distance", "measure_angle", "get_bounding_boxes", "get_physical_properties", "list_parameters", "set_parameter", "list_joints", "list_timeline", "list_sketches", "set_joint_limits", "check_motion", "check_target_interference", "check_assembly", "select_entities", "save_design", "set_component_suppression", "set_component_visibility", "set_component_isolation", "set_body_material"}
 TOKEN_ARGUMENTS = {"replace_component": {"entity_token", "replacement_version_id"},
                    "open_saved_design": {"file_id"},
                    "switch_component_configuration": {"entity_token", "file_id", "version_id", "row_id"},
@@ -332,6 +333,11 @@ class Adapter:
                 and arguments["filter"] in ("all", "issues")
                 and type(arguments["offset"]) is int and arguments["offset"] >= 0):
             reject("invalid_arguments")
+        elif tool == "list_sketches" and not (
+                isinstance(arguments, dict) and set(arguments) == {"filter", "offset"}
+                and arguments["filter"] in SKETCH_FILTERS
+                and type(arguments["offset"]) is int and 0 <= arguments["offset"] <= MAX_OFFSET):
+            reject("invalid_arguments")
         elif tool in ("list_parameters", "list_joints") and not (
                 isinstance(arguments, dict) and set(arguments) == {"offset"}
                 and type(arguments["offset"]) is int and arguments["offset"] >= 0):
@@ -340,7 +346,7 @@ class Adapter:
                 isinstance(arguments, dict) and set(arguments) == {"name", "expected_expression", "expression"}
                 and all(isinstance(value, str) and value.strip() for value in arguments.values())):
             reject("invalid_arguments")
-        elif tool not in (*CATALOGUE, *DESIGN_READS, *BODY_TOPOLOGY_TOOLS, "list_component_links", "list_design_configurations", "insert_linked_component", "update_component_link", "get_bounding_boxes", "get_physical_properties", "list_parameters", "set_parameter", "list_joints", "list_timeline", "set_joint_limits", "set_component_suppression", "set_component_visibility", "set_component_isolation", "search_materials", "set_body_material", "check_motion", "check_target_interference", "check_assembly", "select_entities") and tool not in TOKEN_ARGUMENTS and arguments != {}:
+        elif tool not in (*CATALOGUE, *DESIGN_READS, *BODY_TOPOLOGY_TOOLS, "list_component_links", "list_design_configurations", "insert_linked_component", "update_component_link", "get_bounding_boxes", "get_physical_properties", "list_parameters", "set_parameter", "list_joints", "list_timeline", "list_sketches", "set_joint_limits", "set_component_suppression", "set_component_visibility", "set_component_isolation", "search_materials", "set_body_material", "check_motion", "check_target_interference", "check_assembly", "select_entities") and tool not in TOKEN_ARGUMENTS and arguments != {}:
             reject("invalid_arguments")
         elif tool in TARGETED_TOOLS and not (isinstance(target, str) and target.strip()):
             reject("invalid_arguments")

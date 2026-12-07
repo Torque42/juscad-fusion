@@ -37,6 +37,7 @@ from .parameters import EditResult, ParameterPage, edit_message
 from .provider_trace import tracing_step
 from .physical_properties import PhysicalPropertiesResult
 from .selection import valid_selection
+from .sketches import SKETCH_FILTERS, valid_sketch_page
 from .tool_results import fits_result_budget, model_json, valid_preview_id
 
 log = logging.getLogger("uvicorn.error.juscad")
@@ -129,6 +130,15 @@ TOOL_DESCRIPTIONS = {
                      "entries before filtering or paging. Report unavailable history, unreadable groups, unknown health and "
                      "truncated diagnostics when relevant. Suppressed and rolled-back features are excluded from current computation. "
                      "An index is a zero-based Fusion timeline position. A non-null group_index is the child position in a collapsed group.",
+    "list_sketches": "Read Fusion's recorded sketch constraint and health status in an open design. "
+                     "Lists sketch names and owning component definitions exposed at the current timeline position, excluding linked designs. "
+                     "Use 'underconstrained' to list only sketches with that recorded status, or 'all' for complete detail. "
+                     "Empty, compute-deferred, inactive and unverified sketches are counted separately. "
+                     "Direct modeling provides constraint status but has no timeline health diagnostics. "
+                     "Report incomplete coverage, including omitted unreadable records and a rolled-back or unreadable timeline marker. "
+                     "Null names or warning/error messages mean that metadata was unavailable. "
+                     "The inventory leaves the timeline and sketches as they are. "
+                     "Start at offset 0 and follow next_offset with the same filter and target. Restart if the design changes.",
     "list_component_links": "Report externally linked occurrences in an open design, including nested placements. "
                             "Use filter=null (or 'attention') to show newer source versions, unverified source versions, "
                             "or links Fusion flags as out of date. Use 'all' for the full inventory. Compare linked and latest "
@@ -283,6 +293,8 @@ PARAMETERS = {
     "save_design": {"target_document_id": {"type": "string", "minLength": 1}},
     "list_timeline": {"target_document_id": {"type": "string"}, "filter": {"type": "string", "enum": ["all", "issues"]},
                       "offset": {"type": "integer", "minimum": 0}},
+    "list_sketches": {"target_document_id": {"type": "string"}, "filter": {"type": "string", "enum": list(SKETCH_FILTERS)},
+                      "offset": {"type": "integer", "minimum": 0, "maximum": MAX_BOX_OFFSET}},
     "list_component_links": {"target_document_id": {"type": "string"},
                              "filter": {"type": ["string", "null"], "enum": [*LINK_FILTERS, None]},
                              "offset": {"type": "integer", "minimum": 0, "maximum": MAX_BOX_OFFSET}},
@@ -356,6 +368,8 @@ def valid_result(tool, result, target=None, args=None, *, file_id=None):
             return False
     if tool == "list_component_links":
         return valid_link_page(result, args)
+    if tool == "list_sketches":
+        return valid_sketch_page(result, args)
     if tool == "search_materials":
         return valid_material_search(result, args)
     if tool == "set_body_material":
@@ -556,6 +570,11 @@ def validate_call(name, args, documents, refs, parameters, joints=None, versions
         reject("Unknown target document. Use list_open_documents for current IDs.")
     if name == "list_timeline" and args["filter"] not in ("all", "issues"):
         reject("Use timeline filter all or issues.")
+    if name == "list_sketches":
+        if args["filter"] not in SKETCH_FILTERS:
+            reject("Use sketch filter all or underconstrained.")
+        if type(args["offset"]) is not int or not 0 <= args["offset"] <= MAX_BOX_OFFSET:
+            reject("Use a nonnegative page offset within the supported range.")
     if name == "list_component_links":
         if args["filter"] not in (*LINK_FILTERS, None):
             reject("Use link filter attention or all, or null for attention.")

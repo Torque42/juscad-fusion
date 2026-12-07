@@ -570,7 +570,8 @@ class RunStore:
                 if record["name"] == "list_joints" and record["result"] is not None:
                     for joint in record["result"]["joints"]:
                         joint.pop("ref", None)
-                if record["name"] in ("list_parameters", "list_joints", "list_timeline", "list_component_links", "set_parameter"):
+                if record["name"] in ("list_parameters", "list_joints", "list_timeline", "list_sketches",
+                                      "list_component_links", "set_parameter"):
                     record["arguments"].pop("target_document_id", None)
                 if record["name"] == "save_design":
                     record["arguments"].pop("target_document_id", None)

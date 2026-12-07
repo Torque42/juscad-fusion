@@ -8,6 +8,22 @@ from backend.inspection import returned_refs
 
 
 class DocumentResultTests(unittest.TestCase):
+    def test_sketch_page_rejects_inconsistent_health_and_unusable_continuation(self):
+        args = {"target_document_id": "a", "filter": "underconstrained", "offset": 0}
+        counts = dict(fully_constrained=0, underconstrained=1, empty=0, deferred=0, inactive=0, unverified=0)
+        row = dict(name="Profile", component_name="Housing", constraint_status="underconstrained",
+                   health="no_timeline", message=None, metadata_truncated=False)
+        page = dict(document_name="Housing", filter=args["filter"], counts=counts, total=1,
+                    timeline_status="no_timeline", unreadable_components=0, unreadable_sketches=0,
+                    entries=[row], next_offset=None)
+        self.assertTrue(valid_result("list_sketches", page, "a", args))
+        self.assertFalse(valid_result("list_sketches", page | {"timeline_status": "rolled_back"}, "a", args))
+        self.assertFalse(valid_result("list_sketches", page | {"entries": [row | {"health": "healthy"}]}, "a", args))
+        huge_total = 2**53 + 1
+        oversized = page | {"total": huge_total, "counts": counts | {"underconstrained": huge_total},
+                            "next_offset": 2**53}
+        self.assertFalse(valid_result("list_sketches", oversized, "a", args | {"offset": 2**53 - 1}))
+
     def test_open_saved_design_requires_current_discovery_and_matching_result_identity(self):
         tool = "open_saved_design"
         arguments = {"file_id": "file"}

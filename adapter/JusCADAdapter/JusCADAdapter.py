@@ -47,6 +47,7 @@ from .save_design import save_design
 from .saved_design import OPEN_NOT_STARTED, is_standalone_design, open_saved_design, saved_design
 from .select_entities import select_entities
 from .selection import read_selection
+from .sketches import list_sketches
 from .transport import Adapter
 
 
@@ -396,7 +397,7 @@ class FusionAdapter:
             return list_body_vertices(self.target_document(target), target, arguments["entity_token"], arguments["offset"])
         if tool == "list_body_holes":
             return list_body_holes(self.target_document(target), target, arguments["entity_token"], arguments["offset"])
-        if tool in ("measure_distance", "measure_angle", "list_parameters", "list_joints", "list_timeline",
+        if tool in ("measure_distance", "measure_angle", "list_parameters", "list_joints", "list_timeline", "list_sketches",
                     "list_component_links", "check_assembly", "check_target_interference"):
             doc = self.target_document(target)
             if tool == "check_assembly":
@@ -405,6 +406,8 @@ class FusionAdapter:
                 return check_target_interference(doc, target, arguments["tokens"])
             if tool == "list_timeline":
                 return list_timeline(doc, arguments["filter"], arguments["offset"])
+            if tool == "list_sketches":
+                return list_sketches(doc, arguments["filter"], arguments["offset"])
             if tool == "list_component_links":
                 return list_component_links(self.app, doc, arguments["filter"], arguments["offset"])
             if tool == "list_joints":
