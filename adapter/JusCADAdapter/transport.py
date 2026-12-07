@@ -20,6 +20,7 @@ from .assembly_checks import valid_checks
 from .bounding_boxes import MAX_OFFSET, valid_box_arguments
 from .body_topology import BODY_TOPOLOGY_TOOLS, valid_topology_arguments
 from .files import valid_configuration_arguments
+from .features import EXTRUDE_TYPE, SUPPORTED_FEATURE_TYPES
 from .joint_limits import valid_arguments as valid_limit_arguments
 from .materials import valid_assignment_arguments, valid_search_arguments
 from .motion import valid_arguments as valid_motion_arguments
@@ -78,6 +79,7 @@ class CallRecord:
     arguments: dict
     reply: dict
     include_refs: bool = False
+    feature_ref_types: tuple = ()
     decision: str | None = None
     pending_warning: dict | None = None
 
@@ -255,8 +257,14 @@ class Adapter:
         target = msg.get("target_document_id")
         tool = msg.get("tool")
         arguments = msg.get("arguments")
-        include_refs = ((tool == "list_sketches" and msg.get("include_sketch_refs") is True)
-                        or (tool == "list_timeline" and msg.get("include_feature_refs") is True))
+        include_refs = tool == "list_sketches" and msg.get("include_sketch_refs") is True
+        feature_ref_types = ()
+        if tool == "list_timeline":
+            requested = msg.get("feature_ref_types")
+            if isinstance(requested, list):
+                feature_ref_types = tuple(kind for kind in SUPPORTED_FEATURE_TYPES if kind in requested)
+            elif msg.get("include_feature_refs") is True:
+                feature_ref_types = (EXTRUDE_TYPE,)
 
         event("transport.receive", kind=kind, run_id=run, tool_call_id=call, known=record is not None)
 
@@ -368,13 +376,14 @@ class Adapter:
         elif tool not in TARGETED_TOOLS and tool not in (*CATALOGUE, *DESIGN_READS) and target is not None:
             reject("invalid_arguments")
         elif record is not None and (record.tool != msg["tool"] or record.target != target or record.arguments != arguments
-                                     or record.include_refs != include_refs):
+                                     or record.include_refs != include_refs or record.feature_ref_types != feature_ref_types):
             reject("call_id_conflict")
         elif record is not None:
             self._publish(record.reply)
         else:
             receipt = {"type": "tool_received", **ids}
-            self.calls[call] = CallRecord(tool, target, arguments, receipt, include_refs=include_refs)
+            self.calls[call] = CallRecord(tool, target, arguments, receipt, include_refs=include_refs,
+                                          feature_ref_types=feature_ref_types)
             self._publish(receipt)
             self.waiting.append(call)
             self._dispatch_next()
@@ -392,6 +401,8 @@ class Adapter:
                     arguments = record.arguments
                     if record.include_refs:
                         arguments = {**arguments, "include_refs": True}
+                    if record.feature_ref_types:
+                        arguments = {**arguments, "feature_ref_types": record.feature_ref_types}
                     self.wake_fusion(call, record.tool, record.target, arguments)
             except Exception:
                 LOG.exception("Could not signal Fusion")

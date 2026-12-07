@@ -112,6 +112,21 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
         conflict = await self.call("with-refs", tool=tool, target_document_id="a", arguments=args)
         self.assertEqual(conflict["code"], "call_id_conflict")
 
+    async def test_timeline_refs_honor_legacy_and_explicit_feature_capabilities(self):
+        tool = "list_timeline"
+        args = {"filter": "all", "offset": 0}
+        extrude = "adsk::fusion::ExtrudeFeature"
+        fillet = "adsk::fusion::FilletFeature"
+        for call_id, command, kinds in (
+                ("legacy", {"include_feature_refs": True}, (extrude,)),
+                ("expanded", {"include_feature_refs": True, "feature_ref_types": [extrude, fillet, "unsupported"]},
+                 (extrude, fillet))):
+            self.assertEqual((await self.call(call_id, tool=tool, target_document_id="a", arguments=args,
+                                             **command))["type"], "tool_received")
+            self.assertEqual(await self.dispatched_call(tool, "a", args | {"feature_ref_types": kinds}), call_id)
+            self.adapter.finished(call_id, {"result": {}})
+            self.assertEqual((await self.read())["type"], "tool_result")
+
     async def test_motion_accepts_either_sampling_form_and_preserves_order(self):
         tool = "check_motion"
         joint = {"entity_token": "slider", "assembly_path": "Frame:1", "unit": "mm"}

@@ -1,4 +1,4 @@
-"""Read recorded parametric extrusion settings without changing Fusion state."""
+"""Read recorded Fusion feature settings without changing the design."""
 
 from math import degrees, isfinite
 
@@ -7,6 +7,8 @@ from .result_budget import ResultBudget, json_size
 
 
 EXTRUDE_TYPE = "adsk::fusion::ExtrudeFeature"
+FILLET_TYPE = "adsk::fusion::FilletFeature"
+SUPPORTED_FEATURE_TYPES = (EXTRUDE_TYPE, FILLET_TYPE)
 MAX_REF_BYTES = 3072
 MAX_TEXT = 256
 MAX_PARAMETER_TEXT = 160
@@ -14,6 +16,9 @@ MAX_PROFILES = 100
 PROFILE_TYPES = ("Profile", "BRepFace")
 START_TARGETS = ("ConstructionPlane", "BRepFace")
 END_TARGETS = (*START_TARGETS, "Profile", "BRepBody", "BRepVertex")
+FILLET_INPUT_BYTES = 4096
+FILLET_STATION_BYTES = 4096
+MAX_FILLET_ITEMS = 100
 
 
 def _read(get):
@@ -46,7 +51,7 @@ def _parameter(parameter, unit):
     raw = _read(lambda: parameter.value)
     value = None
     if type(raw) in (float, int) and isfinite(raw):
-        converted = degrees(raw) if unit == "deg" else raw * 10
+        converted = degrees(raw) if unit == "deg" else raw * 10 if unit == "mm" else raw
         if isfinite(converted):
             value = converted
     name = _read(lambda: parameter.name)
@@ -61,8 +66,11 @@ def _entity_summary(design, document_id, entity, allowed_types):
     kind = _type(entity)
     if kind not in allowed_types:
         return None
-    return {"type": kind, "name": _text(_read(lambda: entity.name)),
-            "ref": bounded_ref(design, document_id, entity)}
+    return _named_entity(design, document_id, entity, kind)
+
+
+def _named_entity(design, document_id, entity, kind):
+    return {"type": kind, "name": _text(_read(lambda: entity.name)), "ref": bounded_ref(design, document_id, entity)}
 
 
 def _start(definition, design, document_id):
@@ -121,44 +129,18 @@ def _fill_profiles(result, source, design, document_id):
             break
 
 
-def inspect_feature(doc, document_id, token):
-    from adsk.fusion import FeatureExtentTypes as Mode, FeatureHealthStates as Health, FeatureOperations as Operation
-
-    design = doc.design
-    feature = resolve_entity(design, token)
-    if _read(lambda: feature.objectType) != EXTRUDE_TYPE:
-        raise InspectionError("expected_supported_feature")
-    native = _read(lambda: feature.nativeObject)
-    if native is not None:
-        feature = native
-    component = _read(lambda: feature.parentComponent)
-    if _read(lambda: component.parentDesign) != design:
-        raise InspectionError("expected_feature_owned_by_target_design")
+def _inspect_extrusion(result, feature, design, document_id):
+    from adsk.fusion import FeatureExtentTypes as Mode, FeatureOperations as Operation
 
     operations = {Operation.NewBodyFeatureOperation: "new_body", Operation.NewComponentFeatureOperation: "new_component",
                   Operation.JoinFeatureOperation: "join", Operation.CutFeatureOperation: "cut",
                   Operation.IntersectFeatureOperation: "intersect"}
-    health_states = {Health.HealthyFeatureHealthState: "healthy", Health.WarningFeatureHealthState: "warning",
-                     Health.ErrorFeatureHealthState: "error", Health.SuppressedFeatureHealthState: "suppressed",
-                     Health.RolledBackFeatureHealthState: "rolled_back"}
     modes = {Mode.OneSideFeatureExtentType: "one_sided", Mode.TwoSidesFeatureExtentType: "two_sided",
              Mode.SymmetricFeatureExtentType: "symmetric"}
-    health = health_states.get(_read(lambda: feature.healthState), "unknown")
-    parametric = _bool(_read(lambda: feature.isParametric))
-    if parametric is True:
-        timeline_item = _read(lambda: feature.timelineObject)
-        if _read(lambda: timeline_item.isSuppressed) is True:
-            health = "suppressed"
-        elif _read(lambda: timeline_item.isRolledBack) is True:
-            health = "rolled_back"
-    result = {"document_id": document_id, "document_name": _text(doc.name), "type": "ExtrudeFeature",
-              "name": _text(_read(lambda: feature.name)), "component_name": _text(_read(lambda: component.name)),
-              "operation": operations.get(_read(lambda: feature.operation)), "is_solid": _bool(_read(lambda: feature.isSolid)),
-              "parametric": parametric, "health": health,
-              "message": _text(_read(lambda: feature.errorOrWarningMessage)) if health in ("warning", "error") else None,
-              "profiles": {"total": None, "items": []}, "start": None, "extent_mode": None,
-              "extent_one": None, "extent_two": None, "taper_one": None, "taper_two": None}
-    if parametric is True:
+    result.update(operation=operations.get(_read(lambda: feature.operation)), is_solid=_bool(_read(lambda: feature.isSolid)),
+                  profiles={"total": None, "items": []}, start=None, extent_mode=None,
+                  extent_one=None, extent_two=None, taper_one=None, taper_two=None)
+    if result["parametric"] is True:
         mode = modes.get(_read(lambda: feature.extentType))
         if mode == "symmetric":
             first = _read(lambda: feature.symmetricExtent)
@@ -172,4 +154,143 @@ def inspect_feature(doc, document_id, token):
             result.update(extent_two=_extent(_read(lambda: feature.extentTwo), design, document_id, mode),
                           taper_two=_parameter(_read(lambda: feature.taperAngleTwo), "deg"))
         _fill_profiles(result, _read(lambda: feature.profile), design, document_id)
+
+
+def _fillet_entities(collection, summary, budget, read_item):
+    for index in range(min(summary["total"] or 0, MAX_FILLET_ITEMS)):
+        entity = _read(lambda: collection.item(index))
+        item = read_item(entity)
+        if item is not None and not budget.append(summary["items"], {**item, "index": index}):
+            break
+
+
+def _fillet_inputs(edge_set, design, document_id, *, before_feature, variable):
+    from adsk.fusion import Feature
+
+    # The native edges getter requires the marker immediately before this feature.
+    # A matching token in the current design is not evidence for a historical input.
+    collection = _read(lambda: edge_set.edges) if before_feature else None
+    result = {"total": _read(lambda: collection.count), "items": []}
+
+    def input_item(entity):
+        kind = _type(entity)
+        if not kind:
+            return None
+        role = {"BRepEdge": "edge", "BRepFace": "face"}.get(kind)
+        if role is None and not variable and _read(lambda: Feature.cast(entity)) is not None:
+            role = "feature"
+        if role is None or variable and role != "edge":
+            return None
+        return {**_named_entity(design, document_id, entity, kind), "role": role}
+
+    _fillet_entities(collection, result, ResultBudget(result, max_bytes=FILLET_INPUT_BYTES), input_item)
+    return result
+
+
+def _fillet_length(parameter):
+    value = _parameter(parameter, "mm")
+    if value and value["value"] is not None and value["value"] < 0:
+        value["value"] = None
+    return value
+
+
+def _fillet_stations(edge_set):
+    positions = _read(lambda: edge_set.midPositions)
+    radii = _read(lambda: edge_set.midRadii)
+    count = _read(lambda: positions.count)
+    result = {"total": count if count == _read(lambda: radii.count) else None, "items": []}
+    budget = ResultBudget(result, max_bytes=FILLET_STATION_BYTES)
+    for index in range(min(result["total"] or 0, MAX_FILLET_ITEMS)):
+        position = _parameter(_read(lambda: positions.item(index)), "fraction")
+        radius = _fillet_length(_read(lambda: radii.item(index)))
+        if position and position["value"] is not None and not 0 <= position["value"] <= 1:
+            position["value"] = None
+        if not budget.append(result["items"], {"index": index, "position": position, "radius": radius}):
+            break
+    return result
+
+
+def _fillet_set(edge_set, design, document_id, index, before_feature, continuities):
+    native_type = _type(edge_set)
+    if not native_type:
+        return None
+    kinds = {"ConstantRadiusFilletEdgeSet": "constant_radius", "VariableRadiusFilletEdgeSet": "variable_radius",
+             "ChordLengthFilletEdgeSet": "chord_length"}
+    kind = kinds.get(native_type, "unsupported")
+    row = {"index": index, "kind": kind, "is_tangent_chain": _bool(_read(lambda: edge_set.isTangentChain)),
+           "continuity": continuities.get(_read(lambda: edge_set.continuity))}
+    if kind == "unsupported":
+        return {**row, "type": native_type}
+    row["inputs"] = _fillet_inputs(edge_set, design, document_id, before_feature=before_feature,
+                                    variable=kind == "variable_radius")
+    if kind == "constant_radius":
+        row["radius"] = _fillet_length(_read(lambda: edge_set.radius))
+    elif kind == "variable_radius":
+        row.update(start_radius=_fillet_length(_read(lambda: edge_set.startRadius)),
+                   end_radius=_fillet_length(_read(lambda: edge_set.endRadius)), stations=_fillet_stations(edge_set))
+    else:
+        row["chord_length"] = _fillet_length(_read(lambda: edge_set.chordLength))
+    return row
+
+
+def _inspect_fillet(result, feature, design, document_id, timeline_item):
+    from adsk.fusion import FilletFeatureTypes as Type, SurfaceContinuityTypes as Continuity
+
+    kinds = {Type.FilletFeatureType: "regular", Type.RuleFilletFeatureType: "rule",
+             Type.FullRoundFilletFeatureType: "full_round"}
+    continuities = {Continuity.ConnectedSurfaceContinuityType: "g0", Continuity.TangentSurfaceContinuityType: "g1",
+                    Continuity.CurvatureSurfaceContinuityType: "g2"}
+    kind = kinds.get(_read(lambda: feature.filletFeatureType))
+    parametric = result["parametric"] is True
+    item_index = _read(lambda: timeline_item.index)
+    marker = _read(lambda: design.timeline.markerPosition) if item_index is not None else None
+    before_feature = parametric and item_index is not None and item_index >= 0 and marker == item_index
+    sets = _read(lambda: feature.edgeSets) if parametric and kind not in ("rule", "full_round") else None
+    faces = _read(lambda: feature.faces)
+    edge_sets = {"total": _read(lambda: sets.count), "items": []}
+    generated_faces = {"total": _read(lambda: faces.count), "items": []}
+    result.update(fillet_kind=kind, rolling_ball_corner=_bool(_read(lambda: feature.isRollingBallCorner)),
+                  inputs_at_feature_start=before_feature, edge_sets=edge_sets, generated_faces=generated_faces)
+    budget = ResultBudget(result)
+    for index in range(min(edge_sets["total"] or 0, MAX_FILLET_ITEMS)):
+        row = _fillet_set(_read(lambda: sets.item(index)), design, document_id, index, before_feature, continuities)
+        if row and not budget.append(edge_sets["items"], row):
+            break
+    _fillet_entities(faces, generated_faces, budget,
+                     lambda entity: _entity_summary(design, document_id, entity, ("BRepFace",)))
+
+
+def inspect_feature(doc, document_id, token):
+    from adsk.fusion import FeatureHealthStates as Health
+
+    design = doc.design
+    feature = resolve_entity(design, token)
+    feature_type = _read(lambda: feature.objectType)
+    if feature_type not in SUPPORTED_FEATURE_TYPES:
+        raise InspectionError("expected_supported_feature")
+    native = _read(lambda: feature.nativeObject)
+    if native is not None:
+        feature = native
+    component = _read(lambda: feature.parentComponent)
+    if _read(lambda: component.parentDesign) != design:
+        raise InspectionError("expected_feature_owned_by_target_design")
+
+    health_states = {Health.HealthyFeatureHealthState: "healthy", Health.WarningFeatureHealthState: "warning",
+                     Health.ErrorFeatureHealthState: "error", Health.SuppressedFeatureHealthState: "suppressed",
+                     Health.RolledBackFeatureHealthState: "rolled_back"}
+    health = health_states.get(_read(lambda: feature.healthState), "unknown")
+    parametric = _bool(_read(lambda: feature.isParametric))
+    timeline_item = _read(lambda: feature.timelineObject) if parametric is True else None
+    if _read(lambda: timeline_item.isSuppressed) is True:
+        health = "suppressed"
+    elif _read(lambda: timeline_item.isRolledBack) is True:
+        health = "rolled_back"
+    result = {"document_id": document_id, "document_name": _text(doc.name), "type": feature_type.split("::")[-1],
+              "name": _text(_read(lambda: feature.name)), "component_name": _text(_read(lambda: component.name)),
+              "parametric": parametric, "health": health,
+              "message": _text(_read(lambda: feature.errorOrWarningMessage)) if health in ("warning", "error") else None}
+    if feature_type == EXTRUDE_TYPE:
+        _inspect_extrusion(result, feature, design, document_id)
+    else:
+        _inspect_fillet(result, feature, design, document_id, timeline_item)
     return result

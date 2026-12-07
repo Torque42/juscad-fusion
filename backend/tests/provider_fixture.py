@@ -223,16 +223,20 @@ async def respond(body: dict, request: Request):
                 output = reply(f'Checked {len(result["samples"])} positions; restored.')
         elif inputs[-2]["name"] == "list_timeline":
             args = json.loads(inputs[-2]["arguments"])
-            if prompt == "what defines the Cut extrusion":
+            if prompt in ("what defines the Cut extrusion", "inspect the Edge Round fillet"):
                 output = call("inspect_feature", feature_ref=result["entries"][0]["ref"])
             elif result["next_offset"] is None:
                 output = reply(f'{result["document_name"]}: {result["warnings"]} warnings and {result["errors"]} errors.')
             else:
                 output = call("list_timeline", **(args | {"offset": result["next_offset"]}))
         elif inputs[-2]["name"] == "inspect_feature":
-            sketch = result["profiles"]["items"][0]["sketch"]["name"]
-            expression = result["extent_one"]["distance"]["expression"]
-            output = reply(f"{result['name']} uses {sketch} and is driven by {expression}.")
+            if result["type"] == "FilletFeature":
+                radius = result["edge_sets"]["items"][0]["radius"]["value"]
+                output = reply(f"{result['name']} uses a {radius:g} mm radius.")
+            else:
+                sketch = result["profiles"]["items"][0]["sketch"]["name"]
+                expression = result["extent_one"]["distance"]["expression"]
+                output = reply(f"{result['name']} uses {sketch} and is driven by {expression}.")
         elif inputs[-2]["name"] == "list_sketches":
             args = json.loads(inputs[-2]["arguments"])
             if prompt == "what constrains sketch Layout":
@@ -370,7 +374,7 @@ async def respond(body: dict, request: Request):
     elif prompt == "check timeline issues":
         start = json.loads(inputs[-2]["content"])
         output = call("list_timeline", target_document_id=start["starting_document_id"], filter="issues", offset=0)
-    elif prompt == "what defines the Cut extrusion":
+    elif prompt in ("what defines the Cut extrusion", "inspect the Edge Round fillet"):
         start = json.loads(inputs[-2]["content"])
         output = call("list_timeline", target_document_id=start["starting_document_id"], filter="all", offset=0)
     elif prompt == "which sketches are underconstrained":

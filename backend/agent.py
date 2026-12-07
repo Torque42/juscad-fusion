@@ -22,7 +22,7 @@ from .files import (
     CataloguePage, ConfigurationSwitch, LinkedInsertion, OpenedDesign, Replacement,
     valid_configuration_page, valid_insert_offset,
 )
-from .features import valid_feature
+from .features import TIMELINE_FEATURE_TYPES, valid_feature
 from .angle import AngleResult
 from .distance import DistanceResult
 from .duplicate_placements import valid_duplicate_placements
@@ -132,11 +132,13 @@ TOOL_DESCRIPTIONS = {
                      "truncated diagnostics when relevant. Suppressed and rolled-back features are excluded from current computation. "
                      "An index is a zero-based Fusion timeline position. A non-null group_index is the child position in a collapsed group. "
                      "Supported feature entries may include an exact reference for inspect_feature.",
-    "inspect_feature": "Read the recorded definition of an extrusion in an open Fusion design. Use an exact feature reference "
-                       "from list_timeline or get_selection. Reports operation, input profiles or faces, start and side extents, "
+    "inspect_feature": "Read the recorded definition of an extrusion or fillet in an open Fusion design. Use an exact feature "
+                       "reference from list_timeline or get_selection. For extrusions, reports operation, input profiles or faces, start and side extents, "
                        "and available parameter names, expressions and values in mm or degrees. For a symmetric extent, "
                        "full_length indicates whether the value is the total span or the length on each side. "
                        "To-object and through-all specify how Fusion terminates the extrusion. "
+                       "For fillets, reports edge sets, constant radius, variable radius stations, or chord length, "
+                       "and available generated faces. Original fillet inputs are available only with the timeline already at the feature start. "
                        "A nonparametric feature can lack the original definition. This is a read-only inspection.",
     "list_sketches": "Read Fusion's recorded sketch constraint and health status in an open design. "
                      "Lists sketch names and owning component definitions exposed at the current timeline position, excluding linked designs. "
@@ -872,6 +874,7 @@ async def execute(store, session, run, name, args, target_name=None, assistant_t
                         command["include_sketch_refs"] = True
                     if name == "list_timeline":
                         command["include_feature_refs"] = True
+                        command["feature_ref_types"] = sorted(TIMELINE_FEATURE_TYPES)
                     if target is not None:
                         command["target_document_id"] = target
                 else:

@@ -412,8 +412,9 @@ class FusionAdapter:
             if tool == "check_target_interference":
                 return check_target_interference(doc, target, arguments["tokens"])
             if tool == "list_timeline":
+                feature_ref_types = arguments.get("feature_ref_types", ())
                 return list_timeline(doc, arguments["filter"], arguments["offset"],
-                                     ref_document_id=target if arguments.get("include_refs", False) else None)
+                                     ref_document_id=target if feature_ref_types else None, feature_ref_types=feature_ref_types)
             if tool == "list_sketches":
                 return list_sketches(doc, arguments["filter"], arguments["offset"], target,
                                      include_refs=arguments.get("include_refs", False))

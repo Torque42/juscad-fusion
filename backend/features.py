@@ -1,10 +1,13 @@
-"""Validate bounded extrusion definitions and their document-scoped references."""
+"""Validate bounded feature definitions and their document-scoped references."""
 
-from typing import Annotated, Literal
+from typing import Annotated, Generic, Literal, TypeVar
 
 from pydantic import Field, FiniteFloat, model_validator
 
 from .tool_results import EntityRef, ToolResultField, fits_result_budget
+
+
+IndexedItem = TypeVar("IndexedItem")
 
 
 class FeatureEntity(ToolResultField):
@@ -25,15 +28,15 @@ class ExtrusionInput(FeatureEntity):
         return self
 
 
-class ExtrusionInputs(ToolResultField):
+class IndexedCollection(ToolResultField, Generic[IndexedItem]):
     total: int | None = Field(ge=0)
-    items: list[ExtrusionInput] = Field(max_length=100)
+    items: list[IndexedItem] = Field(max_length=100)
 
     @model_validator(mode="after")
     def check_indices(self):
         indices = [row.index for row in self.items]
         if indices != sorted(set(indices)) or any(index >= (self.total or 0) for index in indices):
-            raise ValueError("Invalid input profile positions")
+            raise ValueError("Invalid native collection positions")
         return self
 
 
@@ -115,18 +118,27 @@ Extent = Annotated[DistanceExtent | SymmetricExtent | ThroughAllExtent | ObjectE
                    Field(discriminator="kind")]
 
 
-class Extrusion(ToolResultField):
+class FeatureInspection(ToolResultField):
     document_id: str = Field(min_length=1)
     document_name: str | None = Field(max_length=256)
-    type: Literal["ExtrudeFeature"]
     name: str | None = Field(max_length=256)
     component_name: str | None = Field(max_length=256)
-    operation: Literal["new_body", "new_component", "join", "cut", "intersect"] | None
-    is_solid: bool | None
     parametric: bool | None
     health: Literal["healthy", "warning", "error", "suppressed", "rolled_back", "unknown"]
     message: str | None = Field(max_length=256)
-    profiles: ExtrusionInputs
+
+    @model_validator(mode="after")
+    def check_health(self):
+        if self.message is not None and self.health not in ("warning", "error"):
+            raise ValueError("Only warning and error states carry a diagnostic")
+        return self
+
+
+class Extrusion(FeatureInspection):
+    type: Literal["ExtrudeFeature"]
+    operation: Literal["new_body", "new_component", "join", "cut", "intersect"] | None
+    is_solid: bool | None
+    profiles: IndexedCollection[ExtrusionInput]
     start: Start | None
     extent_mode: Literal["one_sided", "two_sided", "symmetric"] | None
     extent_one: Extent | None
@@ -136,8 +148,6 @@ class Extrusion(ToolResultField):
 
     @model_validator(mode="after")
     def check_definition(self):
-        if self.message is not None and self.health not in ("warning", "error"):
-            raise ValueError("Only warning and error states carry a diagnostic")
         if self.parametric is not True and (self.profiles.total is not None or any(part is not None for part in (
                 self.start, self.extent_mode, self.extent_one, self.extent_two, self.taper_one, self.taper_two))):
             raise ValueError("The recorded parametric definition is unavailable")
@@ -156,7 +166,110 @@ class Extrusion(ToolResultField):
         return self
 
 
+class FilletLength(LengthParameter):
+    value: FiniteFloat | None = Field(ge=0)
+
+
+class FilletPosition(FeatureParameter):
+    unit: Literal["fraction"]
+    value: FiniteFloat | None = Field(ge=0, le=1)
+
+
+class FilletStation(ToolResultField):
+    index: int = Field(ge=0)
+    position: FilletPosition | None
+    radius: FilletLength | None
+
+
+class FilletEntity(FeatureEntity):
+    index: int = Field(ge=0)
+
+
+class FilletFace(FilletEntity):
+    type: Literal["BRepFace"]
+
+
+class FilletInput(FilletEntity):
+    role: Literal["edge", "face", "feature"]
+
+    @model_validator(mode="after")
+    def check_role(self):
+        if self.role != {"BRepEdge": "edge", "BRepFace": "face"}.get(self.type, "feature"):
+            raise ValueError("Fillet input role and entity type disagree")
+        return self
+
+
+class FilletSet(ToolResultField):
+    index: int = Field(ge=0)
+    is_tangent_chain: bool | None
+    continuity: Literal["g0", "g1", "g2"] | None
+
+
+class FilletSetWithInputs(FilletSet):
+    inputs: IndexedCollection[FilletInput]
+
+
+class ConstantRadiusSet(FilletSetWithInputs):
+    kind: Literal["constant_radius"]
+    radius: FilletLength | None
+
+
+class VariableRadiusSet(FilletSetWithInputs):
+    kind: Literal["variable_radius"]
+    start_radius: FilletLength | None
+    end_radius: FilletLength | None
+    stations: IndexedCollection[FilletStation]
+
+
+class ChordLengthSet(FilletSetWithInputs):
+    kind: Literal["chord_length"]
+    chord_length: FilletLength | None
+
+
+class UnsupportedFilletSet(FilletSet):
+    kind: Literal["unsupported"]
+    type: str = Field(min_length=1)
+
+
+EdgeSet = Annotated[ConstantRadiusSet | VariableRadiusSet | ChordLengthSet | UnsupportedFilletSet,
+                    Field(discriminator="kind")]
+
+
+class Fillet(FeatureInspection):
+    type: Literal["FilletFeature"]
+    fillet_kind: Literal["regular", "rule", "full_round"] | None
+    rolling_ball_corner: bool | None
+    inputs_at_feature_start: bool
+    edge_sets: IndexedCollection[EdgeSet]
+    generated_faces: IndexedCollection[FilletFace]
+
+    @model_validator(mode="after")
+    def check_inputs(self):
+        if self.parametric is not True and self.inputs_at_feature_start:
+            raise ValueError("Original inputs require a parametric timeline feature")
+        if (self.parametric is not True or self.fillet_kind in ("rule", "full_round")) and self.edge_sets.total is not None:
+            raise ValueError("Regular edge sets are unavailable for this feature")
+        for edge_set in self.edge_sets.items:
+            if not isinstance(edge_set, FilletSetWithInputs):
+                continue
+            if not self.inputs_at_feature_start and edge_set.inputs.total is not None:
+                raise ValueError("Original inputs are unavailable at this timeline position")
+            if isinstance(edge_set, VariableRadiusSet) and any(entity.role != "edge" for entity in edge_set.inputs.items):
+                raise ValueError("Variable-radius fillets require edge inputs")
+        return self
+
+
+FEATURE_MODELS = {"ExtrudeFeature": Extrusion, "FilletFeature": Fillet}
+TIMELINE_FEATURE_TYPES = frozenset(f"adsk::fusion::{kind}" for kind in FEATURE_MODELS)
+
+
 def feature_entities(result):
+    if result["type"] == "FilletFeature":
+        yield from result["generated_faces"]["items"]
+        for edge_set in result["edge_sets"]["items"]:
+            if "inputs" in edge_set:
+                yield from edge_set["inputs"]["items"]
+        return
     for item in result["profiles"]["items"]:
         yield item
         if item.get("sketch") is not None:
@@ -168,7 +281,9 @@ def feature_entities(result):
 
 def valid_feature(result, target):
     try:
-        if not fits_result_budget(result) or Extrusion.model_validate(result).document_id != target:
+        if not isinstance(result, dict) or not fits_result_budget(result):
+            return False
+        if FEATURE_MODELS[result["type"]].model_validate(result).document_id != target:
             return False
         return all(entity["ref"] is None or entity["ref"]["document_id"] == target for entity in feature_entities(result))
     except (ValueError, TypeError, KeyError, RecursionError):

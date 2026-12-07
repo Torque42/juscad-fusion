@@ -8,6 +8,26 @@ from backend.inspection import returned_refs
 
 
 class DocumentResultTests(unittest.TestCase):
+    def test_fillet_returns_only_evidenced_geometry_and_valid_native_station_units(self):
+        face = dict(index=0, type="BRepFace", name=None, ref=dict(document_id="a", entity_token="face"))
+        radius = dict(name="d3", expression="2 mm", value=2, unit="mm")
+        fraction = dict(name="d4", expression="0.5", value=.5, unit="fraction")
+        station = dict(index=0, position=fraction, radius=radius)
+        edge_set = dict(index=0, kind="variable_radius", is_tangent_chain=False, continuity="g1",
+                        start_radius=radius, end_radius=radius, stations=dict(total=1, items=[station]),
+                        inputs=dict(total=None, items=[]))
+        result = dict(document_id="a", document_name="Design", type="FilletFeature", name="Round", component_name="Plate",
+                      parametric=True, health="healthy", message=None, fillet_kind="regular", rolling_ball_corner=True,
+                      inputs_at_feature_start=False, edge_sets=dict(total=1, items=[edge_set]),
+                      generated_faces=dict(total=1, items=[face]))
+        self.assertTrue(valid_result("inspect_feature", result, "a"))
+        self.assertEqual(list(returned_refs("inspect_feature", result)), [face["ref"]])
+        for bad in (edge_set | {"inputs": dict(total=0, items=[])},
+                    edge_set | {"stations": dict(total=1, items=[station | {"position": fraction | {"value": 1.1}}])}):
+            self.assertFalse(valid_result("inspect_feature", result | {"edge_sets": dict(total=1, items=[bad])}, "a"))
+        foreign = face | {"ref": face["ref"] | {"document_id": "b"}}
+        self.assertFalse(valid_result("inspect_feature", result | {"generated_faces": dict(total=1, items=[foreign])}, "a"))
+
     def test_feature_scope_and_termination_definitions_are_checked(self):
         ref = {"document_id": "a", "entity_token": "extrude"}
         args = {"feature_ref": ref}

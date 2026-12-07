@@ -594,6 +594,39 @@ class RunTests(BackendServerCase):
         self.assertNotIn("document_id", feature["result"])
         self.assertNotIn("ref", feature["result"]["profiles"]["items"][0]["sketch"])
 
+    async def test_fillet_timeline_ref_preserves_the_result_while_redacting_nested_refs(self):
+        ws, _, adapter = await self.connect_design()
+        _, turn = await self.submit(adapter, "inspect the Edge Round fillet")
+        run = turn["run_id"]
+        command = json.loads(await asyncio.wait_for(ws.recv(), 4))
+        self.assertEqual((command["tool"], command["target_document_id"], command["include_feature_refs"]),
+                         ("list_timeline", "a", True))
+        self.assertIn("adsk::fusion::FilletFeature", command["feature_ref_types"])
+        ref = {"document_id": "a", "entity_token": "fillet-token"}
+        await self.send(ws, "tool_result", run_id=run, tool_call_id=command["tool_call_id"], result={
+            "document_name": "Housing_A", "filter": "all", "timeline_status": "available", "total": 1,
+            "warnings": 0, "errors": 0, "unknown_health": 0, "unreadable_groups": 0, "next_offset": None,
+            "entries": [dict(index=0, group_index=None, name="Edge Round", type="adsk::fusion::FilletFeature",
+                             health="healthy", message=None, ref=ref)],
+        })
+        command = json.loads(await asyncio.wait_for(ws.recv(), 4))
+        self.assertEqual((command["tool"], command["target_document_id"], command["arguments"]),
+                         ("inspect_feature", "a", {"entity_token": "fillet-token"}))
+        await self.send(ws, "tool_result", run_id=run, tool_call_id=command["tool_call_id"], result={
+            "document_id": "a", "document_name": "Housing_A", "type": "FilletFeature", "name": "Edge Round",
+            "component_name": "Housing", "parametric": True, "health": "healthy", "message": None,
+            "fillet_kind": "regular", "rolling_ball_corner": True, "inputs_at_feature_start": False,
+            "edge_sets": {"total": 1, "items": [
+                dict(index=0, kind="constant_radius", continuity="g1", is_tangent_chain=False,
+                     inputs=dict(total=None, items=[]), radius=dict(name="d4", value=2, unit="mm", expression="2 mm"))]},
+            "generated_faces": {"total": 1, "items": [dict(index=0, type="BRepFace", name=None,
+                                                          ref=ref | {"entity_token": "face"})]},
+        })
+        record = await self.state(run, "completed")
+        self.assertEqual(record["answer"], "Edge Round uses a 2 mm radius.")
+        detail = record["tool_calls"][1]["result"]
+        self.assertNotIn("ref", detail["generated_faces"]["items"][0])
+
     async def test_sketch_pages_keep_the_filter_and_original_document(self):
         ws, _, adapter = await self.connect_design()
         _, turn = await self.submit(adapter, "which sketches are underconstrained")

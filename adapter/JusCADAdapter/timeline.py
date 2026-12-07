@@ -15,13 +15,13 @@ def _read(get):
         return None
 
 
-def _page_row(item, index, child, health, design, document_id):
+def _page_row(item, index, child, health, design, document_id, feature_ref_types):
     entity = _read(lambda: item.entity)
     row = {"index": index, "group_index": child, "name": _read(lambda: item.name),
            "type": _read(lambda: entity.objectType), "health": health, "message": None}
     if health in ("warning", "error"):
         row["message"] = _read(lambda: item.errorOrWarningMessage)
-    if document_id is not None and row["type"] == EXTRUDE_TYPE:
+    if document_id is not None and row["type"] in feature_ref_types:
         row["ref"] = bounded_ref(design, document_id, entity)
     return row
 
@@ -39,7 +39,7 @@ def _fit_first_row(row, budget):
     return size
 
 
-def list_timeline(doc, view, offset, *, ref_document_id=None):
+def list_timeline(doc, view, offset, *, ref_document_id=None, feature_ref_types=(EXTRUDE_TYPE,)):
     from adsk.fusion import DesignTypes, FeatureHealthStates as State, TimelineGroup
 
     labels = {State.HealthyFeatureHealthState: "healthy", State.WarningFeatureHealthState: "warning",
@@ -81,7 +81,7 @@ def list_timeline(doc, view, offset, *, ref_document_id=None):
         if len(rows) == PAGE_SIZE:
             result["next_offset"] = matched - 1
             return
-        row = _page_row(item, index, child, health, design, ref_document_id)
+        row = _page_row(item, index, child, health, design, ref_document_id, feature_ref_types)
         size = json_size(row) + bool(rows)
         if rows and size > budget:
             result["next_offset"] = matched - 1

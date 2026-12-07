@@ -73,6 +73,12 @@ class TimelineTests(unittest.TestCase):
         row, = list_timeline(doc, "issues", 0, ref_document_id="design")["entries"]
         self.assertEqual((row["index"], row["group_index"], row["ref"]),
                          (0, 1, {"document_id": "design", "entity_token": "extrusion"}))
+        child.entity.objectType = "adsk::fusion::FilletFeature"
+        previous, = list_timeline(doc, "issues", 0, ref_document_id="design")["entries"]
+        self.assertNotIn("ref", previous)
+        fillet, = list_timeline(doc, "issues", 0, ref_document_id="design",
+                               feature_ref_types=("adsk::fusion::FilletFeature",))["entries"]
+        self.assertEqual(fillet["ref"], row["ref"])
 
     def test_unknown_health_and_unreadable_group_are_reported(self):
         doc = Object(name="Design", design=Object(designType=1, timeline=Collection([

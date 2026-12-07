@@ -13,6 +13,10 @@ def native(kind, **properties):
     return Object(objectType=f"adsk::fusion::{kind}", **properties)
 
 
+def items(*values):
+    return Object(count=len(values), item=values.__getitem__)
+
+
 class FeatureTests(unittest.TestCase):
     def setUp(self):
         fusion = Object(
@@ -21,6 +25,10 @@ class FeatureTests(unittest.TestCase):
                                      NewBodyFeatureOperation=3, NewComponentFeatureOperation=4),
             FeatureHealthStates=Object(HealthyFeatureHealthState=0, WarningFeatureHealthState=1, ErrorFeatureHealthState=2,
                                        SuppressedFeatureHealthState=3, RolledBackFeatureHealthState=4),
+            FilletFeatureTypes=Object(FilletFeatureType=0, RuleFilletFeatureType=1, FullRoundFilletFeatureType=2),
+            SurfaceContinuityTypes=Object(ConnectedSurfaceContinuityType=0, TangentSurfaceContinuityType=1,
+                                          CurvatureSurfaceContinuityType=2),
+            Feature=Object(cast=lambda entity: entity if getattr(entity, "native_feature", False) else None),
         )
         stub = patch.dict(sys.modules, {"adsk": Object(fusion=fusion), "adsk.fusion": fusion})
         stub.start()
@@ -84,6 +92,51 @@ class FeatureTests(unittest.TestCase):
         result = inspect_feature(self.doc, "a", "extrude")["extent_one"]
         self.assertEqual((result["kind"], result["body_solution"], result["is_chained"]), ("to_object", "far", True))
         self.assertNotIn("distance", result)
+
+    def test_fillet_settings_stay_available_after_original_input_edges_are_consumed(self):
+        edge = self.register("BRepEdge", "source")
+        face = self.register("BRepFace", "result")
+        edge_set = native("VariableRadiusFilletEdgeSet", isTangentChain=False, continuity=1, edges=items(edge),
+                          startRadius=Object(value=.1), endRadius=Object(value=.4),
+                          midPositions=items(Object(value=.75), Object(value=.25)),
+                          midRadii=items(Object(value=.3), Object(value=.2)))
+        marker = Object(markerPosition=8)
+        self.doc.design.timeline = marker
+        self.register("FilletFeature", "fillet", parentComponent=self.component, name="Round", isParametric=True,
+                      filletFeatureType=0, healthState=0, timelineObject=Object(index=4), faces=items(face),
+                      edgeSets=items(edge_set))
+        finished = inspect_feature(self.doc, "a", "fillet")
+        result_set, = finished["edge_sets"]["items"]
+        self.assertEqual(result_set["inputs"], {"total": None, "items": []})
+        self.assertEqual(finished["generated_faces"]["items"][0]["ref"]["entity_token"], "result")
+        self.assertEqual([(row["position"]["value"], row["radius"]["value"]) for row in result_set["stations"]["items"]],
+                         [(.75, 3), (.25, 2)])
+        self.assertEqual(marker.markerPosition, 8)
+        marker.markerPosition = 4
+        at_start = inspect_feature(self.doc, "a", "fillet")
+        self.assertIs(at_start["inputs_at_feature_start"], True)
+        self.assertEqual(at_start["edge_sets"]["items"][0]["inputs"]["items"][0]["ref"]["entity_token"], "source")
+        self.assertEqual(marker.markerPosition, 4)
+
+    def test_fillet_never_pairs_inconsistent_station_lists_or_invents_direct_history(self):
+        edge_set = native("VariableRadiusFilletEdgeSet", midPositions=items(Object(value=.25)), midRadii=items())
+        feature = self.register("FilletFeature", "fillet", parentComponent=self.component, name="Round", isParametric=True,
+                                filletFeatureType=0, healthState=0, faces=items(), edgeSets=items(edge_set))
+        result = inspect_feature(self.doc, "a", "fillet")
+        self.assertEqual(result["edge_sets"]["items"][0]["stations"], {"total": None, "items": []})
+        feature.isParametric = False
+        self.assertEqual(inspect_feature(self.doc, "a", "fillet")["edge_sets"], {"total": None, "items": []})
+
+    def test_fillet_inputs_recognize_native_feature_subclasses(self):
+        body_feature = self.register("CopyPasteBody", "paste", native_feature=True)
+        unsupported = self.register("Occurrence", "occurrence")
+        edge_set = native("ChordLengthFilletEdgeSet", edges=items(body_feature, unsupported))
+        self.doc.design.timeline = Object(markerPosition=2)
+        self.register("FilletFeature", "fillet", parentComponent=self.component, isParametric=True,
+                      filletFeatureType=0, timelineObject=Object(index=2), edgeSets=items(edge_set))
+        inputs = inspect_feature(self.doc, "a", "fillet")["edge_sets"]["items"][0]["inputs"]
+        self.assertEqual(inputs["total"], 2)
+        self.assertEqual([(row["type"], row["role"]) for row in inputs["items"]], [("CopyPasteBody", "feature")])
 
     def test_multiple_profile_results_preserve_native_count_in_a_bounded_result(self):
         sketch = self.register("Sketch", "齒" * 700, name="⚙" * 512)
