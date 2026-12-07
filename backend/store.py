@@ -11,6 +11,7 @@ from .diagnostics import event
 from .documents import DOCUMENT_STATUS_FIELDS
 from .assembly_checks import pilot_check_result
 from .body_topology import BODY_TOPOLOGY_PAGES
+from .features import feature_entities
 from .inspection import pilot_inspection
 from .tool_results import model_json
 
@@ -573,9 +574,15 @@ class RunStore:
                 if record["name"] in ("list_parameters", "list_joints", "list_timeline", "list_sketches",
                                       "list_component_links", "set_parameter"):
                     record["arguments"].pop("target_document_id", None)
-                if record["name"] == "list_sketches" and record["result"] is not None:
-                    for sketch in record["result"]["entries"]:
-                        sketch.pop("ref", None)
+                if record["name"] in ("list_sketches", "list_timeline") and record["result"] is not None:
+                    for row in record["result"]["entries"]:
+                        row.pop("ref", None)
+                if record["name"] == "inspect_feature":
+                    record["arguments"].pop("feature_ref", None)
+                    if record["result"] is not None:
+                        record["result"].pop("document_id", None)
+                        for entity in feature_entities(record["result"]):
+                            entity.pop("ref", None)
                 if record["name"] == "list_sketch_entities":
                     record["arguments"].pop("sketch_ref", None)
                     if record["result"] is not None:

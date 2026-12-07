@@ -1,0 +1,100 @@
+import sys
+import unittest
+from math import radians
+from types import SimpleNamespace as Object
+from unittest.mock import patch
+
+from adapter.JusCADAdapter.features import inspect_feature
+from adapter.JusCADAdapter.inspection import InspectionError
+from adapter.JusCADAdapter.result_budget import MAX_BYTES, json_size
+
+
+def native(kind, **properties):
+    return Object(objectType=f"adsk::fusion::{kind}", **properties)
+
+
+class FeatureTests(unittest.TestCase):
+    def setUp(self):
+        fusion = Object(
+            FeatureExtentTypes=Object(OneSideFeatureExtentType=0, TwoSidesFeatureExtentType=1, SymmetricFeatureExtentType=2),
+            FeatureOperations=Object(JoinFeatureOperation=0, CutFeatureOperation=1, IntersectFeatureOperation=2,
+                                     NewBodyFeatureOperation=3, NewComponentFeatureOperation=4),
+            FeatureHealthStates=Object(HealthyFeatureHealthState=0, WarningFeatureHealthState=1, ErrorFeatureHealthState=2,
+                                       SuppressedFeatureHealthState=3, RolledBackFeatureHealthState=4),
+        )
+        stub = patch.dict(sys.modules, {"adsk": Object(fusion=fusion), "adsk.fusion": fusion})
+        stub.start()
+        self.addCleanup(stub.stop)
+        self.entities = {}
+        design = Object(findEntityByToken=lambda token: self.entities.get(token, []))
+        self.doc = Object(name="Design", design=design)
+        self.component = Object(name="Plate", parentDesign=design)
+
+    def register(self, kind, token, **properties):
+        entity = native(kind, entityToken=token, **properties)
+        self.entities[token] = [entity]
+        return entity
+
+    def extrude(self, **updates):
+        return self.register("ExtrudeFeature", "extrude", **(dict(name="Cut plate", parentComponent=self.component,
+            isParametric=True, healthState=0, operation=1, isSolid=True,
+            startExtent=native("ProfilePlaneStartDefinition"), extentType=0) | updates))
+
+    def test_two_sides_keep_signed_parameter_and_termination_object_distinct(self):
+        sketch = self.register("Sketch", "layout", name="Layout")
+        profile = self.register("Profile", "profile", parentSketch=sketch)
+        target = self.register("ConstructionPlane", "stop", name="Stop plane")
+        self.extrude(profile=profile, extentType=1, extentOne=native("DistanceExtentDefinition",
+                     distance=Object(value=1.5, expression="plateDepth", name="d1")),
+                     extentTwo=native("ToEntityExtentDefinition", entity=target, offset=Object(value=-0.1, name="d2")))
+        result = inspect_feature(self.doc, "a", "extrude")
+        self.assertEqual((result["operation"], result["extent_mode"]), ("cut", "two_sided"))
+        self.assertEqual(result["extent_one"]["distance"], {"value": 15, "name": "d1", "expression": "plateDepth", "unit": "mm"})
+        self.assertEqual(result["extent_two"]["offset"]["value"], -1)
+        self.assertEqual(result["extent_two"]["target"]["ref"]["entity_token"], "stop")
+        self.assertEqual(result["profiles"]["items"][0]["sketch"]["ref"]["entity_token"], "layout")
+
+    def test_direct_feature_withholds_definition_and_refs_must_resolve_to_owned_extrusions(self):
+        feature = self.extrude(isParametric=False, healthState=5)
+        output = inspect_feature(self.doc, "a", "extrude")
+        self.assertIs(output["parametric"], False)
+        self.assertEqual(output["profiles"], {"total": None, "items": []})
+        self.assertIsNone(output["extent_mode"])
+        feature.parentComponent.parentDesign = object()
+        for token, error in (("extrude", "expected_feature_owned_by_target_design"), ("stale", "entity_stale")):
+            with self.assertRaisesRegex(InspectionError, error):
+                inspect_feature(self.doc, "a", token)
+        self.register("Sketch", "wrong")
+        with self.assertRaisesRegex(InspectionError, "expected_supported_feature"):
+            inspect_feature(self.doc, "a", "wrong")
+
+    def test_symmetric_definition_uses_its_own_accessor_and_inactive_timeline_state(self):
+        self.extrude(extentType=2, timelineObject=Object(isSuppressed=False, isRolledBack=True),
+                     symmetricExtent=native("SymmetricExtentDefinition", isFullLength=True,
+                         distance=Object(value=2.5), taperAngle=Object(value=radians(-5))))
+        result = inspect_feature(self.doc, "a", "extrude")
+        self.assertEqual(result["health"], "rolled_back")
+        self.assertIs(result["extent_one"]["full_length"], True)
+        self.assertEqual(result["extent_one"]["distance"]["value"], 25)
+        self.assertAlmostEqual(result["taper_one"]["value"], -5)
+
+    def test_body_target_reports_chain_and_near_or_far_without_a_depth_value(self):
+        target = self.register("BRepBody", "body", name="Stop")
+        self.extrude(extentOne=native("ToEntityExtentDefinition", entity=target, isMinimumSolution=False, isChained=True))
+        result = inspect_feature(self.doc, "a", "extrude")["extent_one"]
+        self.assertEqual((result["kind"], result["body_solution"], result["is_chained"]), ("to_object", "far", True))
+        self.assertNotIn("distance", result)
+
+    def test_multiple_profile_results_preserve_native_count_in_a_bounded_result(self):
+        sketch = self.register("Sketch", "齒" * 700, name="⚙" * 512)
+        profiles = [self.register("Profile", f"{i}-" + "齒" * 700, parentSketch=sketch) for i in range(120)]
+        collection = native("ObjectCollection", count=len(profiles), item=profiles.__getitem__)
+        self.extrude(profile=collection, extentOne=native("ThroughAllExtentDefinition", isPositiveDirection=False))
+        result = inspect_feature(self.doc, "a", "extrude")
+        self.assertEqual(result["profiles"]["total"], 120)
+        count = len(result["profiles"]["items"])
+        self.assertGreater(count, 0)
+        self.assertLess(count, 120)
+        self.assertLessEqual(json_size(result), MAX_BYTES)
+        self.assertEqual([row["index"] for row in result["profiles"]["items"]], list(range(count)))
+        self.assertEqual(result["extent_one"], {"kind": "through_all", "positive_direction": False})

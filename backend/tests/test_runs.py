@@ -558,6 +558,42 @@ class RunTests(BackendServerCase):
                          [{"filter": "issues", "offset": 0}, {"filter": "issues", "offset": 1}])
         self.assertEqual([c["result"]["entries"][0] for c in record["tool_calls"]], [warning, error])
 
+    async def test_extrusion_inspection_uses_the_grouped_timeline_ref_across_tab_switches(self):
+        ws, _, adapter = await self.connect_design()
+        _, turn = await self.submit(adapter, "what defines the Cut extrusion")
+        run = turn["run_id"]
+        command = json.loads(await asyncio.wait_for(ws.recv(), 4))
+        self.assertEqual((command["tool"], command["target_document_id"]), ("list_timeline", "a"))
+        self.assertIs(command["include_feature_refs"], True)
+        ref = {"document_id": "a", "entity_token": "cut-token"}
+        await self.snapshot(ws, "b")
+        await self.send(ws, "tool_result", run_id=run, tool_call_id=command["tool_call_id"], result={
+            "document_name": "Housing_A", "filter": "all", "timeline_status": "available", "total": 1,
+            "warnings": 0, "errors": 0, "unknown_health": 0, "unreadable_groups": 0, "next_offset": None,
+            "entries": [dict(index=0, group_index=2, name="Cut", type="adsk::fusion::ExtrudeFeature",
+                             health="healthy", message=None, ref=ref)],
+        })
+        command = json.loads(await asyncio.wait_for(ws.recv(), 4))
+        self.assertEqual((command["tool"], command["target_document_id"], command["arguments"]),
+                         ("inspect_feature", "a", {"entity_token": "cut-token"}))
+        await self.send(ws, "tool_result", run_id=run, tool_call_id=command["tool_call_id"], result={
+            "document_id": "a", "document_name": "Housing_A", "type": "ExtrudeFeature", "name": "Cut",
+            "component_name": "Housing", "operation": "cut", "is_solid": True, "parametric": True,
+            "health": "healthy", "message": None, "profiles": {"total": 1, "items": [
+                dict(index=0, type="Profile", name=None, ref=None,
+                     sketch=dict(type="Sketch", name="Cut layout", ref=ref | {"entity_token": "sketch"}))]},
+            "start": {"kind": "profile_plane"}, "extent_mode": "one_sided", "extent_two": None, "taper_one": None,
+            "taper_two": None, "extent_one": {"kind": "distance", "distance": {
+                "name": "d1", "value": -12, "expression": "-plateDepth", "unit": "mm"}},
+        })
+        record = await self.state(run, "completed")
+        self.assertEqual(record["answer"], "Cut uses Cut layout and is driven by -plateDepth.")
+        timeline, feature = record["tool_calls"]
+        self.assertNotIn("ref", timeline["result"]["entries"][0])
+        self.assertNotIn("feature_ref", feature["arguments"])
+        self.assertNotIn("document_id", feature["result"])
+        self.assertNotIn("ref", feature["result"]["profiles"]["items"][0]["sketch"])
+
     async def test_sketch_pages_keep_the_filter_and_original_document(self):
         ws, _, adapter = await self.connect_design()
         _, turn = await self.submit(adapter, "which sketches are underconstrained")

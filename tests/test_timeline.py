@@ -61,6 +61,19 @@ class TimelineTests(unittest.TestCase):
                 result = list_timeline(doc, "all", 0)
                 self.assertEqual((result["timeline_status"], result["total"]), expected)
 
+    def test_collapsed_group_issues_offer_exact_feature_refs_on_opt_in(self):
+        child = feature("Extrusion", 1, "Missing profile")
+        child.entity = Object(objectType="adsk::fusion::ExtrudeFeature", entityToken="extrusion")
+        group = Collection([feature("Sketch", 0), child])
+        group.isGroup = True
+        doc = Object(name="Design", design=Object(designType=1, timeline=Collection([group]),
+                                                  findEntityByToken=lambda token: [child.entity] if token == "extrusion" else []))
+        legacy, = list_timeline(doc, "issues", 0)["entries"]
+        self.assertNotIn("ref", legacy)
+        row, = list_timeline(doc, "issues", 0, ref_document_id="design")["entries"]
+        self.assertEqual((row["index"], row["group_index"], row["ref"]),
+                         (0, 1, {"document_id": "design", "entity_token": "extrusion"}))
+
     def test_unknown_health_and_unreadable_group_are_reported(self):
         doc = Object(name="Design", design=Object(designType=1, timeline=Collection([
             Object(isGroup=True), RuntimeError("STALE"), feature("Snapshot", 5),

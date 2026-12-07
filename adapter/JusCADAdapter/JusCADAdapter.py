@@ -18,6 +18,7 @@ from .component_suppression import SuppressionRolledBack, SuppressionUnverified,
 from .component_visibility import NOT_STARTED as VISIBILITY_NOT_STARTED, set_component_visibility
 from .component_isolation import NOT_STARTED as ISOLATION_NOT_STARTED, set_component_isolation
 from .files import catalogue, list_design_configurations
+from .features import inspect_feature
 from .configuration_switch import SWITCH_NOT_STARTED, switch_component_configuration
 from .component_insertion import NOT_STARTED as INSERT_NOT_STARTED, insert_linked_component
 from .component_links import list_component_links
@@ -401,6 +402,8 @@ class FusionAdapter:
             return list_sketch_entities(self.target_document(target), target, arguments["entity_token"],
                                         arguments["filter"], arguments["offset"],
                                         include_relationships=arguments.get("include_relationships", False))
+        if tool == "inspect_feature":
+            return inspect_feature(self.target_document(target), target, arguments["entity_token"])
         if tool in ("measure_distance", "measure_angle", "list_parameters", "list_joints", "list_timeline", "list_sketches",
                     "list_component_links", "check_assembly", "check_target_interference"):
             doc = self.target_document(target)
@@ -409,7 +412,8 @@ class FusionAdapter:
             if tool == "check_target_interference":
                 return check_target_interference(doc, target, arguments["tokens"])
             if tool == "list_timeline":
-                return list_timeline(doc, arguments["filter"], arguments["offset"])
+                return list_timeline(doc, arguments["filter"], arguments["offset"],
+                                     ref_document_id=target if arguments.get("include_refs", False) else None)
             if tool == "list_sketches":
                 return list_sketches(doc, arguments["filter"], arguments["offset"], target,
                                      include_refs=arguments.get("include_refs", False))

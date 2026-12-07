@@ -22,6 +22,7 @@ from .files import (
     CataloguePage, ConfigurationSwitch, LinkedInsertion, OpenedDesign, Replacement,
     valid_configuration_page, valid_insert_offset,
 )
+from .features import valid_feature
 from .angle import AngleResult
 from .distance import DistanceResult
 from .duplicate_placements import valid_duplicate_placements
@@ -129,7 +130,14 @@ TOOL_DESCRIPTIONS = {
                      "Start at offset 0 and follow next_offset using the same target and filter. Counts include all observed "
                      "entries before filtering or paging. Report unavailable history, unreadable groups, unknown health and "
                      "truncated diagnostics when relevant. Suppressed and rolled-back features are excluded from current computation. "
-                     "An index is a zero-based Fusion timeline position. A non-null group_index is the child position in a collapsed group.",
+                     "An index is a zero-based Fusion timeline position. A non-null group_index is the child position in a collapsed group. "
+                     "Supported feature entries may include an exact reference for inspect_feature.",
+    "inspect_feature": "Read the recorded definition of an extrusion in an open Fusion design. Use an exact feature reference "
+                       "from list_timeline or get_selection. Reports operation, input profiles or faces, start and side extents, "
+                       "and available parameter names, expressions and values in mm or degrees. For a symmetric extent, "
+                       "full_length indicates whether the value is the total span or the length on each side. "
+                       "To-object and through-all specify how Fusion terminates the extrusion. "
+                       "A nonparametric feature can lack the original definition. This is a read-only inspection.",
     "list_sketches": "Read Fusion's recorded sketch constraint and health status in an open design. "
                      "Lists sketch names and owning component definitions exposed at the current timeline position, excluding linked designs. "
                      "Use 'underconstrained' to list only sketches with that recorded status, or 'all' for complete detail. "
@@ -257,6 +265,7 @@ FILE_REF_PROPERTIES = {"file_id": {"type": "string"}, "entity_token": {"type": "
 FILE_REF_SCHEMA = {"type": "object", "properties": FILE_REF_PROPERTIES,
                    "required": list(FILE_REF_PROPERTIES), "additionalProperties": False}
 REF_KEYS = {"inspect_entity": ("ref",), "measure_distance": ("first", "second"), "measure_angle": ("first", "second"),
+            "inspect_feature": ("feature_ref",),
             "switch_component_configuration": ("occurrence_ref",),
             "update_component_link": ("occurrence_ref",),
             "set_component_visibility": ("occurrence_ref",),
@@ -377,9 +386,13 @@ def valid_result(tool, result, target=None, args=None, *, file_id=None):
             "already_saved", "first_save_required", "read_only", "refused", "inspection_required")
     if tool == "list_timeline":
         try:
-            return (fits_result_budget(result) and TimelinePage.model_validate(result).matches(args["filter"], args["offset"]))
+            page = TimelinePage.model_validate(result)
+            return (fits_result_budget(result) and page.matches(args["filter"], args["offset"])
+                    and all(entry.ref is None or entry.ref.document_id == target for entry in page.entries))
         except (ValueError, TypeError, KeyError):
             return False
+    if tool == "inspect_feature":
+        return valid_feature(result, target)
     if tool == "list_component_links":
         return valid_link_page(result, args)
     if tool == "list_sketches":
@@ -810,6 +823,9 @@ async def execute(store, session, run, name, args, target_name=None, assistant_t
     elif name == "inspect_entity":
         target = args["ref"].get("document_id")
         arguments = {"entity_token": args["ref"]["entity_token"]}
+    elif name == "inspect_feature":
+        target = args["feature_ref"]["document_id"]
+        arguments = {"entity_token": args["feature_ref"]["entity_token"]}
     elif name == "get_design_summary":
         target = args.get("target_document_id")
         arguments = {}
@@ -854,6 +870,8 @@ async def execute(store, session, run, name, args, target_name=None, assistant_t
                     if name == "list_sketches":
                         # Older adapters ignore optional command fields and return the legacy rows.
                         command["include_sketch_refs"] = True
+                    if name == "list_timeline":
+                        command["include_feature_refs"] = True
                     if target is not None:
                         command["target_document_id"] = target
                 else:

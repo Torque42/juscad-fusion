@@ -39,9 +39,9 @@ VERSION = 1
 CATALOGUE = ("search_designs", "list_folder")
 SKETCH_TOOLS = ("list_sketches", "list_sketch_entities")
 DESIGN_READS = {"get_design_summary": set(), "inspect_entity": {"entity_token"}}
-TOOLS = (*CATALOGUE, *DESIGN_READS, *BODY_TOPOLOGY_TOOLS, *SKETCH_TOOLS, "list_component_links", "search_materials", "list_design_configurations", "open_saved_design", "replace_component", "switch_component_configuration", "insert_linked_component", "update_component_link", "get_active_document_name", "list_open_documents", "get_selection", "measure_distance", "measure_angle", "get_bounding_boxes", "get_physical_properties", "list_parameters", "set_parameter", "list_joints", "list_timeline", "set_joint_limits", "check_motion", "check_target_interference", "check_assembly", "select_entities", "save_design", "set_component_suppression", "set_component_visibility", "set_component_isolation", "set_body_material")
-TARGETED_TOOLS = {*BODY_TOPOLOGY_TOOLS, *SKETCH_TOOLS, "list_component_links", "replace_component", "switch_component_configuration", "insert_linked_component", "update_component_link", "measure_distance", "measure_angle", "get_bounding_boxes", "get_physical_properties", "list_parameters", "set_parameter", "list_joints", "list_timeline", "set_joint_limits", "check_motion", "check_target_interference", "check_assembly", "select_entities", "save_design", "set_component_suppression", "set_component_visibility", "set_component_isolation", "set_body_material"}
-TOKEN_ARGUMENTS = {"replace_component": {"entity_token", "replacement_version_id"},
+TOOLS = (*CATALOGUE, *DESIGN_READS, *BODY_TOPOLOGY_TOOLS, *SKETCH_TOOLS, "list_component_links", "search_materials", "list_design_configurations", "open_saved_design", "replace_component", "switch_component_configuration", "insert_linked_component", "update_component_link", "get_active_document_name", "list_open_documents", "get_selection", "inspect_feature", "measure_distance", "measure_angle", "get_bounding_boxes", "get_physical_properties", "list_parameters", "set_parameter", "list_joints", "list_timeline", "set_joint_limits", "check_motion", "check_target_interference", "check_assembly", "select_entities", "save_design", "set_component_suppression", "set_component_visibility", "set_component_isolation", "set_body_material")
+TARGETED_TOOLS = {*BODY_TOPOLOGY_TOOLS, *SKETCH_TOOLS, "list_component_links", "replace_component", "switch_component_configuration", "insert_linked_component", "update_component_link", "inspect_feature", "measure_distance", "measure_angle", "get_bounding_boxes", "get_physical_properties", "list_parameters", "set_parameter", "list_joints", "list_timeline", "set_joint_limits", "check_motion", "check_target_interference", "check_assembly", "select_entities", "save_design", "set_component_suppression", "set_component_visibility", "set_component_isolation", "set_body_material"}
+TOKEN_ARGUMENTS = {"inspect_feature": {"entity_token"}, "replace_component": {"entity_token", "replacement_version_id"},
                    "open_saved_design": {"file_id"},
                    "switch_component_configuration": {"entity_token", "file_id", "version_id", "row_id"},
                    "measure_distance": {"first_token", "second_token"}, "measure_angle": {"first_token", "second_token"}}
@@ -77,7 +77,7 @@ class CallRecord:
     target: str | None
     arguments: dict
     reply: dict
-    include_sketch_refs: bool = False
+    include_refs: bool = False
     decision: str | None = None
     pending_warning: dict | None = None
 
@@ -255,7 +255,8 @@ class Adapter:
         target = msg.get("target_document_id")
         tool = msg.get("tool")
         arguments = msg.get("arguments")
-        include_sketch_refs = tool == "list_sketches" and msg.get("include_sketch_refs") is True
+        include_refs = ((tool == "list_sketches" and msg.get("include_sketch_refs") is True)
+                        or (tool == "list_timeline" and msg.get("include_feature_refs") is True))
 
         event("transport.receive", kind=kind, run_id=run, tool_call_id=call, known=record is not None)
 
@@ -367,13 +368,13 @@ class Adapter:
         elif tool not in TARGETED_TOOLS and tool not in (*CATALOGUE, *DESIGN_READS) and target is not None:
             reject("invalid_arguments")
         elif record is not None and (record.tool != msg["tool"] or record.target != target or record.arguments != arguments
-                                     or record.include_sketch_refs != include_sketch_refs):
+                                     or record.include_refs != include_refs):
             reject("call_id_conflict")
         elif record is not None:
             self._publish(record.reply)
         else:
             receipt = {"type": "tool_received", **ids}
-            self.calls[call] = CallRecord(tool, target, arguments, receipt, include_sketch_refs=include_sketch_refs)
+            self.calls[call] = CallRecord(tool, target, arguments, receipt, include_refs=include_refs)
             self._publish(receipt)
             self.waiting.append(call)
             self._dispatch_next()
@@ -389,7 +390,7 @@ class Adapter:
                     self.wake_fusion(call, "resolve_parameter_warning", record.target, {"decision": record.decision})
                 else:
                     arguments = record.arguments
-                    if record.include_sketch_refs:
+                    if record.include_refs:
                         arguments = {**arguments, "include_refs": True}
                     self.wake_fusion(call, record.tool, record.target, arguments)
             except Exception:

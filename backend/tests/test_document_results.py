@@ -8,6 +8,28 @@ from backend.inspection import returned_refs
 
 
 class DocumentResultTests(unittest.TestCase):
+    def test_feature_scope_and_termination_definitions_are_checked(self):
+        ref = {"document_id": "a", "entity_token": "extrude"}
+        args = {"feature_ref": ref}
+        self.assertEqual(validate_call("inspect_feature", args, {"a": "Design"}, {("a", "extrude")}, {}), "a")
+        with self.assertRaises(ToolError):
+            validate_call("inspect_feature", args, {"a": "Design"}, set(), {})
+        target = dict(type="ConstructionPlane", name="Stop", ref=ref | {"entity_token": "stop"})
+        termination = dict(kind="to_object", offset=dict(name="d4", expression="2 mm", value=2, unit="mm"), target=target,
+                           is_chained=False, body_solution=None)
+        result = dict(document_id="a", document_name="Design", type="ExtrudeFeature", name="Extrude",
+                      component_name="Plate", operation="new_body", is_solid=True, parametric=True, health="healthy",
+                      message=None, profiles=dict(total=1, items=[]), start={"kind": "profile_plane"},
+                      extent_mode="one_sided", extent_one=termination, extent_two=None, taper_one=None, taper_two=None)
+        self.assertTrue(valid_result("inspect_feature", result, "a"))
+        self.assertEqual(list(returned_refs("inspect_feature", result)), [target["ref"]])
+        for change in ({"document_id": "b"}, {"parametric": False}, {"extent_two": termination}, {"extent_mode": "symmetric"},
+                       {"extent_one": termination | {"target": target | {"ref": ref | {"document_id": "b"}}}},
+                       {"extent_one": termination | {"body_solution": "far"}},
+                       {"profiles": {"total": 1, "items": [dict(index=0, type="Occurrence", name=None, ref=ref, sketch=None)]}},
+                       {"extent_one": termination | {"distance": termination["offset"]}}):
+            self.assertFalse(valid_result("inspect_feature", result | change, "a"), change)
+
     def test_sketch_page_rejects_inconsistent_health_and_unusable_continuation(self):
         args = {"target_document_id": "a", "filter": "underconstrained", "offset": 0}
         counts = dict(fully_constrained=0, underconstrained=1, empty=0, deferred=0, inactive=0, unverified=0)

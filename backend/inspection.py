@@ -6,6 +6,7 @@ from pydantic import Field, FiniteFloat
 
 from .assembly_checks import assembly_refs
 from .body_topology import BODY_TOPOLOGY_PAGES
+from .features import feature_entities
 from .tool_results import EntityRef, FileEntityRef, ToolResultField, fits_result_budget, ref_scope_matches
 
 
@@ -66,8 +67,10 @@ def returned_refs(tool, result):
     """Only references actually issued this run can become inspection arguments."""
     if tool == "list_joints":
         yield from (joint.get("ref") for joint in result["joints"])
-    elif tool == "list_sketches":
-        yield from (sketch.get("ref") for sketch in result["entries"])
+    elif tool in ("list_sketches", "list_timeline"):
+        yield from (row.get("ref") for row in result["entries"])
+    elif tool == "inspect_feature":
+        yield from (entity["ref"] for entity in feature_entities(result))
     elif tool in ("get_selection", "select_entities") or tool in BODY_TOPOLOGY_PAGES:
         yield from (item["ref"] for item in result["items"])
     elif tool == "get_bounding_boxes":

@@ -1,5 +1,6 @@
 """Inspect recorded timeline health without moving the marker or recomputing the design."""
 
+from .features import EXTRUDE_TYPE, bounded_ref
 from .inspection import READ_ERRORS
 from .result_budget import MAX_BYTES, json_size
 
@@ -14,11 +15,14 @@ def _read(get):
         return None
 
 
-def _page_row(item, index, child, health):
+def _page_row(item, index, child, health, design, document_id):
+    entity = _read(lambda: item.entity)
     row = {"index": index, "group_index": child, "name": _read(lambda: item.name),
-           "type": _read(lambda: item.entity.objectType), "health": health, "message": None}
+           "type": _read(lambda: entity.objectType), "health": health, "message": None}
     if health in ("warning", "error"):
         row["message"] = _read(lambda: item.errorOrWarningMessage)
+    if document_id is not None and row["type"] == EXTRUDE_TYPE:
+        row["ref"] = bounded_ref(design, document_id, entity)
     return row
 
 
@@ -35,7 +39,7 @@ def _fit_first_row(row, budget):
     return size
 
 
-def list_timeline(doc, view, offset):
+def list_timeline(doc, view, offset, *, ref_document_id=None):
     from adsk.fusion import DesignTypes, FeatureHealthStates as State, TimelineGroup
 
     labels = {State.HealthyFeatureHealthState: "healthy", State.WarningFeatureHealthState: "warning",
@@ -77,7 +81,7 @@ def list_timeline(doc, view, offset):
         if len(rows) == PAGE_SIZE:
             result["next_offset"] = matched - 1
             return
-        row = _page_row(item, index, child, health)
+        row = _page_row(item, index, child, health, design, ref_document_id)
         size = json_size(row) + bool(rows)
         if rows and size > budget:
             result["next_offset"] = matched - 1

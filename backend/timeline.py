@@ -5,7 +5,7 @@ from typing import Literal
 
 from pydantic import Field, model_validator
 
-from .tool_results import ToolResultField
+from .tool_results import EntityRef, ToolResultField
 
 
 class TimelineEntry(ToolResultField):
@@ -16,11 +16,14 @@ class TimelineEntry(ToolResultField):
     health: Literal["healthy", "warning", "error", "suppressed", "rolled_back", "unknown"]
     message: str | None
     truncated: bool = False
+    ref: EntityRef | None = None
 
     @model_validator(mode="after")
     def check_message(self):
         if self.message is not None and self.health not in ("warning", "error"):
             raise ValueError("Only warnings and errors carry Fusion diagnostics")
+        if self.ref is not None and self.type != "adsk::fusion::ExtrudeFeature":
+            raise ValueError("Timeline references are available for supported features")
         return self
 
 
