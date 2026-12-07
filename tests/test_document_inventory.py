@@ -123,6 +123,7 @@ class FusionInventoryTests(unittest.TestCase):
         target = self.adapter.snapshot()["documents"][0]["id"]
         tools = {
             "replace_component": "Replacement did not start",
+            "insert_linked_component": "Component insertion did not start",
             "switch_component_configuration": "Configuration switch did not start",
             "set_joint_limits": "Joint limits were not edited",
             "check_motion": "Sweep did not start",
@@ -149,7 +150,7 @@ class FusionInventoryTests(unittest.TestCase):
                 self.adapter.wake("ready", tool, target, {})
                 _, payload = self.app.fireCustomEvent.call_args.args
                 self.handler.notify(SimpleNamespace(additionalInfo=payload))
-                args = (self.app.data, target_doc, {}) if tool == "replace_component" else (target_doc, {})
+                args = (self.app.data, target_doc, {}) if tool in ("replace_component", "insert_linked_component") else (target_doc, {})
                 mutate.assert_called_once_with(*args)
                 self.adapter.client.finished.assert_called_with("ready", {"result": {}})
 

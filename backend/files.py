@@ -1,4 +1,5 @@
-"""Wire results for saved design discovery, configurations and verified replacement."""
+"""Wire results for saved design discovery, configurations and linked component edits."""
+import math
 from typing import Literal
 
 from pydantic import Field
@@ -77,6 +78,26 @@ class Replacement(ToolResultField):
     after: str
     version_id: str
     siblings_verified: int = Field(ge=0)
+
+
+def valid_insert_offset(offset):
+    try:
+        return offset is None or (
+            isinstance(offset, list) and len(offset) == 3
+            and all(type(value) in (int, float) and math.isfinite(value) for value in offset))
+    except OverflowError:
+        return False
+
+
+class LinkedInsertion(ToolResultField):
+    occurrence_path: str = Field(min_length=1)
+    source_name: str = Field(min_length=1)
+    source_version_id: str = Field(min_length=1)
+    offset_mm: list[int | float] = Field(min_length=3, max_length=3)
+
+    def matches(self, args):
+        return (self.source_version_id == args["source_version_id"]
+                and self.offset_mm == (args["offset_mm"] or [0, 0, 0]))
 
 
 class ConfigurationSwitch(ToolResultField):

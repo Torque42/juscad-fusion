@@ -197,6 +197,29 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.call("save", **fields), outcome)
         self.assertTrue(self.dispatched.empty())
 
+    async def test_linked_insertion_dispatches_origin_and_offset_once(self):
+        tool = "insert_linked_component"
+        fields = {"tool": tool, "target_document_id": "assembly"}
+        origin = {"source_version_id": "source-v2", "offset_mm": None}
+        for args in ({}, origin | {"offset_mm": [1, 2]}, origin | {"offset_mm": [True, 0, 0]},
+                     origin | {"source_version_id": ""}):
+            self.assertEqual((await self.call("invalid", **fields, arguments=args))["code"], "invalid_arguments")
+        self.assertEqual((await self.call("invalid", tool=tool, arguments=origin))["code"], "invalid_arguments")
+        self.assertTrue(self.dispatched.empty())
+        for call_id, offset in (("origin", None), ("offset", [12.5, -20, 5])):
+            args = origin | {"offset_mm": offset}
+            receipt = await self.call(call_id, **fields, arguments=args)
+            self.assertEqual(receipt["type"], "tool_received")
+            self.assertEqual(await self.dispatched_call(tool, "assembly", args), call_id)
+            self.assertEqual(await self.call(call_id, **fields, arguments=args), receipt)
+            self.adapter.finished(call_id, {"result": {"occurrence_path": "Source:1", "offset_mm": offset}})
+            outcome = await self.read()
+            await self.socket.close()
+            await self.connect("reconnect")
+            self.assertEqual(await self.call(call_id, "get_tool_status"), outcome)
+            self.assertEqual(await self.call(call_id, **fields, arguments=args), outcome)
+            self.assertTrue(self.dispatched.empty())
+
     async def test_parameter_decision_is_bound_to_the_original_run_and_replayed(self):
         fields = {"tool": "set_parameter", "arguments": {"name": "width", "expected_expression": "8 mm",
                                                          "expression": "4 mm"}, "target_document_id": "doc"}

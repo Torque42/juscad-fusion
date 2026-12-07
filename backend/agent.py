@@ -16,7 +16,7 @@ from .assembly_checks import CHECKS, valid_assembly_result
 from .body_topology import BODY_TOPOLOGY_PAGES, valid_topology_page
 from .bounding_boxes import MAX_OFFSET as MAX_BOX_OFFSET, valid_bounding_boxes
 from .design_summary import valid_summary
-from .files import CataloguePage, ConfigurationSwitch, Replacement, valid_configuration_page
+from .files import CataloguePage, ConfigurationSwitch, LinkedInsertion, Replacement, valid_configuration_page, valid_insert_offset
 from .angle import AngleResult
 from .distance import DistanceResult
 from .duplicate_placements import valid_duplicate_placements
@@ -36,6 +36,7 @@ from .tool_results import fits_result_budget, model_json
 log = logging.getLogger("uvicorn.error.juscad")
 CATALOGUE = ("search_designs", "list_folder")
 EDIT_NOT_STARTED = {
+    "insert_linked_component": "Component insertion did not start:",
     "replace_component": "Replacement did not start:",
     "switch_component_configuration": "Configuration switch did not start:",
     "set_component_suppression": "Component suppression did not start:",
@@ -56,6 +57,11 @@ TOOL_DESCRIPTIONS = {
     "replace_component": "Replace one independent top-level external occurrence on explicit request. Use its exact current-turn "
                          "occurrence_ref and a replacement_version_id returned by saved design discovery this turn. "
                          "Resolve ambiguity with the engineer. Joints and pattern membership block replacement.",
+    "insert_linked_component": "On explicit request, insert one linked top-level occurrence into an open, already saved assembly. "
+                               "Use an exact source_version_id from saved design discovery in the same Fusion project this turn. "
+                               "Resolve ambiguity with the engineer. Use offset_mm=null for the assembly origin or an explicit "
+                               "[X, Y, Z] offset in mm in the assembly root frame. The source orientation is preserved. "
+                               "Verify the insertion before reporting it. The tool does not save the assembly.",
     "switch_component_configuration": "On explicit request, switch one independent top-level occurrence to another "
                                       "configuration in its existing linked source. Inspect the occurrence for its configured "
                                       "source and read list_design_configurations this turn. Use its exact occurrence_ref and "
@@ -199,6 +205,9 @@ PARAMETERS = {
     "list_design_configurations": {"file_id": {"type": "string", "minLength": 1},
                                    "offset": {"type": "integer", "minimum": 0, "maximum": MAX_BOX_OFFSET}},
     "replace_component": {"occurrence_ref": REF_SCHEMA, "replacement_version_id": {"type": "string"}},
+    "insert_linked_component": {"target_document_id": {"type": "string"}, "source_version_id": {"type": "string"},
+                                "offset_mm": {"type": ["array", "null"], "minItems": 3, "maxItems": 3,
+                                              "items": {"type": "number"}}},
     "set_component_suppression": {"ref": {"anyOf": [REF_SCHEMA, SUPPRESSION_REF_SCHEMA]}, "suppressed": {"type": "boolean"}},
     "set_joint_limits": {"ref": REF_SCHEMA, "assembly_path": {"type": ["string", "null"]},
                          "unit": {"type": "string", "enum": ["deg", "mm"]},
@@ -274,12 +283,14 @@ def valid_result(tool, result, target=None, args=None, *, file_id=None):
             return (fits_result_budget(result) and TimelinePage.model_validate(result).matches(args["filter"], args["offset"]))
         except (ValueError, TypeError, KeyError):
             return False
-    if tool in CATALOGUE or tool == "replace_component":
+    if tool in (*CATALOGUE, "replace_component", "insert_linked_component"):
         try:
             if not fits_result_budget(result):
                 return False
             if tool == "replace_component":
                 return Replacement.model_validate(result).version_id == args["replacement_version_id"]
+            if tool == "insert_linked_component":
+                return LinkedInsertion.model_validate(result).matches(args)
             page = CataloguePage.model_validate(result)
             return ((page.next_offset is None or (bool(page.entries) and page.next_offset == args["offset"] + len(page.entries)))
                     and (tool == "list_folder" or all(row.kind == "design" for row in page.entries)))
@@ -462,6 +473,12 @@ def validate_call(name, args, documents, refs, parameters, joints=None, versions
         version = args["replacement_version_id"]
         if not isinstance(version, str) or version not in (versions or ()):
             reject("Use an exact replacement version ID from saved design discovery this turn.")
+    if name == "insert_linked_component":
+        version = args["source_version_id"]
+        if not isinstance(version, str) or version not in (versions or ()):
+            reject("Use an exact source version ID from saved design discovery this turn.")
+        if not valid_insert_offset(args["offset_mm"]):
+            reject("Use null for the assembly origin or three finite XYZ offsets in mm.")
     if name == "switch_component_configuration":
         configuration = args["configuration_ref"]
         if (not isinstance(configuration, dict) or set(configuration) != set(CONFIGURATION_REF_PROPERTIES)
@@ -808,12 +825,13 @@ async def execute(store, session, run, name, args, target_name=None, assistant_t
                     and message.get("code") == "suppression_rolled_back"):
                 await store.call_state(call, "failed", error=error)
                 raise ToolError(error, "restored")
-            if name in ("replace_component", "set_component_suppression", "switch_component_configuration"):
+            if name in ("replace_component", "set_component_suppression", "switch_component_configuration", "insert_linked_component"):
                 if ((kind == "tool_result" and (error.startswith(EDIT_NOT_STARTED[name]) or error == "fusion_event_unavailable"))
                         or (kind == "error" and error in ("unknown_tool", "invalid_arguments"))):
                     await store.call_state(call, "failed", error=error)
                     raise ToolError(error, "not_started")
                 operation = {"replace_component": "replacement",
+                             "insert_linked_component": "component insertion",
                              "set_component_suppression": "component suppression edit",
                              "switch_component_configuration": "configuration switch"}[name]
                 await store.finish_edit(run, call, {"status": "inspection_required", "reason": error}, None,
@@ -987,7 +1005,7 @@ async def run_agent(store, client, model, session, run, prompt, starting_documen
                 if (properties.get("configured_occurrence") is True and isinstance(file_id, str) and file_id.strip()
                         and isinstance(source_name, str) and source_name.strip()):
                     known_files[file_id] = source_name
-            if (proposed.name in ("replace_component", "set_component_suppression")
+            if (proposed.name in ("replace_component", "set_component_suppression", "insert_linked_component")
                     or proposed.name == "switch_component_configuration" and result["status"] == "switched"):
                 known_refs.clear()
                 known_file_refs.clear()

@@ -1071,6 +1071,37 @@ class RunTests(BackendServerCase):
                         result={"before": "Old:1", "after": "Pulley:1", "version_id": "pulley-v2", "siblings_verified": 1})
         self.assertEqual((await self.state(ids["run_id"], "completed"))["answer"], "Replaced Old:1 with Pulley:1")
 
+    async def test_linked_insertion_targets_starting_design_and_requires_verified_result(self):
+        for verified in (True, False):
+            with self.subTest(verified=verified):
+                ws, _, adapter = await self.connect_design()
+                _, turn = await self.submit(adapter, "insert the pulley at an offset")
+                run = turn["run_id"]
+                search = json.loads(await asyncio.wait_for(ws.recv(), 5))
+                self.assertEqual((search["tool"], search["target_document_id"]), ("search_designs", "a"))
+                await self.snapshot(ws, "b")
+                entry = {"kind": "design", "name": "Pulley", "path": "Library/Pulley",
+                         "file_id": "pulley", "version": 2, "version_id": "pulley-v2"}
+                await self.send(ws, "tool_result", run_id=run, tool_call_id=search["tool_call_id"],
+                                result={"entries": [entry], "next_offset": None, "unreadable_collections": 0,
+                                        "folder_id": "root", "project": "Library", "project_id": "library"})
+                command = json.loads(await asyncio.wait_for(ws.recv(), 5))
+                self.assertEqual((command["tool"], command["target_document_id"]), ("insert_linked_component", "a"))
+                offset = [12.5, -20, 5]
+                self.assertEqual(command["arguments"], {"source_version_id": "pulley-v2", "offset_mm": offset})
+                await self.send(ws, "tool_result", run_id=run, tool_call_id=command["tool_call_id"],
+                                result={"occurrence_path": "Pulley:1", "source_name": "Pulley",
+                                        "source_version_id": "pulley-v2", "offset_mm": offset if verified else [0, 0, 0]})
+                if verified:
+                    result = await self.state(run, "completed")
+                    self.assertEqual(result["answer"], "Inserted Pulley:1")
+                    self.assertEqual(result["tool_calls"][-1]["arguments"], {"offset_mm": offset})
+                    self.assertNotIn("source_version_id", result["tool_calls"][-1]["result"])
+                else:
+                    result = await self.state(run, "failed")
+                    self.assertIn("could not verify the component insertion", result["error"])
+                    self.assertEqual(result["tool_calls"][-1]["status"], "unknown")
+
     async def test_selected_face_and_owning_body_after_tab_switch(self):
         ws, _, adapter = await self.connect_design()
         _, turn = await self.submit(adapter, "inspect its owning body")
