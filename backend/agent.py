@@ -132,7 +132,7 @@ TOOL_DESCRIPTIONS = {
                      "truncated diagnostics when relevant. Suppressed and rolled-back features are excluded from current computation. "
                      "An index is a zero-based Fusion timeline position. A non-null group_index is the child position in a collapsed group. "
                      "Supported feature entries may include an exact reference for inspect_feature.",
-    "inspect_feature": "Read the recorded definition of an extrusion, fillet, or hole in an open Fusion design. Use an exact feature "
+    "inspect_feature": "Read the recorded definition of an extrusion, fillet, hole, or chamfer in an open Fusion design. Use an exact feature "
                        "reference from list_timeline or get_selection. For extrusions, reports operation, input profiles or faces, start and side extents, "
                        "and available parameter names, expressions and values in mm or degrees. For a symmetric extent, "
                        "full_length indicates whether the value is the total span or the length on each side. "
@@ -141,6 +141,8 @@ TOOL_DESCRIPTIONS = {
                        "and available generated faces. Original fillet inputs are available only with the timeline already at the feature start. "
                        "For holes, reports diameter and tip parameters, counterbore or countersink dimensions, termination, "
                        "sketch-point count where available, and associated thread settings for tapped holes. "
+                       "For chamfers, reports per-set distances or distance and angle, tangent chain and flip settings, "
+                       "corner treatment, and surviving generated faces. Original chamfer inputs require the timeline already at the feature start. "
                        "A nonparametric feature can lack the original definition. This is a read-only inspection.",
     "list_sketches": "Read Fusion's recorded sketch constraint and health status in an open design. "
                      "Lists sketch names and owning component definitions exposed at the current timeline position, excluding linked designs. "

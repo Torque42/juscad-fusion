@@ -26,6 +26,7 @@ class FeatureTests(unittest.TestCase):
             FeatureHealthStates=Object(HealthyFeatureHealthState=0, WarningFeatureHealthState=1, ErrorFeatureHealthState=2,
                                        SuppressedFeatureHealthState=3, RolledBackFeatureHealthState=4),
             FilletFeatureTypes=Object(FilletFeatureType=0, RuleFilletFeatureType=1, FullRoundFilletFeatureType=2),
+            ChamferCornerTypes=Object(ChamferCornerType=0, MiterCornerType=1, BlendCornertype=2),
             SurfaceContinuityTypes=Object(ConnectedSurfaceContinuityType=0, TangentSurfaceContinuityType=1,
                                           CurvatureSurfaceContinuityType=2),
             Feature=Object(cast=lambda entity: entity if getattr(entity, "native_feature", False) else None),
@@ -54,6 +55,74 @@ class FeatureTests(unittest.TestCase):
     def hole(self, **updates):
         return self.register("HoleFeature", "hole", **(dict(name="Drill", parentComponent=self.component,
             isParametric=True, healthState=0, holeType=0, holeTapType=0) | updates))
+
+    def test_chamfer_keeps_mixed_settings_original_inputs_and_generated_faces_distinct(self):
+        edge = self.register("BRepEdge", "edge")
+        face = self.register("BRepFace", "face")
+        bevel = self.register("BRepFace", "bevel")
+        extrusion = self.register("ExtrudeFeature", "input", native_feature=True, name="Plate")
+        self.doc.design.timeline = Object(markerPosition=8)
+        distance = Object(name="d4", expression="bevelWidth", value=.2)
+        other = Object(name="d5", expression="4 mm", value=.4)
+        angle = Object(name="d6", expression="35 deg", value=radians(35))
+        sets = items(native("EqualDistanceChamferEdgeSet", distance=distance, isTangentChain=True,
+                            edges=items(face, extrusion)),
+                     native("TwoDistancesChamferEdgeSet", distanceOne=distance, distanceTwo=other, isFlipped=True,
+                            edges=items(edge), isTangentChain=False),
+                     native("DistanceAndAngleChamferEdgeSet", distance=distance, angle=angle, isFlipped=False,
+                            edges=items(edge)), native("UnknownChamferEdgeSet"))
+        chamfer = self.register("ChamferFeature", "bevel-feature", parentComponent=self.component, name="Bevel",
+                                isParametric=True, cornerType=2, timelineObject=Object(index=4), healthState=0,
+                                faces=items(bevel), edgeSets=sets)
+        finish = inspect_feature(self.doc, "a", "bevel-feature")
+        equal, two, angled, unknown = finish["edge_sets"]["items"]
+        self.assertEqual((finish["corner_type"], equal["kind"], equal["distance"]["expression"],
+                          equal["is_tangent_chain"]), ("blend", "equal_distance", "bevelWidth", True))
+        self.assertNotIn("is_flipped", equal)
+        self.assertEqual((two["distance_one"]["value"], two["distance_two"]["value"], two["is_flipped"]), (2, 4, True))
+        self.assertAlmostEqual(angled["angle"]["value"], 35)
+        self.assertIs(angled["is_flipped"], False)
+        self.assertEqual((unknown["kind"], unknown["type"]), ("unsupported", "UnknownChamferEdgeSet"))
+        self.assertEqual([row["inputs"]["total"] for row in (equal, two, angled)], [None, None, None])
+        self.assertEqual(finish["generated_faces"]["items"][0]["ref"]["entity_token"], "bevel")
+        self.assertEqual(self.doc.design.timeline.markerPosition, 8)
+        self.doc.design.timeline.markerPosition = 4
+        start = inspect_feature(self.doc, "a", "bevel-feature")
+        self.assertTrue(start["inputs_at_feature_start"])
+        original = start["edge_sets"]["items"][0]["inputs"]
+        self.assertEqual([(e["role"], e["ref"]["entity_token"]) for e in original["items"]],
+                         [("face", "face"), ("feature", "input")])
+        self.assertEqual(start["edge_sets"]["items"][1]["inputs"]["items"][0]["role"], "edge")
+        self.assertEqual(self.doc.design.timeline.markerPosition, 4)
+        chamfer.isParametric = False
+        direct = inspect_feature(self.doc, "a", "bevel-feature")
+        self.assertEqual((direct["corner_type"], direct["inputs_at_feature_start"], direct["edge_sets"]["total"]),
+                         (None, False, None))
+        self.assertEqual(direct["generated_faces"], finish["generated_faces"])
+
+    def test_only_first_child_is_at_feature_start_when_its_timeline_group_is_collapsed(self):
+        edge = self.register("BRepEdge", "edge")
+        first, later = Object(), Object(index=-1)
+        group = Object(isCollapsed=True, index=3, item=(first, later).__getitem__)
+        first.parentGroup = later.parentGroup = group
+        timeline = self.doc.design.timeline = Object(markerPosition=3)
+        for token, timeline_item in (("first", first), ("later", later)):
+            self.register("ChamferFeature", token, parentComponent=self.component, isParametric=True,
+                          timelineObject=timeline_item, edgeSets=items(native("EqualDistanceChamferEdgeSet", edges=items(edge))))
+
+        def inspect_inputs(token):
+            result = inspect_feature(self.doc, "a", token)
+            return result["inputs_at_feature_start"], result["edge_sets"]["items"][0]["inputs"]["total"]
+
+        self.assertEqual(inspect_inputs("first"), (True, 1))
+        self.assertEqual(inspect_inputs("later"), (False, None))
+        self.assertTrue(group.isCollapsed)
+        self.assertEqual(timeline.markerPosition, 3)
+        timeline.markerPosition = 4
+        self.assertEqual(inspect_inputs("first"), (False, None))
+        timeline.markerPosition = 3
+        group.isCollapsed = False
+        self.assertEqual(inspect_inputs("first"), (False, None))
 
     def test_two_sides_keep_signed_parameter_and_termination_object_distinct(self):
         sketch = self.register("Sketch", "layout", name="Layout")

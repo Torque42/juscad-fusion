@@ -166,7 +166,7 @@ class Extrusion(FeatureInspection):
         return self
 
 
-class FilletLength(LengthParameter):
+class EdgeFeatureLength(LengthParameter):
     value: FiniteFloat | None = Field(ge=0)
 
 
@@ -178,24 +178,24 @@ class FilletPosition(FeatureParameter):
 class FilletStation(ToolResultField):
     index: int = Field(ge=0)
     position: FilletPosition | None
-    radius: FilletLength | None
+    radius: EdgeFeatureLength | None
 
 
-class FilletEntity(FeatureEntity):
+class IndexedFeatureEntity(FeatureEntity):
     index: int = Field(ge=0)
 
 
-class FilletFace(FilletEntity):
+class GeneratedFace(IndexedFeatureEntity):
     type: Literal["BRepFace"]
 
 
-class FilletInput(FilletEntity):
+class EdgeSetInput(IndexedFeatureEntity):
     role: Literal["edge", "face", "feature"]
 
     @model_validator(mode="after")
     def check_role(self):
         if self.role != {"BRepEdge": "edge", "BRepFace": "face"}.get(self.type, "feature"):
-            raise ValueError("Fillet input role and entity type disagree")
+            raise ValueError("Edge set input role and entity type disagree")
         return self
 
 
@@ -206,24 +206,24 @@ class FilletSet(ToolResultField):
 
 
 class FilletSetWithInputs(FilletSet):
-    inputs: IndexedCollection[FilletInput]
+    inputs: IndexedCollection[EdgeSetInput]
 
 
 class ConstantRadiusSet(FilletSetWithInputs):
     kind: Literal["constant_radius"]
-    radius: FilletLength | None
+    radius: EdgeFeatureLength | None
 
 
 class VariableRadiusSet(FilletSetWithInputs):
     kind: Literal["variable_radius"]
-    start_radius: FilletLength | None
-    end_radius: FilletLength | None
+    start_radius: EdgeFeatureLength | None
+    end_radius: EdgeFeatureLength | None
     stations: IndexedCollection[FilletStation]
 
 
 class ChordLengthSet(FilletSetWithInputs):
     kind: Literal["chord_length"]
-    chord_length: FilletLength | None
+    chord_length: EdgeFeatureLength | None
 
 
 class UnsupportedFilletSet(FilletSet):
@@ -231,8 +231,8 @@ class UnsupportedFilletSet(FilletSet):
     type: str = Field(min_length=1)
 
 
-EdgeSet = Annotated[ConstantRadiusSet | VariableRadiusSet | ChordLengthSet | UnsupportedFilletSet,
-                    Field(discriminator="kind")]
+FilletEdgeSet = Annotated[ConstantRadiusSet | VariableRadiusSet | ChordLengthSet | UnsupportedFilletSet,
+                          Field(discriminator="kind")]
 
 
 class Fillet(FeatureInspection):
@@ -240,8 +240,8 @@ class Fillet(FeatureInspection):
     fillet_kind: Literal["regular", "rule", "full_round"] | None
     rolling_ball_corner: bool | None
     inputs_at_feature_start: bool
-    edge_sets: IndexedCollection[EdgeSet]
-    generated_faces: IndexedCollection[FilletFace]
+    edge_sets: IndexedCollection[FilletEdgeSet]
+    generated_faces: IndexedCollection[GeneratedFace]
 
     @model_validator(mode="after")
     def check_inputs(self):
@@ -256,6 +256,62 @@ class Fillet(FeatureInspection):
                 raise ValueError("Original inputs are unavailable at this timeline position")
             if isinstance(edge_set, VariableRadiusSet) and any(entity.role != "edge" for entity in edge_set.inputs.items):
                 raise ValueError("Variable-radius fillets require edge inputs")
+        return self
+
+
+class ChamferSet(ToolResultField):
+    index: int = Field(ge=0)
+    is_tangent_chain: bool | None
+
+
+class ChamferSetWithInputs(ChamferSet):
+    inputs: IndexedCollection[EdgeSetInput]
+
+
+class EqualDistanceSet(ChamferSetWithInputs):
+    kind: Literal["equal_distance"]
+    distance: EdgeFeatureLength | None
+
+
+class TwoDistancesSet(ChamferSetWithInputs):
+    kind: Literal["two_distances"]
+    distance_one: EdgeFeatureLength | None
+    distance_two: EdgeFeatureLength | None
+    is_flipped: bool | None
+
+
+class DistanceAndAngleSet(ChamferSetWithInputs):
+    kind: Literal["distance_and_angle"]
+    distance: EdgeFeatureLength | None
+    angle: AngleParameter | None
+    is_flipped: bool | None
+
+
+class UnsupportedChamferSet(ChamferSet):
+    kind: Literal["unsupported"]
+    type: str = Field(min_length=1)
+
+
+ChamferEdgeSet = Annotated[EqualDistanceSet | TwoDistancesSet | DistanceAndAngleSet | UnsupportedChamferSet,
+                           Field(discriminator="kind")]
+
+
+class Chamfer(FeatureInspection):
+    type: Literal["ChamferFeature"]
+    corner_type: Literal["chamfer", "miter", "blend"] | None
+    inputs_at_feature_start: bool
+    edge_sets: IndexedCollection[ChamferEdgeSet]
+    generated_faces: IndexedCollection[GeneratedFace]
+
+    @model_validator(mode="after")
+    def check_definition(self):
+        if self.parametric is not True and (self.corner_type is not None or self.inputs_at_feature_start
+                                            or self.edge_sets.total is not None):
+            raise ValueError("The recorded parametric chamfer definition is unavailable")
+        if not self.inputs_at_feature_start and any(isinstance(edge_set, ChamferSetWithInputs)
+                                                    and edge_set.inputs.total is not None
+                                                    for edge_set in self.edge_sets.items):
+            raise ValueError("Original inputs are unavailable at this timeline position")
         return self
 
 
@@ -344,7 +400,7 @@ class Hole(FeatureInspection):
         return self
 
 
-FEATURE_MODELS = {"ExtrudeFeature": Extrusion, "FilletFeature": Fillet, "HoleFeature": Hole}
+FEATURE_MODELS = {"ExtrudeFeature": Extrusion, "FilletFeature": Fillet, "HoleFeature": Hole, "ChamferFeature": Chamfer}
 TIMELINE_FEATURE_TYPES = frozenset(f"adsk::fusion::{kind}" for kind in FEATURE_MODELS)
 
 
@@ -354,7 +410,7 @@ def feature_entities(result):
         if extent and extent.get("target") is not None:
             yield extent["target"]
         return
-    if result["type"] == "FilletFeature":
+    if result["type"] in ("FilletFeature", "ChamferFeature"):
         yield from result["generated_faces"]["items"]
         for edge_set in result["edge_sets"]["items"]:
             if "inputs" in edge_set:

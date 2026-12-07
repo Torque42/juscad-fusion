@@ -627,6 +627,40 @@ class RunTests(BackendServerCase):
         detail = record["tool_calls"][1]["result"]
         self.assertNotIn("ref", detail["generated_faces"]["items"][0])
 
+    async def test_chamfer_inspection_routes_timeline_ref_and_redacts_original_geometry(self):
+        ws, _, adapter = await self.connect_design()
+        _, turn = await self.submit(adapter, "inspect the Edge Bevel chamfer")
+        run = turn["run_id"]
+        command = json.loads(await asyncio.wait_for(ws.recv(), 4))
+        kind = "adsk::fusion::ChamferFeature"
+        self.assertEqual((command["tool"], command["target_document_id"]), ("list_timeline", "a"))
+        self.assertIn(kind, command["feature_ref_types"])
+        ref = {"document_id": "a", "entity_token": "chamfer-token"}
+        await self.send(ws, "tool_result", run_id=run, tool_call_id=command["tool_call_id"], result={
+            "document_name": "Housing_A", "filter": "all", "timeline_status": "available", "total": 1,
+            "warnings": 0, "errors": 0, "unknown_health": 0, "unreadable_groups": 0, "next_offset": None,
+            "entries": [dict(index=0, group_index=None, name="Edge Bevel", type=kind, health="rolled_back", message=None, ref=ref)],
+        })
+        command = json.loads(await asyncio.wait_for(ws.recv(), 4))
+        self.assertEqual((command["tool"], command["target_document_id"], command["arguments"]),
+                         ("inspect_feature", "a", {"entity_token": "chamfer-token"}))
+        await self.send(ws, "tool_result", run_id=run, tool_call_id=command["tool_call_id"], result={
+            "document_id": "a", "document_name": "Housing_A", "type": "ChamferFeature", "name": "Edge Bevel",
+            "component_name": "Housing", "parametric": True, "health": "rolled_back", "message": None,
+            "corner_type": "miter", "inputs_at_feature_start": True,
+            "edge_sets": dict(total=1, items=[dict(index=0, kind="distance_and_angle", is_tangent_chain=False,
+                is_flipped=True, distance=dict(name="d1", value=2, unit="mm", expression="2 mm"),
+                angle=dict(name="d2", value=35, unit="deg", expression="35 deg"),
+                inputs=dict(total=1, items=[dict(index=0, type="BRepEdge", name=None, role="edge",
+                                                ref=ref | {"entity_token": "original-edge"})]))]),
+            "generated_faces": dict(total=0, items=[]),
+        })
+        record = await self.state(run, "completed")
+        self.assertEqual(record["answer"], "Edge Bevel uses 2 mm at 35 degrees.")
+        detail = record["tool_calls"][1]["result"]
+        self.assertNotIn("ref", detail["edge_sets"]["items"][0]["inputs"]["items"][0])
+        self.assertNotIn("document_id", detail)
+
     async def test_hole_inspection_routes_exact_timeline_reference_and_redacts_the_stop_object(self):
         ws, _, adapter = await self.connect_design()
         _, turn = await self.submit(adapter, "where does Spot Drill stop")

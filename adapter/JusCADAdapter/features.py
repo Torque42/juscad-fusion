@@ -9,7 +9,8 @@ from .result_budget import ResultBudget, json_size
 EXTRUDE_TYPE = "adsk::fusion::ExtrudeFeature"
 FILLET_TYPE = "adsk::fusion::FilletFeature"
 HOLE_TYPE = "adsk::fusion::HoleFeature"
-SUPPORTED_FEATURE_TYPES = (EXTRUDE_TYPE, FILLET_TYPE, HOLE_TYPE)
+CHAMFER_TYPE = "adsk::fusion::ChamferFeature"
+SUPPORTED_FEATURE_TYPES = (EXTRUDE_TYPE, FILLET_TYPE, HOLE_TYPE, CHAMFER_TYPE)
 MAX_REF_BYTES = 3072
 MAX_TEXT = 256
 MAX_PARAMETER_TEXT = 160
@@ -18,9 +19,9 @@ PROFILE_TYPES = ("Profile", "BRepFace")
 START_TARGETS = ("ConstructionPlane", "BRepFace")
 END_TARGETS = (*START_TARGETS, "Profile", "BRepBody", "BRepVertex")
 HOLE_TARGETS = (*START_TARGETS, "BRepBody", "BRepVertex", "ConstructionPoint")
-FILLET_INPUT_BYTES = 4096
+EDGE_SET_INPUT_BYTES = 4096
 FILLET_STATION_BYTES = 4096
-MAX_FILLET_ITEMS = 100
+MAX_EDGE_FEATURE_ITEMS = 100
 
 
 def _read(get):
@@ -158,15 +159,15 @@ def _inspect_extrusion(result, feature, design, document_id):
         _fill_profiles(result, _read(lambda: feature.profile), design, document_id)
 
 
-def _fillet_entities(collection, summary, budget, read_item):
-    for index in range(min(summary["total"] or 0, MAX_FILLET_ITEMS)):
+def _fill_edge_feature_entities(collection, summary, budget, read_item):
+    for index in range(min(summary["total"] or 0, MAX_EDGE_FEATURE_ITEMS)):
         entity = _read(lambda: collection.item(index))
         item = read_item(entity)
         if item is not None and not budget.append(summary["items"], {**item, "index": index}):
             break
 
 
-def _fillet_inputs(edge_set, design, document_id, *, before_feature, variable):
+def _edge_set_inputs(edge_set, design, document_id, *, before_feature, edges_only=False):
     from adsk.fusion import Feature
 
     # The native edges getter requires the marker immediately before this feature.
@@ -179,17 +180,17 @@ def _fillet_inputs(edge_set, design, document_id, *, before_feature, variable):
         if not kind:
             return None
         role = {"BRepEdge": "edge", "BRepFace": "face"}.get(kind)
-        if role is None and not variable and _read(lambda: Feature.cast(entity)) is not None:
+        if role is None and not edges_only and _read(lambda: Feature.cast(entity)) is not None:
             role = "feature"
-        if role is None or variable and role != "edge":
+        if role is None or edges_only and role != "edge":
             return None
         return {**_named_entity(design, document_id, entity, kind), "role": role}
 
-    _fillet_entities(collection, result, ResultBudget(result, max_bytes=FILLET_INPUT_BYTES), input_item)
+    _fill_edge_feature_entities(collection, result, ResultBudget(result, max_bytes=EDGE_SET_INPUT_BYTES), input_item)
     return result
 
 
-def _fillet_length(parameter):
+def _nonnegative_length(parameter):
     value = _parameter(parameter, "mm")
     if value and value["value"] is not None and value["value"] < 0:
         value["value"] = None
@@ -202,9 +203,9 @@ def _fillet_stations(edge_set):
     count = _read(lambda: positions.count)
     result = {"total": count if count == _read(lambda: radii.count) else None, "items": []}
     budget = ResultBudget(result, max_bytes=FILLET_STATION_BYTES)
-    for index in range(min(result["total"] or 0, MAX_FILLET_ITEMS)):
+    for index in range(min(result["total"] or 0, MAX_EDGE_FEATURE_ITEMS)):
         position = _parameter(_read(lambda: positions.item(index)), "fraction")
-        radius = _fillet_length(_read(lambda: radii.item(index)))
+        radius = _nonnegative_length(_read(lambda: radii.item(index)))
         if position and position["value"] is not None and not 0 <= position["value"] <= 1:
             position["value"] = None
         if not budget.append(result["items"], {"index": index, "position": position, "radius": radius}):
@@ -223,16 +224,43 @@ def _fillet_set(edge_set, design, document_id, index, before_feature, continuiti
            "continuity": continuities.get(_read(lambda: edge_set.continuity))}
     if kind == "unsupported":
         return {**row, "type": native_type}
-    row["inputs"] = _fillet_inputs(edge_set, design, document_id, before_feature=before_feature,
-                                    variable=kind == "variable_radius")
+    row["inputs"] = _edge_set_inputs(edge_set, design, document_id, before_feature=before_feature,
+                                    edges_only=kind == "variable_radius")
     if kind == "constant_radius":
-        row["radius"] = _fillet_length(_read(lambda: edge_set.radius))
+        row["radius"] = _nonnegative_length(_read(lambda: edge_set.radius))
     elif kind == "variable_radius":
-        row.update(start_radius=_fillet_length(_read(lambda: edge_set.startRadius)),
-                   end_radius=_fillet_length(_read(lambda: edge_set.endRadius)), stations=_fillet_stations(edge_set))
+        row.update(start_radius=_nonnegative_length(_read(lambda: edge_set.startRadius)),
+                   end_radius=_nonnegative_length(_read(lambda: edge_set.endRadius)), stations=_fillet_stations(edge_set))
     else:
-        row["chord_length"] = _fillet_length(_read(lambda: edge_set.chordLength))
+        row["chord_length"] = _nonnegative_length(_read(lambda: edge_set.chordLength))
     return row
+
+
+def _at_feature_start(design, timeline_item):
+    marker = _read(lambda: design.timeline.markerPosition)
+    if marker is None or marker < 0:
+        return False
+    index = _read(lambda: timeline_item.index)
+    if index is not None and index >= 0:
+        return marker == index
+    # Fusion can expose the inputs of the first child at a collapsed group's start
+    # even when it cannot report that child's individual timeline index.
+    group = _read(lambda: timeline_item.parentGroup)
+    return (_read(lambda: group.isCollapsed) is True and _read(lambda: group.index) == marker
+            and _read(lambda: group.item(0) == timeline_item) is True)
+
+
+def _fill_edge_feature(result, sets, faces, read_set, design, document_id):
+    edge_sets = {"total": _read(lambda: sets.count), "items": []}
+    generated_faces = {"total": _read(lambda: faces.count), "items": []}
+    result.update(edge_sets=edge_sets, generated_faces=generated_faces)
+    budget = ResultBudget(result)
+    for index in range(min(edge_sets["total"] or 0, MAX_EDGE_FEATURE_ITEMS)):
+        row = read_set(_read(lambda: sets.item(index)), index)
+        if row is not None and not budget.append(edge_sets["items"], row):
+            break
+    _fill_edge_feature_entities(faces, generated_faces, budget,
+                                lambda entity: _entity_summary(design, document_id, entity, ("BRepFace",)))
 
 
 def _inspect_fillet(result, feature, design, document_id, timeline_item):
@@ -244,22 +272,50 @@ def _inspect_fillet(result, feature, design, document_id, timeline_item):
                     Continuity.CurvatureSurfaceContinuityType: "g2"}
     kind = kinds.get(_read(lambda: feature.filletFeatureType))
     parametric = result["parametric"] is True
-    item_index = _read(lambda: timeline_item.index)
-    marker = _read(lambda: design.timeline.markerPosition) if item_index is not None else None
-    before_feature = parametric and item_index is not None and item_index >= 0 and marker == item_index
+    before_feature = parametric and _at_feature_start(design, timeline_item)
     sets = _read(lambda: feature.edgeSets) if parametric and kind not in ("rule", "full_round") else None
-    faces = _read(lambda: feature.faces)
-    edge_sets = {"total": _read(lambda: sets.count), "items": []}
-    generated_faces = {"total": _read(lambda: faces.count), "items": []}
     result.update(fillet_kind=kind, rolling_ball_corner=_bool(_read(lambda: feature.isRollingBallCorner)),
-                  inputs_at_feature_start=before_feature, edge_sets=edge_sets, generated_faces=generated_faces)
-    budget = ResultBudget(result)
-    for index in range(min(edge_sets["total"] or 0, MAX_FILLET_ITEMS)):
-        row = _fillet_set(_read(lambda: sets.item(index)), design, document_id, index, before_feature, continuities)
-        if row and not budget.append(edge_sets["items"], row):
-            break
-    _fillet_entities(faces, generated_faces, budget,
-                     lambda entity: _entity_summary(design, document_id, entity, ("BRepFace",)))
+                  inputs_at_feature_start=before_feature)
+    _fill_edge_feature(result, sets, _read(lambda: feature.faces),
+                       lambda edge_set, index: _fillet_set(edge_set, design, document_id, index, before_feature, continuities),
+                       design, document_id)
+
+
+def _chamfer_set(edge_set, design, document_id, index, before_feature):
+    native_type = _type(edge_set)
+    if not native_type:
+        return None
+    kinds = {"EqualDistanceChamferEdgeSet": "equal_distance", "TwoDistancesChamferEdgeSet": "two_distances",
+             "DistanceAndAngleChamferEdgeSet": "distance_and_angle"}
+    kind = kinds.get(native_type, "unsupported")
+    row = {"index": index, "kind": kind, "is_tangent_chain": _bool(_read(lambda: edge_set.isTangentChain))}
+    if kind == "unsupported":
+        return {**row, "type": native_type}
+    row["inputs"] = _edge_set_inputs(edge_set, design, document_id, before_feature=before_feature)
+    if kind == "two_distances":
+        row.update(distance_one=_nonnegative_length(_read(lambda: edge_set.distanceOne)),
+                   distance_two=_nonnegative_length(_read(lambda: edge_set.distanceTwo)))
+    else:
+        row["distance"] = _nonnegative_length(_read(lambda: edge_set.distance))
+    if kind == "distance_and_angle":
+        row["angle"] = _parameter(_read(lambda: edge_set.angle), "deg")
+    if kind != "equal_distance":
+        row["is_flipped"] = _bool(_read(lambda: edge_set.isFlipped))
+    return row
+
+
+def _inspect_chamfer(result, feature, design, document_id, timeline_item):
+    from adsk.fusion import ChamferCornerTypes as Corner
+
+    corners = {Corner.ChamferCornerType: "chamfer", Corner.MiterCornerType: "miter", Corner.BlendCornertype: "blend"}
+    parametric = result["parametric"] is True
+    before_feature = parametric and _at_feature_start(design, timeline_item)
+    corner = corners.get(_read(lambda: feature.cornerType)) if parametric else None
+    sets = _read(lambda: feature.edgeSets) if parametric else None
+    result.update(corner_type=corner, inputs_at_feature_start=before_feature)
+    _fill_edge_feature(result, sets, _read(lambda: feature.faces),
+                       lambda edge_set, index: _chamfer_set(edge_set, design, document_id, index, before_feature),
+                       design, document_id)
 
 
 def _hole_extent(definition, design, document_id):
@@ -364,6 +420,8 @@ def inspect_feature(doc, document_id, token):
         _inspect_extrusion(result, feature, design, document_id)
     elif feature_type == FILLET_TYPE:
         _inspect_fillet(result, feature, design, document_id, timeline_item)
+    elif feature_type == CHAMFER_TYPE:
+        _inspect_chamfer(result, feature, design, document_id, timeline_item)
     else:
         _inspect_hole(result, feature, design, document_id)
     return result

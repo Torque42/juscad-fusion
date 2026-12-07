@@ -223,7 +223,8 @@ async def respond(body: dict, request: Request):
                 output = reply(f'Checked {len(result["samples"])} positions; restored.')
         elif inputs[-2]["name"] == "list_timeline":
             args = json.loads(inputs[-2]["arguments"])
-            if prompt in ("what defines the Cut extrusion", "inspect the Edge Round fillet", "where does Spot Drill stop"):
+            if prompt in ("what defines the Cut extrusion", "inspect the Edge Round fillet", "where does Spot Drill stop",
+                          "inspect the Edge Bevel chamfer"):
                 output = call("inspect_feature", feature_ref=result["entries"][0]["ref"])
             elif result["next_offset"] is None:
                 output = reply(f'{result["document_name"]}: {result["warnings"]} warnings and {result["errors"]} errors.')
@@ -235,6 +236,9 @@ async def respond(body: dict, request: Request):
             elif result["type"] == "FilletFeature":
                 radius = result["edge_sets"]["items"][0]["radius"]["value"]
                 output = reply(f"{result['name']} uses a {radius:g} mm radius.")
+            elif result["type"] == "ChamferFeature":
+                edge_set = result["edge_sets"]["items"][0]
+                output = reply(f"{result['name']} uses {edge_set['distance']['value']:g} mm at {edge_set['angle']['value']:g} degrees.")
             else:
                 sketch = result["profiles"]["items"][0]["sketch"]["name"]
                 expression = result["extent_one"]["distance"]["expression"]
@@ -376,7 +380,8 @@ async def respond(body: dict, request: Request):
     elif prompt == "check timeline issues":
         start = json.loads(inputs[-2]["content"])
         output = call("list_timeline", target_document_id=start["starting_document_id"], filter="issues", offset=0)
-    elif prompt in ("what defines the Cut extrusion", "inspect the Edge Round fillet", "where does Spot Drill stop"):
+    elif prompt in ("what defines the Cut extrusion", "inspect the Edge Round fillet", "where does Spot Drill stop",
+                    "inspect the Edge Bevel chamfer"):
         start = json.loads(inputs[-2]["content"])
         output = call("list_timeline", target_document_id=start["starting_document_id"], filter="all", offset=0)
     elif prompt == "which sketches are underconstrained":

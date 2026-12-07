@@ -8,6 +8,29 @@ from backend.inspection import returned_refs
 
 
 class DocumentResultTests(unittest.TestCase):
+    def test_chamfer_requires_native_set_fields_and_document_scoped_refs(self):
+        face = dict(index=0, type="BRepFace", name=None, ref=dict(document_id="a", entity_token="bevel"))
+        edge = dict(index=0, role="edge", type="BRepEdge", name=None, ref=dict(document_id="a", entity_token="edge"))
+        distance = dict(name="d3", expression="2 mm", value=2, unit="mm")
+        angle = dict(name="d4", expression="35 deg", value=35, unit="deg")
+        edge_set = dict(index=0, kind="distance_and_angle", distance=distance, angle=angle, is_flipped=True,
+                        is_tangent_chain=False, inputs=dict(total=1, items=[edge]))
+        result = dict(document_id="a", document_name="Design", type="ChamferFeature", name="Bevel",
+                      component_name="Plate", parametric=True, health="rolled_back", message=None,
+                      corner_type="miter", inputs_at_feature_start=True,
+                      edge_sets=dict(total=1, items=[edge_set]), generated_faces=dict(total=1, items=[face]))
+        self.assertTrue(valid_result("inspect_feature", result, "a"))
+        self.assertEqual(list(returned_refs("inspect_feature", result)), [face["ref"], edge["ref"]])
+        direct = result | dict(parametric=False, corner_type=None, inputs_at_feature_start=False,
+                               edge_sets=dict(total=None, items=[]))
+        self.assertTrue(valid_result("inspect_feature", direct, "a"))
+        for change in (dict(parametric=False), dict(inputs_at_feature_start=False), dict(corner_type="unknown")):
+            self.assertFalse(valid_result("inspect_feature", result | change, "a"), change)
+        for bad in (edge_set | dict(angle=distance), edge_set | dict(distance=distance | dict(value=-1)),
+                    edge_set | dict(kind="equal_distance"),
+                    edge_set | dict(inputs=dict(total=1, items=[edge | {"ref": edge["ref"] | {"document_id": "b"}}]))):
+            self.assertFalse(valid_result("inspect_feature", result | {"edge_sets": dict(total=1, items=[bad])}, "a"))
+
     def test_hole_feature_validates_termination_thread_and_position_semantics(self):
         target = dict(type="ConstructionPoint", name="Stop", ref=dict(document_id="a", entity_token="stop"))
         position = dict(type="SketchPointsHolePositionDefinition", sketch_point_count=2)
