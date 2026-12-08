@@ -199,7 +199,7 @@ class IndexedFeatureEntity(FeatureEntity):
     index: int = Field(ge=0)
 
 
-class GeneratedFace(IndexedFeatureEntity):
+class IndexedFeatureFace(IndexedFeatureEntity):
     type: Literal["BRepFace"]
 
 
@@ -255,7 +255,7 @@ class Fillet(FeatureInspection):
     rolling_ball_corner: bool | None
     inputs_at_feature_start: bool
     edge_sets: IndexedCollection[FilletEdgeSet]
-    generated_faces: IndexedCollection[GeneratedFace]
+    generated_faces: IndexedCollection[IndexedFeatureFace]
 
     @model_validator(mode="after")
     def check_inputs(self):
@@ -315,7 +315,7 @@ class Chamfer(FeatureInspection):
     corner_type: Literal["chamfer", "miter", "blend"] | None
     inputs_at_feature_start: bool
     edge_sets: IndexedCollection[ChamferEdgeSet]
-    generated_faces: IndexedCollection[GeneratedFace]
+    generated_faces: IndexedCollection[IndexedFeatureFace]
 
     @model_validator(mode="after")
     def check_definition(self):
@@ -341,7 +341,7 @@ class Shell(FeatureInspection):
     outside_thickness: NonNegativeLength | None
     inputs_at_feature_start: bool
     inputs: IndexedCollection[ShellInput]
-    generated_faces: IndexedCollection[GeneratedFace]
+    generated_faces: IndexedCollection[IndexedFeatureFace]
 
     @model_validator(mode="after")
     def check_definition(self):
@@ -793,7 +793,7 @@ class HolePosition(ToolResultField):
         return self
 
 
-class HoleThread(ToolResultField):
+class ThreadSettings(ToolResultField):
     standard: str | None = Field(max_length=256)
     designation: str | None = Field(max_length=256)
     thread_class: str | None = Field(max_length=256)
@@ -821,7 +821,7 @@ class Hole(FeatureInspection):
     countersink: Countersink | None
     extent: HoleExtent | None
     position_definition: HolePosition | None
-    thread: HoleThread | None
+    thread: ThreadSettings | None
 
     @model_validator(mode="after")
     def check_definition(self):
@@ -838,10 +838,40 @@ class Hole(FeatureInspection):
         return self
 
 
+class StandaloneThreadSettings(ThreadSettings):
+    nominal_size: str | None = Field(max_length=256)
+    internal: bool | None
+    pitch_mm: FiniteFloat | None = Field(gt=0)
+    reference_end: Literal["low", "high"] | None
+
+
+class Thread(FeatureInspection):
+    type: Literal["ThreadFeature"]
+    thread: StandaloneThreadSettings
+    from_tapped_hole: bool | None
+    inputs_at_feature_start: bool
+    input_cylindrical_faces: IndexedCollection[IndexedFeatureFace]
+    associated_bodies: IndexedCollection[IndexedFeatureBody]
+    associated_faces: IndexedCollection[IndexedFeatureFace]
+
+    @model_validator(mode="after")
+    def check_definition(self):
+        if self.parametric is not True and self.inputs_at_feature_start:
+            raise ValueError("A thread without recorded history has no feature start")
+        if ((not self.inputs_at_feature_start or self.from_tapped_hole is True)
+                and self.input_cylindrical_faces.total is not None):
+            raise ValueError("Original cylindrical faces require a standalone thread at the feature start")
+        if (self.thread.reference_end is not None
+                and (self.thread.full_length is not False or self.from_tapped_hole is not False)):
+            raise ValueError("The reference end applies only to a partial standalone thread")
+        return self
+
+
 FEATURE_MODELS = {"ExtrudeFeature": Extrusion, "FilletFeature": Fillet, "HoleFeature": Hole,
                   "ChamferFeature": Chamfer, "ShellFeature": Shell, "RectangularPatternFeature": RectangularPattern,
                   "CircularPatternFeature": CircularPattern, "RevolveFeature": Revolve, "MirrorFeature": Mirror,
-                  "SweepFeature": Sweep, "LoftFeature": Loft, "CombineFeature": Combine, "SplitBodyFeature": SplitBody}
+                  "SweepFeature": Sweep, "LoftFeature": Loft, "CombineFeature": Combine, "SplitBodyFeature": SplitBody,
+                  "ThreadFeature": Thread}
 TIMELINE_FEATURE_TYPES = frozenset(f"adsk::fusion::{kind}" for kind in FEATURE_MODELS)
 
 
@@ -904,6 +934,10 @@ def feature_entities(result):
             if tool["sketch"] is not None:
                 yield tool["sketch"]
         yield from result["split_bodies"]["items"]
+        return
+    if result["type"] == "ThreadFeature":
+        for key in ("input_cylindrical_faces", "associated_bodies", "associated_faces"):
+            yield from result[key]["items"]
         return
     if result["type"] in ("RectangularPatternFeature", "CircularPatternFeature"):
         for direction in (result.get("direction_one"), result.get("direction_two")):

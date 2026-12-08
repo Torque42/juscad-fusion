@@ -627,6 +627,41 @@ class RunTests(BackendServerCase):
         detail = record["tool_calls"][1]["result"]
         self.assertNotIn("ref", detail["generated_faces"]["items"][0])
 
+    async def test_thread_timeline_ref_routes_and_redacts_associated_geometry(self):
+        ws, _, adapter = await self.connect_design()
+        _, turn = await self.submit(adapter, "inspect the Shaft Thread")
+        run = turn["run_id"]
+        command = json.loads(await asyncio.wait_for(ws.recv(), 4))
+        kind = "adsk::fusion::ThreadFeature"
+        ref = {"document_id": "a", "entity_token": "thread"}
+        self.assertEqual((command["tool"], command["target_document_id"]), ("list_timeline", "a"))
+        self.assertIn(kind, command["feature_ref_types"])
+        await self.send(ws, "tool_result", run_id=run, tool_call_id=command["tool_call_id"], result={
+            "document_name": "Housing_A", "filter": "all", "timeline_status": "available", "total": 1,
+            "warnings": 0, "errors": 0, "unknown_health": 0, "unreadable_groups": 0, "next_offset": None,
+            "entries": [dict(index=0, group_index=None, name="Shaft Thread", type=kind, health="healthy",
+                             message=None, ref=ref)],
+        })
+        command = json.loads(await asyncio.wait_for(ws.recv(), 4))
+        self.assertEqual((command["tool"], command["target_document_id"], command["arguments"]),
+                         ("inspect_feature", "a", {"entity_token": "thread"}))
+        face = dict(index=0, type="BRepFace", name=None, ref=ref | {"entity_token": "flank"})
+        body = dict(index=0, type="BRepBody", name="Shaft", ref=ref | {"entity_token": "shaft"})
+        thread = dict(standard="ISO Metric profile", nominal_size="8.0", designation="M8x1.25", thread_class="6g",
+                      right_handed=True, internal=False, tapered=False, pitch_mm=1.25, modeled=True,
+                      full_length=True, reference_end=None, length=None, offset=None)
+        await self.send(ws, "tool_result", run_id=run, tool_call_id=command["tool_call_id"], result=dict(
+            document_id="a", document_name="Housing_A", type="ThreadFeature", name="Shaft Thread",
+            component_name="Housing", parametric=True, health="healthy", message=None, thread=thread,
+            from_tapped_hole=False, inputs_at_feature_start=False, input_cylindrical_faces=dict(total=None, items=[]),
+            associated_bodies=dict(total=1, items=[body]), associated_faces=dict(total=1, items=[face]),
+        ))
+        record = await self.state(run, "completed")
+        self.assertEqual(record["answer"], "Shaft Thread is M8x1.25.")
+        detail = record["tool_calls"][1]["result"]
+        self.assertNotIn("ref", detail["associated_bodies"]["items"][0])
+        self.assertNotIn("ref", detail["associated_faces"]["items"][0])
+
     async def test_split_body_timeline_ref_routes_and_redacts_original_geometry(self):
         ws, _, adapter = await self.connect_design()
         _, turn = await self.submit(adapter, "inspect the Stock Split")

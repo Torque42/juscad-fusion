@@ -47,6 +47,7 @@ class FeatureTests(unittest.TestCase):
                                          G2LoftRailEdgeCondition=2),
             HoleTypes=Object(SimpleHoleType=0, CounterboreHoleType=1, CountersinkHoleType=2),
             HoleTapTypes=Object(SimpleHoleTapType=0, ClearanceHoleTapType=1, TappedHoleTapType=2, TaperTappedHoleTapType=3),
+            ThreadLocations=Object(HighEndThreadLocation=0, LowEndThreadLocation=1),
             ExtentDirections=Object(PositiveExtentDirection=0, NegativeExtentDirection=1),
         )
         stub = patch.dict(sys.modules, {"adsk": Object(fusion=fusion), "adsk.fusion": fusion})
@@ -70,6 +71,66 @@ class FeatureTests(unittest.TestCase):
     def hole(self, **updates):
         return self.register("HoleFeature", "hole", **(dict(name="Drill", parentComponent=self.component,
             isParametric=True, healthState=0, holeType=0, holeTapType=0) | updates))
+
+    def test_thread_keeps_recorded_settings_and_separates_current_and_original_faces(self):
+        source = self.register("BRepFace", "cylinder")
+        face = self.register("BRepFace", "flank")
+        body = self.register("BRepBody", "shaft", name="Shaft")
+        timeline = self.doc.design.timeline = Object(markerPosition=8)
+        feature = self.register("ThreadFeature", "thread", parentComponent=self.component, isParametric=True,
+            healthState=0, timelineObject=Object(index=4), hole=None, isModeled=True, isFullLength=False,
+            threadLocation=0, threadLength=Object(value=0.8, expression="L", name="d4"),
+            threadOffset=Object(value=0.2, expression="2 mm", name="d5"),
+            threadInfo=Object(threadType="ISO Metric profile", threadSize="8.0", threadDesignation="M8x1.25",
+                threadClass="6g", isRightHanded=False, isInternal=False, isTapered=False, threadPitch=0.125),
+            inputCylindricalFaces=items(source), faces=items(face), bodies=items(body))
+        end = inspect_feature(self.doc, "a", "thread")
+        self.assertEqual(end["thread"], dict(standard="ISO Metric profile", nominal_size="8.0", designation="M8x1.25",
+            thread_class="6g", right_handed=False, internal=False, tapered=False, pitch_mm=1.25,
+            modeled=True, full_length=False, reference_end="high",
+            length=dict(value=8.0, expression="L", name="d4", unit="mm"),
+            offset=dict(value=2.0, expression="2 mm", name="d5", unit="mm")))
+        self.assertFalse(end["inputs_at_feature_start"])
+        self.assertEqual(end["input_cylindrical_faces"], {"total": None, "items": []})
+        self.assertEqual(end["associated_bodies"]["items"][0]["ref"]["entity_token"], "shaft")
+        self.assertEqual(end["associated_faces"]["items"][0]["ref"]["entity_token"], "flank")
+        self.assertEqual(timeline.markerPosition, 8)
+
+        timeline.markerPosition = 4
+        feature.timelineObject.isRolledBack = True
+        feature.faces = items()
+        original = inspect_feature(self.doc, "a", "thread")
+        self.assertEqual(original["health"], "rolled_back")
+        self.assertTrue(original["inputs_at_feature_start"])
+        self.assertEqual(original["input_cylindrical_faces"]["items"][0]["ref"]["entity_token"], "cylinder")
+        self.assertEqual(original["associated_faces"]["total"], 0)
+        self.assertEqual(timeline.markerPosition, 4)
+
+    def test_thread_omits_inapplicable_or_unreadable_settings(self):
+        feature = self.register("ThreadFeature", "thread", parentComponent=self.component, isParametric=True,
+            healthState=0, hole=None, isModeled=False, isFullLength=True, threadLocation=1,
+            threadLength=Object(value=0.8), threadOffset=Object(value=0.2), faces=items(), bodies=items(),
+            threadInfo=Object(threadPitch=float("inf")))
+        result = inspect_feature(self.doc, "a", "thread")
+        self.assertFalse(result["from_tapped_hole"])
+        for key in ("length", "offset", "reference_end", "pitch_mm"):
+            self.assertIsNone(result["thread"][key])
+        feature.hole = Object()
+        feature.isFullLength = False
+        companion = inspect_feature(self.doc, "a", "thread")
+        self.assertTrue(companion["from_tapped_hole"])
+        self.assertIsNone(companion["thread"]["reference_end"])
+        self.assertEqual(companion["thread"]["length"]["value"], 8)
+        feature.isParametric = False
+        feature.hole = None
+        feature.threadInfo = Object(threadDesignation="M6x1", threadPitch=0.1)
+        feature.threadLength = feature.threadOffset = None
+        direct = inspect_feature(self.doc, "a", "thread")
+        self.assertEqual(direct["thread"]["designation"], "M6x1")
+        self.assertEqual(direct["thread"]["pitch_mm"], 1.0)
+        self.assertIsNone(direct["thread"]["length"])
+        self.assertFalse(direct["from_tapped_hole"])
+        self.assertIsNone(direct["input_cylindrical_faces"]["total"])
 
     def test_split_body_reports_extend_and_reads_only_original_geometry_at_feature_start(self):
         sketch = self.register("Sketch", "sketch", name="Splitter sketch")

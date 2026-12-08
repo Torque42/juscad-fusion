@@ -8,6 +8,32 @@ from backend.inspection import returned_refs
 
 
 class DocumentResultTests(unittest.TestCase):
+    def test_thread_validates_partial_settings_and_all_scoped_refs(self):
+        ref = {"document_id": "a", "entity_token": "input"}
+        face = dict(index=0, type="BRepFace", name=None, ref=ref)
+        output = face | {"ref": ref | {"entity_token": "output"}}
+        body = dict(index=0, type="BRepBody", name="Shaft", ref=ref | {"entity_token": "shaft"})
+        thread = dict(standard="ISO Metric profile", nominal_size="8.0", designation="M8x1.25", thread_class="6g",
+                      right_handed=False, internal=False, tapered=False, pitch_mm=1.25, modeled=True,
+                      full_length=False, reference_end="high", length=None, offset=None)
+        result = dict(type="ThreadFeature", document_id="a", document_name="Design", name="Shaft thread",
+                      component_name="Root", parametric=True, health="rolled_back", message=None, thread=thread,
+                      from_tapped_hole=False, inputs_at_feature_start=True, input_cylindrical_faces=dict(total=1, items=[face]),
+                      associated_bodies=dict(total=1, items=[body]), associated_faces=dict(total=1, items=[output]))
+        self.assertTrue(valid_result("inspect_feature", result, "a"))
+        self.assertEqual(list(returned_refs("inspect_feature", result)), [ref, body["ref"], output["ref"]])
+        for change in (dict(parametric=False), dict(inputs_at_feature_start=False), dict(from_tapped_hole=True),
+                       dict(thread=thread | {"pitch_mm": 0}), dict(thread=thread | {"full_length": True})):
+            self.assertFalse(valid_result("inspect_feature", result | change, "a"), change)
+        for key, item in (("input_cylindrical_faces", face), ("associated_bodies", body), ("associated_faces", output)):
+            foreign = item | {"ref": ref | {"document_id": "b"}}
+            self.assertFalse(valid_result("inspect_feature", result | {key: dict(total=1, items=[foreign])}, "a"))
+        latest = result | dict(inputs_at_feature_start=False, input_cylindrical_faces=dict(total=None, items=[]))
+        self.assertTrue(valid_result("inspect_feature", latest, "a"))
+        self.assertTrue(valid_result("inspect_feature", latest | {"parametric": False}, "a"))
+        self.assertFalse(valid_result("inspect_feature", result | {
+            "thread": thread | {"reference_end": None}, "from_tapped_hole": True}, "a"))
+
     def test_split_body_validates_original_inputs_and_all_scoped_refs(self):
         ref = dict(document_id="a", entity_token="curve")
         sketch = dict(type="Sketch", name="Splitter", ref=ref | {"entity_token": "sketch"})
