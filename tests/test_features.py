@@ -48,6 +48,7 @@ class FeatureTests(unittest.TestCase):
             HoleTypes=Object(SimpleHoleType=0, CounterboreHoleType=1, CountersinkHoleType=2),
             HoleTapTypes=Object(SimpleHoleTapType=0, ClearanceHoleTapType=1, TappedHoleTapType=2, TaperTappedHoleTapType=3),
             ThreadLocations=Object(HighEndThreadLocation=0, LowEndThreadLocation=1),
+            ThickenTypes=Object(SharpThickenType=0, RoundedThickenType=1),
             ExtentDirections=Object(PositiveExtentDirection=0, NegativeExtentDirection=1),
         )
         stub = patch.dict(sys.modules, {"adsk": Object(fusion=fusion), "adsk.fusion": fusion})
@@ -71,6 +72,50 @@ class FeatureTests(unittest.TestCase):
     def hole(self, **updates):
         return self.register("HoleFeature", "hole", **(dict(name="Drill", parentComponent=self.component,
             isParametric=True, healthState=0, holeType=0, holeTapType=0) | updates))
+
+    def test_thicken_preserves_recorded_settings_and_separates_original_inputs(self):
+        sheet = self.register("BRepBody", "sheet", name="Open sheet")
+        surface = self.register("BRepFace", "surface")
+        body = self.register("BRepBody", "solid", name="Wall")
+        face = self.register("BRepFace", "face")
+        timeline = self.doc.design.timeline = Object(markerPosition=8)
+        feature = self.register("ThickenFeature", "thicken", parentComponent=self.component, isParametric=True,
+            healthState=0, timelineObject=Object(index=4), thickness=Object(value=-0.4, expression="-wall", name="d4"),
+            isSymmetric=False, operation=3, isChainSelection=True, thickenType=1,
+            inputFaces=items(sheet, surface), bodies=items(body, sheet), faces=items(face))
+        current = inspect_feature(self.doc, "a", "thicken")
+        self.assertEqual(current["thickness"], dict(value=-4.0, expression="-wall", name="d4", unit="mm"))
+        self.assertIs(current["is_symmetric"], False)
+        self.assertIs(current["is_tangent_chain"], True)
+        self.assertEqual(current["corner_type"], "rounded")
+        self.assertEqual(current["operation"], "new_body")
+        self.assertFalse(current["inputs_at_feature_start"])
+        self.assertIsNone(current["inputs"]["total"])
+        self.assertEqual([row["ref"]["entity_token"] for row in current["associated_bodies"]["items"]], ["solid", "sheet"])
+        self.assertEqual(current["associated_faces"]["items"][0]["ref"]["entity_token"], "face")
+        self.assertEqual(timeline.markerPosition, 8)
+
+        timeline.markerPosition = 4
+        feature.timelineObject.isRolledBack = True
+        feature.isSymmetric = True
+        feature.thickness = Object(value=0.4, expression="wall", name="d4")
+        feature.faces = items()
+        original = inspect_feature(self.doc, "a", "thicken")
+        self.assertEqual(original["health"], "rolled_back")
+        self.assertTrue(original["inputs_at_feature_start"])
+        self.assertIs(original["is_symmetric"], True)
+        self.assertEqual(original["thickness"]["value"], 4.0)
+        self.assertEqual([row["ref"]["entity_token"] for row in original["inputs"]["items"]], ["sheet", "surface"])
+        self.assertEqual(original["associated_faces"]["total"], 0)
+        self.assertEqual(timeline.markerPosition, 4)
+
+        feature.isParametric = False
+        direct = inspect_feature(self.doc, "a", "thicken")
+        for key in ("thickness", "is_symmetric", "operation", "is_tangent_chain", "corner_type"):
+            self.assertIsNone(direct[key])
+        self.assertFalse(direct["inputs_at_feature_start"])
+        self.assertIsNone(direct["inputs"]["total"])
+        self.assertEqual(direct["associated_bodies"]["total"], 2)
 
     def test_thread_keeps_recorded_settings_and_separates_current_and_original_faces(self):
         source = self.register("BRepFace", "cylinder")

@@ -867,11 +867,37 @@ class Thread(FeatureInspection):
         return self
 
 
+class ThickenInput(IndexedFeatureEntity):
+    type: Literal["BRepBody", "BRepFace"]
+
+
+class Thicken(FeatureInspection):
+    type: Literal["ThickenFeature"]
+    thickness: LengthParameter | None
+    is_symmetric: bool | None
+    operation: FeatureOperation | None
+    is_tangent_chain: bool | None
+    corner_type: Literal["sharp", "rounded"] | None
+    inputs_at_feature_start: bool
+    inputs: IndexedCollection[ThickenInput]
+    associated_bodies: IndexedCollection[IndexedFeatureBody]
+    associated_faces: IndexedCollection[IndexedFeatureFace]
+
+    @model_validator(mode="after")
+    def check_definition(self):
+        if self.parametric is not True and (self.inputs_at_feature_start or any(value is not None for value in (
+                self.thickness, self.is_symmetric, self.operation, self.is_tangent_chain, self.corner_type))):
+            raise ValueError("Thicken settings require recorded parametric history")
+        if not self.inputs_at_feature_start and self.inputs.total is not None:
+            raise ValueError("Original Thicken inputs require the feature start")
+        return self
+
+
 FEATURE_MODELS = {"ExtrudeFeature": Extrusion, "FilletFeature": Fillet, "HoleFeature": Hole,
                   "ChamferFeature": Chamfer, "ShellFeature": Shell, "RectangularPatternFeature": RectangularPattern,
                   "CircularPatternFeature": CircularPattern, "RevolveFeature": Revolve, "MirrorFeature": Mirror,
                   "SweepFeature": Sweep, "LoftFeature": Loft, "CombineFeature": Combine, "SplitBodyFeature": SplitBody,
-                  "ThreadFeature": Thread}
+                  "ThreadFeature": Thread, "ThickenFeature": Thicken}
 TIMELINE_FEATURE_TYPES = frozenset(f"adsk::fusion::{kind}" for kind in FEATURE_MODELS)
 
 
@@ -935,8 +961,9 @@ def feature_entities(result):
                 yield tool["sketch"]
         yield from result["split_bodies"]["items"]
         return
-    if result["type"] == "ThreadFeature":
-        for key in ("input_cylindrical_faces", "associated_bodies", "associated_faces"):
+    if result["type"] in ("ThreadFeature", "ThickenFeature"):
+        input_key = "input_cylindrical_faces" if result["type"] == "ThreadFeature" else "inputs"
+        for key in (input_key, "associated_bodies", "associated_faces"):
             yield from result[key]["items"]
         return
     if result["type"] in ("RectangularPatternFeature", "CircularPatternFeature"):

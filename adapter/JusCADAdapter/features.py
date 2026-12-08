@@ -13,6 +13,7 @@ LOFT_TYPE = "adsk::fusion::LoftFeature"
 COMBINE_TYPE = "adsk::fusion::CombineFeature"
 SPLIT_BODY_TYPE = "adsk::fusion::SplitBodyFeature"
 THREAD_TYPE = "adsk::fusion::ThreadFeature"
+THICKEN_TYPE = "adsk::fusion::ThickenFeature"
 FILLET_TYPE = "adsk::fusion::FilletFeature"
 HOLE_TYPE = "adsk::fusion::HoleFeature"
 CHAMFER_TYPE = "adsk::fusion::ChamferFeature"
@@ -22,7 +23,8 @@ RECTANGULAR_PATTERN_TYPE = "adsk::fusion::RectangularPatternFeature"
 CIRCULAR_PATTERN_TYPE = "adsk::fusion::CircularPatternFeature"
 PATTERN_TYPES = (RECTANGULAR_PATTERN_TYPE, CIRCULAR_PATTERN_TYPE)
 SUPPORTED_FEATURE_TYPES = (EXTRUDE_TYPE, FILLET_TYPE, HOLE_TYPE, CHAMFER_TYPE, SHELL_TYPE, *PATTERN_TYPES,
-                           REVOLVE_TYPE, MIRROR_TYPE, SWEEP_TYPE, LOFT_TYPE, COMBINE_TYPE, SPLIT_BODY_TYPE, THREAD_TYPE)
+                           REVOLVE_TYPE, MIRROR_TYPE, SWEEP_TYPE, LOFT_TYPE, COMBINE_TYPE, SPLIT_BODY_TYPE, THREAD_TYPE,
+                           THICKEN_TYPE)
 MAX_REF_BYTES = 3072
 MAX_TEXT = 256
 MAX_PARAMETER_TEXT = 160
@@ -190,6 +192,16 @@ def _fill_indexed_entities(collection, summary, budget, read_item):
         item = read_item(entity)
         if item is not None and not budget.append(summary["items"], {**item, "index": index}):
             break
+
+
+def _fill_feature_geometry(result, collections, design, document_id):
+    for key, collection, _ in collections:
+        count = _read(lambda: collection.count)
+        result[key] = {"total": count if type(count) is int and count >= 0 else None, "items": []}
+    budget = ResultBudget(result)
+    for key, collection, allowed_types in collections:
+        _fill_indexed_entities(collection, result[key], budget,
+                               lambda entity: _entity_summary(design, document_id, entity, allowed_types))
 
 
 def _revolve_extent(definition, design, document_id):
@@ -935,22 +947,34 @@ def _inspect_thread(result, feature, design, document_id, timeline_item):
                   pitch_mm=pitch_mm if pitch_mm is not None and isfinite(pitch_mm) and pitch_mm > 0 else None,
                   reference_end=reference_end)
 
-    faces = _read(lambda: feature.faces)
-    bodies = _read(lambda: feature.bodies)
-    collections = (
-        ("input_cylindrical_faces", inputs, "BRepFace"),
-        ("associated_bodies", bodies, "BRepBody"),
-        ("associated_faces", faces, "BRepFace"),
-    )
     result.update(thread=thread, from_tapped_hole=from_hole, inputs_at_feature_start=before_feature)
-    for key, collection, _ in collections:
-        count = _read(lambda: collection.count)
-        result[key] = {"total": count if type(count) is int and count >= 0 else None, "items": []}
+    _fill_feature_geometry(result, (
+        ("input_cylindrical_faces", inputs, ("BRepFace",)),
+        ("associated_bodies", _read(lambda: feature.bodies), ("BRepBody",)),
+        ("associated_faces", _read(lambda: feature.faces), ("BRepFace",)),
+    ), design, document_id)
 
-    budget = ResultBudget(result)
-    for key, collection, kind in collections:
-        _fill_indexed_entities(collection, result[key], budget,
-                               lambda entity: _entity_summary(design, document_id, entity, (kind,)))
+
+def _inspect_thicken(result, feature, design, document_id, timeline_item):
+    from adsk.fusion import ThickenTypes
+
+    parametric = result["parametric"] is True
+    before_feature = parametric and _at_feature_start(design, timeline_item)
+    result.update(thickness=None, is_symmetric=None, operation=None, is_tangent_chain=None, corner_type=None,
+                  inputs_at_feature_start=before_feature)
+    if parametric:
+        corners = {ThickenTypes.SharpThickenType: "sharp", ThickenTypes.RoundedThickenType: "rounded"}
+        result.update(thickness=_parameter(_read(lambda: feature.thickness), "mm"),
+                      is_symmetric=_bool(_read(lambda: feature.isSymmetric)),
+                      operation=_feature_operation(feature),
+                      is_tangent_chain=_bool(_read(lambda: feature.isChainSelection)),
+                      corner_type=corners.get(_read(lambda: feature.thickenType)))
+    inputs = _read(lambda: feature.inputFaces) if before_feature else None
+    _fill_feature_geometry(result, (
+        ("inputs", inputs, ("BRepFace", "BRepBody")),
+        ("associated_bodies", _read(lambda: feature.bodies), ("BRepBody",)),
+        ("associated_faces", _read(lambda: feature.faces), ("BRepFace",)),
+    ), design, document_id)
 
 
 def _inspect_hole(result, feature, design, document_id):
@@ -1039,6 +1063,8 @@ def inspect_feature(doc, document_id, token):
         _inspect_split_body(result, feature, design, document_id, timeline_item)
     elif feature_type == THREAD_TYPE:
         _inspect_thread(result, feature, design, document_id, timeline_item)
+    elif feature_type == THICKEN_TYPE:
+        _inspect_thicken(result, feature, design, document_id, timeline_item)
     elif feature_type in PATTERN_TYPES:
         _inspect_pattern(result, feature, design, document_id, timeline_item,
                          rectangular=feature_type == RECTANGULAR_PATTERN_TYPE)

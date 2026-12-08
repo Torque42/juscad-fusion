@@ -627,6 +627,40 @@ class RunTests(BackendServerCase):
         detail = record["tool_calls"][1]["result"]
         self.assertNotIn("ref", detail["generated_faces"]["items"][0])
 
+    async def test_thicken_timeline_ref_routes_and_redacts_associated_geometry(self):
+        ws, _, adapter = await self.connect_design()
+        _, turn = await self.submit(adapter, "inspect the Wall Thicken")
+        run = turn["run_id"]
+        command = json.loads(await asyncio.wait_for(ws.recv(), 4))
+        kind = "adsk::fusion::ThickenFeature"
+        ref = {"document_id": "a", "entity_token": "thicken"}
+        self.assertEqual((command["tool"], command["target_document_id"]), ("list_timeline", "a"))
+        self.assertIn(kind, command["feature_ref_types"])
+        await self.send(ws, "tool_result", run_id=run, tool_call_id=command["tool_call_id"], result={
+            "document_name": "Housing_A", "filter": "all", "timeline_status": "available", "total": 1,
+            "warnings": 0, "errors": 0, "unknown_health": 0, "unreadable_groups": 0, "next_offset": None,
+            "entries": [dict(index=0, group_index=None, name="Wall Thicken", type=kind, health="healthy",
+                             message=None, ref=ref)],
+        })
+        command = json.loads(await asyncio.wait_for(ws.recv(), 4))
+        self.assertEqual((command["tool"], command["target_document_id"], command["arguments"]),
+                         ("inspect_feature", "a", {"entity_token": "thicken"}))
+        face = dict(index=0, type="BRepFace", name=None, ref=ref | {"entity_token": "face"})
+        body = dict(index=0, type="BRepBody", name="Wall", ref=ref | {"entity_token": "wall"})
+        await self.send(ws, "tool_result", run_id=run, tool_call_id=command["tool_call_id"], result=dict(
+            document_id="a", document_name="Housing_A", type="ThickenFeature", name="Wall Thicken",
+            component_name="Housing", parametric=True, health="healthy", message=None, is_symmetric=True,
+            operation="join", is_tangent_chain=True, corner_type="rounded",
+            thickness=dict(unit="mm", name="d3", expression="wall", value=4.0),
+            inputs_at_feature_start=False, inputs=dict(total=None, items=[]),
+            associated_bodies=dict(total=1, items=[body]), associated_faces=dict(total=1, items=[face]),
+        ))
+        record = await self.state(run, "completed")
+        self.assertEqual(record["answer"], "Wall Thicken is 4 mm per side.")
+        detail = record["tool_calls"][1]["result"]
+        self.assertNotIn("ref", detail["associated_bodies"]["items"][0])
+        self.assertNotIn("ref", detail["associated_faces"]["items"][0])
+
     async def test_thread_timeline_ref_routes_and_redacts_associated_geometry(self):
         ws, _, adapter = await self.connect_design()
         _, turn = await self.submit(adapter, "inspect the Shaft Thread")

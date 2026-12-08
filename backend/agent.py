@@ -132,7 +132,7 @@ TOOL_DESCRIPTIONS = {
                      "truncated diagnostics when relevant. Suppressed and rolled-back features are excluded from current computation. "
                      "An index is a zero-based Fusion timeline position. A non-null group_index is the child position in a collapsed group. "
                      "Supported feature entries may include an exact reference for inspect_feature.",
-    "inspect_feature": "Read an extrusion, revolve, sweep, loft, fillet, hole, thread, chamfer, shell, mirror, Combine, Split Body, or rectangular or circular pattern in an open Fusion design. Use an exact feature "
+    "inspect_feature": "Read an extrusion, revolve, sweep, loft, fillet, hole, thread, thicken, chamfer, shell, mirror, Combine, Split Body, or rectangular or circular pattern in an open Fusion design. Use an exact feature "
                        "reference from list_timeline or get_selection. For extrusions, reports operation, input profiles or faces, start and side extents, "
                        "and available parameter names, expressions and values in mm or degrees. For a symmetric extent, "
                        "full_length indicates whether the value is the total span or the length on each side. "
@@ -154,6 +154,9 @@ TOOL_DESCRIPTIONS = {
                        "For threads, reports the designation, pitch, class, handedness, modeled or cosmetic status, "
                        "partial thread length, offset and reference end where applicable, and associated geometry. "
                        "Original cylindrical faces require the timeline already at the feature start. "
+                       "For Thicken, reports the signed thickness and expression, symmetry, operation, tangent chaining, "
+                       "corner type, and associated geometry. Symmetric thickness is per side. Original faces and surface "
+                       "bodies require the timeline already at the feature start. "
                        "For chamfers, reports per-set distances or distance and angle, tangent chain and flip settings, "
                        "corner treatment, and surviving generated faces. Original chamfer inputs require the timeline already at the feature start. "
                        "For shells, reports recorded inside and outside thickness settings, corner type, tangent chaining, and surviving "
