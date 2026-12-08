@@ -627,6 +627,39 @@ class RunTests(BackendServerCase):
         detail = record["tool_calls"][1]["result"]
         self.assertNotIn("ref", detail["generated_faces"]["items"][0])
 
+    async def test_split_body_timeline_ref_routes_and_redacts_original_geometry(self):
+        ws, _, adapter = await self.connect_design()
+        _, turn = await self.submit(adapter, "inspect the Stock Split")
+        run = turn["run_id"]
+        command = json.loads(await asyncio.wait_for(ws.recv(), 4))
+        kind = "adsk::fusion::SplitBodyFeature"
+        ref = {"document_id": "a", "entity_token": "split"}
+        self.assertEqual((command["tool"], command["target_document_id"]), ("list_timeline", "a"))
+        self.assertIn(kind, command["feature_ref_types"])
+        await self.send(ws, "tool_result", run_id=run, tool_call_id=command["tool_call_id"], result={
+            "document_name": "Housing_A", "filter": "all", "timeline_status": "available", "total": 1,
+            "warnings": 0, "errors": 0, "unknown_health": 0, "unreadable_groups": 0, "next_offset": None,
+            "entries": [dict(index=0, group_index=None, name="Stock Split", type=kind, health="rolled_back",
+                             message=None, ref=ref)],
+        })
+        command = json.loads(await asyncio.wait_for(ws.recv(), 4))
+        self.assertEqual((command["tool"], command["target_document_id"], command["arguments"]),
+                         ("inspect_feature", "a", {"entity_token": "split"}))
+        sketch = dict(type="Sketch", name="Splitter sketch", ref=ref | {"entity_token": "sketch"})
+        tool = dict(type="SketchLine", name=None, ref=ref | {"entity_token": "line"}, sketch=sketch, is_solid=None)
+        stock = dict(index=0, type="BRepBody", name="Stock", ref=ref | {"entity_token": "stock"})
+        await self.send(ws, "tool_result", run_id=run, tool_call_id=command["tool_call_id"], result=dict(
+            document_id="a", document_name="Housing_A", type="SplitBodyFeature", name="Stock Split",
+            component_name="Housing", parametric=True, health="rolled_back", message=None, extend_splitting_tool=True,
+            inputs_at_feature_start=True, splitting_tool=tool, split_bodies=dict(total=1, items=[stock]),
+        ))
+        record = await self.state(run, "completed")
+        self.assertEqual(record["answer"], "Stock Split uses Splitter sketch.")
+        detail = record["tool_calls"][1]["result"]
+        self.assertNotIn("ref", detail["splitting_tool"])
+        self.assertNotIn("ref", detail["splitting_tool"]["sketch"])
+        self.assertNotIn("ref", detail["split_bodies"]["items"][0])
+
     async def test_combine_timeline_ref_routes_and_redacts_original_body_refs(self):
         ws, _, adapter = await self.connect_design()
         _, turn = await self.submit(adapter, "inspect the Cutter Combine")

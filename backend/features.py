@@ -385,11 +385,11 @@ class Mirror(FeatureInspection):
         return self
 
 
-class CombineBody(FeatureEntity):
+class FeatureBody(FeatureEntity):
     type: Literal["BRepBody"]
 
 
-class CombineToolBody(CombineBody):
+class IndexedFeatureBody(FeatureBody):
     index: int = Field(ge=0)
 
 
@@ -399,8 +399,8 @@ class Combine(FeatureInspection):
     keep_tools: bool | None
     new_component: bool | None
     inputs_at_feature_start: bool
-    target_body: CombineBody | None
-    tool_bodies: IndexedCollection[CombineToolBody]
+    target_body: FeatureBody | None
+    tool_bodies: IndexedCollection[IndexedFeatureBody]
 
     @model_validator(mode="after")
     def check_definition(self):
@@ -409,6 +409,37 @@ class Combine(FeatureInspection):
             raise ValueError("The recorded parametric Combine definition is unavailable")
         if not self.inputs_at_feature_start and (self.target_body is not None or self.tool_bodies.total is not None):
             raise ValueError("Original Combine body inputs require the feature start")
+        return self
+
+
+class SplittingTool(FeatureEntity):
+    sketch: FeatureEntity | None
+    is_solid: bool | None
+
+    @model_validator(mode="after")
+    def check_tool(self):
+        if self.type not in ("BRepBody", "BRepFace", "ConstructionPlane", "Profile", *SKETCH_CURVE_TYPES):
+            raise ValueError("Unsupported Split Body splitting tool")
+        if self.is_solid is not None and self.type != "BRepBody":
+            raise ValueError("Only a body splitting tool can report whether it is solid")
+        if self.sketch is not None and (self.sketch.type != "Sketch" or self.type not in ("Profile", *SKETCH_CURVE_TYPES)):
+            raise ValueError("Only a sketch splitting tool can reference a parent sketch")
+        return self
+
+
+class SplitBody(FeatureInspection):
+    type: Literal["SplitBodyFeature"]
+    extend_splitting_tool: bool | None
+    inputs_at_feature_start: bool
+    splitting_tool: SplittingTool | None
+    split_bodies: IndexedCollection[IndexedFeatureBody]
+
+    @model_validator(mode="after")
+    def check_definition(self):
+        if self.parametric is not True and (self.inputs_at_feature_start or self.extend_splitting_tool is not None):
+            raise ValueError("The recorded parametric Split Body definition is unavailable")
+        if not self.inputs_at_feature_start and (self.splitting_tool is not None or self.split_bodies.total is not None):
+            raise ValueError("Original Split Body inputs require the feature start")
         return self
 
 
@@ -810,7 +841,7 @@ class Hole(FeatureInspection):
 FEATURE_MODELS = {"ExtrudeFeature": Extrusion, "FilletFeature": Fillet, "HoleFeature": Hole,
                   "ChamferFeature": Chamfer, "ShellFeature": Shell, "RectangularPatternFeature": RectangularPattern,
                   "CircularPatternFeature": CircularPattern, "RevolveFeature": Revolve, "MirrorFeature": Mirror,
-                  "SweepFeature": Sweep, "LoftFeature": Loft, "CombineFeature": Combine}
+                  "SweepFeature": Sweep, "LoftFeature": Loft, "CombineFeature": Combine, "SplitBodyFeature": SplitBody}
 TIMELINE_FEATURE_TYPES = frozenset(f"adsk::fusion::{kind}" for kind in FEATURE_MODELS)
 
 
@@ -865,6 +896,14 @@ def feature_entities(result):
         if result["target_body"] is not None:
             yield result["target_body"]
         yield from result["tool_bodies"]["items"]
+        return
+    if result["type"] == "SplitBodyFeature":
+        tool = result["splitting_tool"]
+        if tool is not None:
+            yield tool
+            if tool["sketch"] is not None:
+                yield tool["sketch"]
+        yield from result["split_bodies"]["items"]
         return
     if result["type"] in ("RectangularPatternFeature", "CircularPatternFeature"):
         for direction in (result.get("direction_one"), result.get("direction_two")):

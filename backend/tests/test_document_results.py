@@ -8,6 +8,27 @@ from backend.inspection import returned_refs
 
 
 class DocumentResultTests(unittest.TestCase):
+    def test_split_body_validates_original_inputs_and_all_scoped_refs(self):
+        ref = dict(document_id="a", entity_token="curve")
+        sketch = dict(type="Sketch", name="Splitter", ref=ref | {"entity_token": "sketch"})
+        tool = dict(type="SketchLine", name=None, ref=ref, sketch=sketch, is_solid=None)
+        body = dict(type="BRepBody", index=1, name="Stock", ref=ref | {"entity_token": "stock"})
+        result = dict(type="SplitBodyFeature", document_id="a", document_name="Design", name="Split", component_name="Root",
+                      parametric=True, health="rolled_back", message=None, extend_splitting_tool=True,
+                      inputs_at_feature_start=True, splitting_tool=tool, split_bodies=dict(total=2, items=[body]))
+        self.assertTrue(valid_result("inspect_feature", result, "a"))
+        self.assertEqual(list(returned_refs("inspect_feature", result)), [ref, sketch["ref"], body["ref"]])
+        foreign = ref | {"document_id": "b"}
+        for change in (dict(extend_splitting_tool=1), dict(inputs_at_feature_start=False), dict(parametric=False),
+                       dict(splitting_tool=tool | {"ref": foreign}), dict(splitting_tool=tool | {"is_solid": True}),
+                       dict(splitting_tool=tool | {"sketch": sketch | {"ref": foreign}}),
+                       dict(splitting_tool=tool | {"type": "BRepFace"}),
+                       dict(split_bodies=dict(total=2, items=[body | {"ref": foreign}]))):
+            self.assertFalse(valid_result("inspect_feature", result | change, "a"), change)
+        missing = dict(inputs_at_feature_start=False, splitting_tool=None, split_bodies=dict(total=None, items=[]))
+        self.assertTrue(valid_result("inspect_feature", result | missing, "a"))
+        self.assertTrue(valid_result("inspect_feature", result | missing | dict(parametric=None, extend_splitting_tool=None), "a"))
+
     def test_combine_validates_recorded_operation_and_scoped_original_bodies(self):
         ref = dict(document_id="a", entity_token="target")
         target = dict(type="BRepBody", name="Plate", ref=ref)

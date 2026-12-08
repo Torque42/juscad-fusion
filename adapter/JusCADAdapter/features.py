@@ -11,6 +11,7 @@ REVOLVE_TYPE = "adsk::fusion::RevolveFeature"
 SWEEP_TYPE = "adsk::fusion::SweepFeature"
 LOFT_TYPE = "adsk::fusion::LoftFeature"
 COMBINE_TYPE = "adsk::fusion::CombineFeature"
+SPLIT_BODY_TYPE = "adsk::fusion::SplitBodyFeature"
 FILLET_TYPE = "adsk::fusion::FilletFeature"
 HOLE_TYPE = "adsk::fusion::HoleFeature"
 CHAMFER_TYPE = "adsk::fusion::ChamferFeature"
@@ -20,7 +21,7 @@ RECTANGULAR_PATTERN_TYPE = "adsk::fusion::RectangularPatternFeature"
 CIRCULAR_PATTERN_TYPE = "adsk::fusion::CircularPatternFeature"
 PATTERN_TYPES = (RECTANGULAR_PATTERN_TYPE, CIRCULAR_PATTERN_TYPE)
 SUPPORTED_FEATURE_TYPES = (EXTRUDE_TYPE, FILLET_TYPE, HOLE_TYPE, CHAMFER_TYPE, SHELL_TYPE, *PATTERN_TYPES,
-                           REVOLVE_TYPE, MIRROR_TYPE, SWEEP_TYPE, LOFT_TYPE, COMBINE_TYPE)
+                           REVOLVE_TYPE, MIRROR_TYPE, SWEEP_TYPE, LOFT_TYPE, COMBINE_TYPE, SPLIT_BODY_TYPE)
 MAX_REF_BYTES = 3072
 MAX_TEXT = 256
 MAX_PARAMETER_TEXT = 160
@@ -426,10 +427,7 @@ def _loft_count(collection):
     return count if type(count) is int and count >= 0 else None
 
 
-def _loft_entity(entity, design, document_id):
-    kind = _type(entity)
-    if not kind:
-        return None
+def _source_entity(entity, design, document_id, kind):
     item = _named_entity(design, document_id, entity, kind)
     sketch = _read(lambda: entity.parentSketch) if kind == "Profile" or kind.startswith("Sketch") else None
     return {**item, "sketch": _entity_summary(design, document_id, sketch, ("Sketch",))}
@@ -445,7 +443,7 @@ def _loft_source(entity, design, document_id, *, guide):
         return {"kind": "profiles", "profiles": {"total": _loft_count(entity), "items": []}}
     allowed = ("Profile", "BRepEdge") if guide else ("Profile", "BRepFace", "BRepEdge", "SketchPoint", "ConstructionPoint")
     if kind in allowed or (kind and _read(lambda: SketchCurve.cast(entity)) is not None):
-        return {"kind": "entity", "entity": _loft_entity(entity, design, document_id)}
+        return {"kind": "entity", "entity": _source_entity(entity, design, document_id, kind)}
     return None
 
 
@@ -545,7 +543,7 @@ def _inspect_loft(result, feature, design, document_id):
                                    lambda segment: _ordered_path_segment(segment, design, document_id))
         elif source["kind"] == "profiles":
             _fill_indexed_entities(entity, source["profiles"], budget,
-                                   lambda item: _loft_entity(item, design, document_id) if _type(item) == "Profile" else None)
+                                   lambda item: _source_entity(item, design, document_id, "Profile") if _type(item) == "Profile" else None)
 
 
 def _edge_set_inputs(edge_set, design, document_id, *, before_feature, edges_only=False):
@@ -845,12 +843,38 @@ def _inspect_combine(result, feature, design, document_id, timeline_item):
 
     result["inputs_at_feature_start"] = True
     result["target_body"] = _entity_summary(design, document_id, _read(lambda: feature.targetBody), ("BRepBody",))
-    collection = _read(lambda: feature.toolBodies)
+    _fill_body_inputs(result, tools, _read(lambda: feature.toolBodies), design, document_id)
+
+
+def _fill_body_inputs(result, inputs, collection, design, document_id):
     count = _read(lambda: collection.count)
     if type(count) is int and count >= 0:
-        tools["total"] = count
-        _fill_indexed_entities(collection, tools, ResultBudget(result),
+        inputs["total"] = count
+        _fill_indexed_entities(collection, inputs, ResultBudget(result),
                                lambda body: _entity_summary(design, document_id, body, ("BRepBody",)))
+
+
+def _inspect_split_body(result, feature, design, document_id, timeline_item):
+    from adsk.fusion import SketchCurve
+
+    bodies = {"total": None, "items": []}
+    result.update(extend_splitting_tool=None, inputs_at_feature_start=False, splitting_tool=None, split_bodies=bodies)
+    if result["parametric"] is not True:
+        return
+
+    result["extend_splitting_tool"] = _bool(_read(lambda: feature.isSplittingToolExtended))
+    if not _at_feature_start(design, timeline_item):
+        return
+
+    result["inputs_at_feature_start"] = True
+    tool = _read(lambda: feature.splittingTool)
+    kind = _type(tool)
+    if kind in ("BRepBody", "BRepFace", "ConstructionPlane", "Profile") or (
+            kind and _read(lambda: SketchCurve.cast(tool)) is not None):
+        summary = _source_entity(tool, design, document_id, kind)
+        summary["is_solid"] = _bool(_read(lambda: tool.isSolid)) if kind == "BRepBody" else None
+        result["splitting_tool"] = summary
+    _fill_body_inputs(result, bodies, _read(lambda: feature.splitBodies), design, document_id)
 
 
 def _hole_extent(definition, design, document_id):
@@ -969,6 +993,8 @@ def inspect_feature(doc, document_id, token):
         _inspect_mirror(result, feature, design, document_id, timeline_item)
     elif feature_type == COMBINE_TYPE:
         _inspect_combine(result, feature, design, document_id, timeline_item)
+    elif feature_type == SPLIT_BODY_TYPE:
+        _inspect_split_body(result, feature, design, document_id, timeline_item)
     elif feature_type in PATTERN_TYPES:
         _inspect_pattern(result, feature, design, document_id, timeline_item,
                          rectangular=feature_type == RECTANGULAR_PATTERN_TYPE)

@@ -71,6 +71,47 @@ class FeatureTests(unittest.TestCase):
         return self.register("HoleFeature", "hole", **(dict(name="Drill", parentComponent=self.component,
             isParametric=True, healthState=0, holeType=0, holeTapType=0) | updates))
 
+    def test_split_body_reports_extend_and_reads_only_original_geometry_at_feature_start(self):
+        sketch = self.register("Sketch", "sketch", name="Splitter sketch")
+        line = self.register("SketchLine", "line", is_sketch_curve=True, parentSketch=sketch)
+        body = self.register("BRepBody", "stock", name="Stock")
+        output = self.register("BRepBody", "output", name="Output")
+        timeline = self.doc.design.timeline = Object(markerPosition=8)
+        split = self.register("SplitBodyFeature", "split", parentComponent=self.component, isParametric=True,
+                              isSplittingToolExtended=True, splittingTool=line, splitBodies=items(body),
+                              bodies=items(output), timelineObject=Object(index=4), healthState=0)
+
+        current = inspect_feature(self.doc, "a", "split")
+        self.assertIs(current["extend_splitting_tool"], True)
+        self.assertFalse(current["inputs_at_feature_start"])
+        self.assertIsNone(current["splitting_tool"])
+        self.assertEqual(current["split_bodies"], {"total": None, "items": []})
+        self.assertEqual(timeline.markerPosition, 8)
+
+        timeline.markerPosition = 4
+        split.timelineObject.isRolledBack = True
+        original = inspect_feature(self.doc, "a", "split")
+        self.assertEqual(original["health"], "rolled_back")
+        self.assertTrue(original["inputs_at_feature_start"])
+        tool = original["splitting_tool"]
+        self.assertEqual(tool["ref"]["entity_token"], "line")
+        self.assertEqual(tool["sketch"]["ref"]["entity_token"], "sketch")
+        self.assertIsNone(tool["is_solid"])
+        self.assertEqual(original["split_bodies"]["items"][0]["ref"]["entity_token"], "stock")
+        self.assertEqual(timeline.markerPosition, 4)
+
+        split.splittingTool = self.register("BRepBody", "tool-sheet", isSolid=False)
+        tool = inspect_feature(self.doc, "a", "split")["splitting_tool"]
+        self.assertIs(tool["is_solid"], False)
+        self.assertIsNone(tool["sketch"])
+
+        split.isParametric = False
+        direct = inspect_feature(self.doc, "a", "split")
+        self.assertFalse(direct["inputs_at_feature_start"])
+        self.assertIsNone(direct["extend_splitting_tool"])
+        self.assertIsNone(direct["splitting_tool"])
+        self.assertIsNone(direct["split_bodies"]["total"])
+
     def test_combine_exposes_settings_and_only_reads_originals_at_feature_start(self):
         target = self.register("BRepBody", "target", name="Plate")
         first = self.register("BRepBody", "tool-a", name="First cutter")

@@ -132,7 +132,7 @@ TOOL_DESCRIPTIONS = {
                      "truncated diagnostics when relevant. Suppressed and rolled-back features are excluded from current computation. "
                      "An index is a zero-based Fusion timeline position. A non-null group_index is the child position in a collapsed group. "
                      "Supported feature entries may include an exact reference for inspect_feature.",
-    "inspect_feature": "Read an extrusion, revolve, sweep, loft, fillet, hole, chamfer, shell, mirror, Combine, or rectangular or circular pattern in an open Fusion design. Use an exact feature "
+    "inspect_feature": "Read an extrusion, revolve, sweep, loft, fillet, hole, chamfer, shell, mirror, Combine, Split Body, or rectangular or circular pattern in an open Fusion design. Use an exact feature "
                        "reference from list_timeline or get_selection. For extrusions, reports operation, input profiles or faces, start and side extents, "
                        "and available parameter names, expressions and values in mm or degrees. For a symmetric extent, "
                        "full_length indicates whether the value is the total span or the length on each side. "
@@ -145,6 +145,8 @@ TOOL_DESCRIPTIONS = {
                        "closes on itself, and applicable end conditions and edge settings. "
                        "For Combine, reports Join, Cut, or Intersect, Keep Tools, new-component status, and original body "
                        "inputs when the timeline marker is already at the feature start. "
+                       "For Split Body, reports the recorded Extend Splitting Tool setting. Original bodies and splitting "
+                       "geometry are available when the timeline marker is already at the feature start. "
                        "For fillets, reports edge sets, constant radius, variable radius stations, or chord length, "
                        "and available generated faces. Original fillet inputs are available only with the timeline already at the feature start. "
                        "For holes, reports diameter and tip parameters, counterbore or countersink dimensions, termination, "
