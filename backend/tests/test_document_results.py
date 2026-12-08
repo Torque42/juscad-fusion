@@ -8,6 +8,37 @@ from backend.inspection import returned_refs
 
 
 class DocumentResultTests(unittest.TestCase):
+    def test_draft_validates_angle_modes_and_document_scoped_geometry(self):
+        ref = dict(document_id="a", entity_token="original")
+        original = dict(index=0, type="BRepFace", name=None, ref=ref)
+        pull = dict(type="ConstructionPlane", name="Pull plane", ref=ref | {"entity_token": "plane"})
+        body = dict(index=0, type="BRepBody", name="Stock", ref=ref | {"entity_token": "body"})
+        face = original | {"ref": ref | {"entity_token": "drafted"}}
+        angle = dict(unit="deg", name="d4", expression="slope", value=3)
+        single = dict(kind="angle", angle=angle, symmetric=True)
+        two = dict(kind="two_angles", angle_one=angle, angle_two=angle | {"value": -7})
+        result = dict(type="DraftFeature", document_id="a", document_name="Design", name="Draft", component_name="Root",
+                      parametric=True, health="rolled_back", message=None, definition=two, pull_reference=pull,
+                      is_direction_flipped=True, is_tangent_chain=False, inputs_at_feature_start=True,
+                      inputs=dict(total=1, items=[original]), associated_bodies=dict(total=1, items=[body]),
+                      associated_faces=dict(total=1, items=[face]))
+        self.assertTrue(valid_result("inspect_feature", result, "a"))
+        self.assertTrue(valid_result("inspect_feature", result | {"definition": single}, "a"))
+        self.assertEqual(list(returned_refs("inspect_feature", result)), [pull["ref"], ref, body["ref"], face["ref"]])
+        foreign = ref | {"document_id": "b"}
+        for change in (dict(inputs_at_feature_start=False), dict(parametric=False),
+                       dict(pull_reference=pull | {"type": "ConstructionAxis"}),
+                       dict(pull_reference=pull | {"ref": foreign}),
+                       dict(definition=two | {"symmetric": True}),
+                       dict(definition=single | {"angle": angle | {"unit": "mm"}})):
+            self.assertFalse(valid_result("inspect_feature", result | change, "a"), change)
+        for key, row in (("inputs", original), ("associated_bodies", body), ("associated_faces", face)):
+            self.assertFalse(valid_result(
+                "inspect_feature", result | {key: dict(total=1, items=[row | {"ref": foreign}])}, "a"))
+        direct = dict(parametric=False, definition=None, pull_reference=None, is_direction_flipped=None,
+                      is_tangent_chain=None, inputs_at_feature_start=False, inputs=dict(total=None, items=[]))
+        self.assertTrue(valid_result("inspect_feature", result | direct, "a"))
+
     def test_thicken_validates_timeline_position_and_original_and_associated_refs(self):
         ref = dict(document_id="a", entity_token="sheet")
         original = dict(index=0, type="BRepBody", name="Open sheet", ref=ref)

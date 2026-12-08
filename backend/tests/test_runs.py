@@ -627,6 +627,42 @@ class RunTests(BackendServerCase):
         detail = record["tool_calls"][1]["result"]
         self.assertNotIn("ref", detail["generated_faces"]["items"][0])
 
+    async def test_draft_timeline_ref_routes_and_redacts_pull_and_associated_geometry(self):
+        ws, _, adapter = await self.connect_design()
+        _, turn = await self.submit(adapter, "inspect the Mold Draft")
+        run = turn["run_id"]
+        command = json.loads(await asyncio.wait_for(ws.recv(), 4))
+        kind = "adsk::fusion::DraftFeature"
+        ref = {"document_id": "a", "entity_token": "draft"}
+        self.assertEqual((command["tool"], command["target_document_id"]), ("list_timeline", "a"))
+        self.assertIn(kind, command["feature_ref_types"])
+        await self.send(ws, "tool_result", run_id=run, tool_call_id=command["tool_call_id"], result={
+            "document_name": "Housing_A", "filter": "all", "timeline_status": "available", "total": 1,
+            "warnings": 0, "errors": 0, "unknown_health": 0, "unreadable_groups": 0, "next_offset": None,
+            "entries": [dict(index=0, group_index=None, name="Mold Draft", type=kind, health="healthy",
+                             message=None, ref=ref)],
+        })
+        command = json.loads(await asyncio.wait_for(ws.recv(), 4))
+        self.assertEqual((command["tool"], command["target_document_id"], command["arguments"]),
+                         ("inspect_feature", "a", {"entity_token": "draft"}))
+        pull = dict(type="ConstructionPlane", name="Pull plane", ref=ref | {"entity_token": "plane"})
+        face = dict(index=0, type="BRepFace", name=None, ref=ref | {"entity_token": "face"})
+        angle_one = dict(unit="deg", name="d4", expression="slope", value=3)
+        angle_two = dict(unit="deg", name="d5", expression="-7 deg", value=-7)
+        await self.send(ws, "tool_result", run_id=run, tool_call_id=command["tool_call_id"], result=dict(
+            document_id="a", document_name="Housing_A", type="DraftFeature", name="Mold Draft",
+            component_name="Housing", parametric=True, health="healthy", message=None,
+            is_direction_flipped=True, is_tangent_chain=False, pull_reference=pull,
+            definition=dict(kind="two_angles", angle_one=angle_one, angle_two=angle_two),
+            inputs_at_feature_start=False, inputs=dict(total=None, items=[]),
+            associated_bodies=dict(total=0, items=[]), associated_faces=dict(total=1, items=[face]),
+        ))
+        record = await self.state(run, "completed")
+        self.assertEqual(record["answer"], "Mold Draft uses 3 and -7 degrees.")
+        detail = record["tool_calls"][1]["result"]
+        self.assertNotIn("ref", detail["pull_reference"])
+        self.assertNotIn("ref", detail["associated_faces"]["items"][0])
+
     async def test_thicken_timeline_ref_routes_and_redacts_associated_geometry(self):
         ws, _, adapter = await self.connect_design()
         _, turn = await self.submit(adapter, "inspect the Wall Thicken")

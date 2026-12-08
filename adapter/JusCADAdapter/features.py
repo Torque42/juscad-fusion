@@ -14,6 +14,7 @@ COMBINE_TYPE = "adsk::fusion::CombineFeature"
 SPLIT_BODY_TYPE = "adsk::fusion::SplitBodyFeature"
 THREAD_TYPE = "adsk::fusion::ThreadFeature"
 THICKEN_TYPE = "adsk::fusion::ThickenFeature"
+DRAFT_TYPE = "adsk::fusion::DraftFeature"
 FILLET_TYPE = "adsk::fusion::FilletFeature"
 HOLE_TYPE = "adsk::fusion::HoleFeature"
 CHAMFER_TYPE = "adsk::fusion::ChamferFeature"
@@ -24,7 +25,7 @@ CIRCULAR_PATTERN_TYPE = "adsk::fusion::CircularPatternFeature"
 PATTERN_TYPES = (RECTANGULAR_PATTERN_TYPE, CIRCULAR_PATTERN_TYPE)
 SUPPORTED_FEATURE_TYPES = (EXTRUDE_TYPE, FILLET_TYPE, HOLE_TYPE, CHAMFER_TYPE, SHELL_TYPE, *PATTERN_TYPES,
                            REVOLVE_TYPE, MIRROR_TYPE, SWEEP_TYPE, LOFT_TYPE, COMBINE_TYPE, SPLIT_BODY_TYPE, THREAD_TYPE,
-                           THICKEN_TYPE)
+                           THICKEN_TYPE, DRAFT_TYPE)
 MAX_REF_BYTES = 3072
 MAX_TEXT = 256
 MAX_PARAMETER_TEXT = 160
@@ -187,8 +188,9 @@ def _inspect_extrusion(result, feature, design, document_id):
 
 
 def _fill_indexed_entities(collection, summary, budget, read_item):
+    item_at = _read(lambda: collection.item)
     for index in range(min(summary["total"] or 0, MAX_FEATURE_ITEMS)):
-        entity = _read(lambda: collection.item(index))
+        entity = _read(lambda: item_at(index) if callable(item_at) else collection[index])
         item = read_item(entity)
         if item is not None and not budget.append(summary["items"], {**item, "index": index}):
             break
@@ -197,6 +199,8 @@ def _fill_indexed_entities(collection, summary, budget, read_item):
 def _fill_feature_geometry(result, collections, design, document_id):
     for key, collection, _ in collections:
         count = _read(lambda: collection.count)
+        if type(count) is not int:
+            count = _read(lambda: len(collection))
         result[key] = {"total": count if type(count) is int and count >= 0 else None, "items": []}
     budget = ResultBudget(result)
     for key, collection, allowed_types in collections:
@@ -204,14 +208,18 @@ def _fill_feature_geometry(result, collections, design, document_id):
                                lambda entity: _entity_summary(design, document_id, entity, allowed_types))
 
 
-def _revolve_extent(definition, design, document_id):
-    kind = _type(definition)
+def _angle_extent(definition, kind):
     if kind == "AngleExtentDefinition":
         return {"kind": "angle", "angle": _parameter(_read(lambda: definition.angle), "deg"),
                 "symmetric": _bool(_read(lambda: definition.isSymmetric))}
     if kind == "TwoSidesAngleExtentDefinition":
         return {"kind": "two_angles", "angle_one": _parameter(_read(lambda: definition.angleOne), "deg"),
                 "angle_two": _parameter(_read(lambda: definition.angleTwo), "deg")}
+    return {"kind": "unsupported", "type": kind} if kind else None
+
+
+def _revolve_extent(definition, design, document_id):
+    kind = _type(definition)
     if kind == "OneSideToExtentDefinition":
         # The legacy matchShape getter does not describe the effective revolve behavior.
         return {"kind": "to_object",
@@ -220,7 +228,7 @@ def _revolve_extent(definition, design, document_id):
         one = _entity_summary(design, document_id, _read(lambda: definition.toEntityOne), LEGACY_TO_OBJECT_TARGETS)
         two = _entity_summary(design, document_id, _read(lambda: definition.toEntityTwo), LEGACY_TO_OBJECT_TARGETS)
         return {"kind": "two_to_objects", "target_one": one, "target_two": two}
-    return {"kind": "unsupported", "type": kind} if kind else None
+    return _angle_extent(definition, kind)
 
 
 def _profile_path_curve(path_entity, design, document_id):
@@ -977,6 +985,26 @@ def _inspect_thicken(result, feature, design, document_id, timeline_item):
     ), design, document_id)
 
 
+def _inspect_draft(result, feature, design, document_id, timeline_item):
+    parametric = result["parametric"] is True
+    before_feature = parametric and _at_feature_start(design, timeline_item)
+    result.update(definition=None, pull_reference=None, is_direction_flipped=None, is_tangent_chain=None,
+                  inputs_at_feature_start=before_feature)
+    if parametric:
+        definition = _read(lambda: feature.draftDefinition)
+        pull_reference = _read(lambda: feature.plane)
+        result.update(definition=_angle_extent(definition, _type(definition)),
+                      pull_reference=_entity_summary(design, document_id, pull_reference, START_TARGETS),
+                      is_direction_flipped=_bool(_read(lambda: feature.isDirectionFlipped)),
+                      is_tangent_chain=_bool(_read(lambda: feature.isTangentChain)))
+    inputs = _read(lambda: feature.inputFaces) if before_feature else None
+    _fill_feature_geometry(result, (
+        ("inputs", inputs, ("BRepFace",)),
+        ("associated_bodies", _read(lambda: feature.bodies), ("BRepBody",)),
+        ("associated_faces", _read(lambda: feature.faces), ("BRepFace",)),
+    ), design, document_id)
+
+
 def _inspect_hole(result, feature, design, document_id):
     from adsk.fusion import HoleTapTypes as Tap, HoleTypes as Type
 
@@ -1065,6 +1093,8 @@ def inspect_feature(doc, document_id, token):
         _inspect_thread(result, feature, design, document_id, timeline_item)
     elif feature_type == THICKEN_TYPE:
         _inspect_thicken(result, feature, design, document_id, timeline_item)
+    elif feature_type == DRAFT_TYPE:
+        _inspect_draft(result, feature, design, document_id, timeline_item)
     elif feature_type in PATTERN_TYPES:
         _inspect_pattern(result, feature, design, document_id, timeline_item,
                          rectangular=feature_type == RECTANGULAR_PATTERN_TYPE)

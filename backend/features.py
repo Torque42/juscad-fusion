@@ -367,13 +367,13 @@ class PatternDirection(ToolResultField):
         return self
 
 
-class MirrorPlane(FeatureEntity):
+class PlanarFeatureReference(FeatureEntity):
     type: Literal["ConstructionPlane", "BRepFace"]
 
 
 class Mirror(FeatureInspection):
     type: Literal["MirrorFeature"]
-    plane: MirrorPlane | None
+    plane: PlanarFeatureReference | None
     combine_requested: bool | None
     inputs: IndexedCollection[IndexedFeatureEntity]
 
@@ -525,19 +525,19 @@ class TwoTargetExtent(ToolResultField):
         return self
 
 
-class RevolveAngleExtent(ToolResultField):
+class SingleAngleExtent(ToolResultField):
     kind: Literal["angle"]
     angle: AngleParameter | None
     symmetric: bool | None
 
 
-class RevolveTwoAngleExtent(ToolResultField):
+class TwoAngleExtent(ToolResultField):
     kind: Literal["two_angles"]
     angle_one: AngleParameter | None
     angle_two: AngleParameter | None
 
 
-RevolveExtent = Annotated[RevolveAngleExtent | RevolveTwoAngleExtent | SingleTargetExtent | TwoTargetExtent
+RevolveExtent = Annotated[SingleAngleExtent | TwoAngleExtent | SingleTargetExtent | TwoTargetExtent
                           | UnsupportedDefinition, Field(discriminator="kind")]
 
 
@@ -893,11 +893,35 @@ class Thicken(FeatureInspection):
         return self
 
 
+DraftDefinition = Annotated[SingleAngleExtent | TwoAngleExtent | UnsupportedDefinition, Field(discriminator="kind")]
+
+
+class Draft(FeatureInspection):
+    type: Literal["DraftFeature"]
+    definition: DraftDefinition | None
+    pull_reference: PlanarFeatureReference | None
+    is_direction_flipped: bool | None
+    is_tangent_chain: bool | None
+    inputs_at_feature_start: bool
+    inputs: IndexedCollection[IndexedFeatureFace]
+    associated_bodies: IndexedCollection[IndexedFeatureBody]
+    associated_faces: IndexedCollection[IndexedFeatureFace]
+
+    @model_validator(mode="after")
+    def check_definition(self):
+        if self.parametric is not True and (self.inputs_at_feature_start or any(value is not None for value in (
+                self.definition, self.pull_reference, self.is_direction_flipped, self.is_tangent_chain))):
+            raise ValueError("Draft settings require recorded parametric history")
+        if not self.inputs_at_feature_start and self.inputs.total is not None:
+            raise ValueError("Original Draft faces require the feature start")
+        return self
+
+
 FEATURE_MODELS = {"ExtrudeFeature": Extrusion, "FilletFeature": Fillet, "HoleFeature": Hole,
                   "ChamferFeature": Chamfer, "ShellFeature": Shell, "RectangularPatternFeature": RectangularPattern,
                   "CircularPatternFeature": CircularPattern, "RevolveFeature": Revolve, "MirrorFeature": Mirror,
                   "SweepFeature": Sweep, "LoftFeature": Loft, "CombineFeature": Combine, "SplitBodyFeature": SplitBody,
-                  "ThreadFeature": Thread, "ThickenFeature": Thicken}
+                  "ThreadFeature": Thread, "ThickenFeature": Thicken, "DraftFeature": Draft}
 TIMELINE_FEATURE_TYPES = frozenset(f"adsk::fusion::{kind}" for kind in FEATURE_MODELS)
 
 
@@ -961,7 +985,9 @@ def feature_entities(result):
                 yield tool["sketch"]
         yield from result["split_bodies"]["items"]
         return
-    if result["type"] in ("ThreadFeature", "ThickenFeature"):
+    if result["type"] in ("ThreadFeature", "ThickenFeature", "DraftFeature"):
+        if result["type"] == "DraftFeature" and result["pull_reference"] is not None:
+            yield result["pull_reference"]
         input_key = "input_cylindrical_faces" if result["type"] == "ThreadFeature" else "inputs"
         for key in (input_key, "associated_bodies", "associated_faces"):
             yield from result[key]["items"]

@@ -73,6 +73,60 @@ class FeatureTests(unittest.TestCase):
         return self.register("HoleFeature", "hole", **(dict(name="Drill", parentComponent=self.component,
             isParametric=True, healthState=0, holeType=0, holeTapType=0) | updates))
 
+    def test_draft_preserves_angle_modes_and_separates_original_faces(self):
+        class FaceVector:
+            def __len__(self):
+                return 1
+
+            def __getitem__(self, index):
+                return (original,)[index]
+
+        original = self.register("BRepFace", "original")
+        pull = self.register("ConstructionPlane", "plane", name="Parting height")
+        body = self.register("BRepBody", "body", name="Mold stock")
+        face = self.register("BRepFace", "drafted")
+        timeline = self.doc.design.timeline = Object(markerPosition=8)
+        one = Object(value=radians(3), expression="slope", name="d4")
+        two = Object(value=radians(-7), expression="-7 deg", name="d5")
+        feature = self.register("DraftFeature", "draft", parentComponent=self.component, isParametric=True,
+            healthState=0, timelineObject=Object(index=4), plane=pull, isDirectionFlipped=True, isTangentChain=False,
+            draftDefinition=native("TwoSidesAngleExtentDefinition", angleOne=one, angleTwo=two),
+            inputFaces=FaceVector(), bodies=items(body), faces=items(face))
+        current = inspect_feature(self.doc, "a", "draft")
+        self.assertEqual(current["definition"]["kind"], "two_angles")
+        self.assertAlmostEqual(current["definition"]["angle_one"]["value"], 3)
+        self.assertAlmostEqual(current["definition"]["angle_two"]["value"], -7)
+        self.assertEqual(current["definition"]["angle_one"]["expression"], "slope")
+        self.assertEqual(current["pull_reference"]["ref"]["entity_token"], "plane")
+        self.assertIs(current["is_direction_flipped"], True)
+        self.assertIs(current["is_tangent_chain"], False)
+        self.assertFalse(current["inputs_at_feature_start"])
+        self.assertIsNone(current["inputs"]["total"])
+        self.assertEqual(current["associated_bodies"]["items"][0]["ref"]["entity_token"], "body")
+        self.assertEqual(current["associated_faces"]["items"][0]["ref"]["entity_token"], "drafted")
+        self.assertEqual(timeline.markerPosition, 8)
+
+        timeline.markerPosition = 4
+        feature.timelineObject.isRolledBack = True
+        feature.draftDefinition = native("AngleExtentDefinition", angle=one, isSymmetric=True)
+        feature.plane = None
+        at_start = inspect_feature(self.doc, "a", "draft")
+        self.assertEqual(at_start["health"], "rolled_back")
+        self.assertTrue(at_start["inputs_at_feature_start"])
+        self.assertEqual(at_start["inputs"]["items"][0]["ref"]["entity_token"], "original")
+        self.assertEqual(at_start["definition"]["kind"], "angle")
+        self.assertIs(at_start["definition"]["symmetric"], True)
+        self.assertIsNone(at_start["pull_reference"])
+        self.assertEqual(timeline.markerPosition, 4)
+
+        feature.isParametric = False
+        direct = inspect_feature(self.doc, "a", "draft")
+        for key in ("definition", "pull_reference", "is_direction_flipped", "is_tangent_chain"):
+            self.assertIsNone(direct[key])
+        self.assertFalse(direct["inputs_at_feature_start"])
+        self.assertIsNone(direct["inputs"]["total"])
+        self.assertEqual(direct["associated_faces"]["total"], 1)
+
     def test_thicken_preserves_recorded_settings_and_separates_original_inputs(self):
         sheet = self.register("BRepBody", "sheet", name="Open sheet")
         surface = self.register("BRepFace", "surface")
