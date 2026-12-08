@@ -71,6 +71,40 @@ class FeatureTests(unittest.TestCase):
         return self.register("HoleFeature", "hole", **(dict(name="Drill", parentComponent=self.component,
             isParametric=True, healthState=0, holeType=0, holeTapType=0) | updates))
 
+    def test_combine_exposes_settings_and_only_reads_originals_at_feature_start(self):
+        target = self.register("BRepBody", "target", name="Plate")
+        first = self.register("BRepBody", "tool-a", name="First cutter")
+        second = self.register("BRepBody", "tool-b", name="Second cutter")
+        result_body = self.register("BRepBody", "output", name="Current result")
+        timeline = self.doc.design.timeline = Object(markerPosition=8)
+        combine = self.register("CombineFeature", "combine", parentComponent=self.component, isParametric=True,
+                                operation=1, isKeepToolBodies=False, isNewComponent=True, targetBody=target,
+                                toolBodies=items(second, first), bodies=items(result_body, first),
+                                timelineObject=Object(index=4), healthState=0)
+        computed = inspect_feature(self.doc, "a", "combine")
+        self.assertEqual((computed["operation"], computed["keep_tools"], computed["new_component"]), ("cut", False, True))
+        self.assertFalse(computed["inputs_at_feature_start"])
+        self.assertIsNone(computed["target_body"])
+        self.assertEqual(computed["tool_bodies"], {"total": None, "items": []})
+        self.assertEqual(timeline.markerPosition, 8)
+
+        timeline.markerPosition = 4
+        combine.timelineObject.isRolledBack = True
+        before = inspect_feature(self.doc, "a", "combine")
+        self.assertEqual(before["health"], "rolled_back")
+        self.assertTrue(before["inputs_at_feature_start"])
+        self.assertEqual(before["target_body"]["ref"]["entity_token"], "target")
+        self.assertEqual(before["tool_bodies"]["total"], 2)
+        self.assertEqual([row["ref"]["entity_token"] for row in before["tool_bodies"]["items"]], ["tool-b", "tool-a"])
+        self.assertEqual(timeline.markerPosition, 4)
+
+        combine.isParametric = False
+        direct = inspect_feature(self.doc, "a", "combine")
+        self.assertFalse(direct["inputs_at_feature_start"])
+        for key in ("operation", "keep_tools", "new_component", "target_body"):
+            self.assertIsNone(direct[key])
+        self.assertIsNone(direct["tool_bodies"]["total"])
+
     def test_loft_keeps_section_order_grouped_profiles_and_open_end_conditions(self):
         sketch = self.register("Sketch", "sketch", name="Sections")
         profiles = [self.register("Profile", token, parentSketch=sketch) for token in ("profile-a", "profile-b")]

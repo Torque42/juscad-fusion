@@ -385,6 +385,33 @@ class Mirror(FeatureInspection):
         return self
 
 
+class CombineBody(FeatureEntity):
+    type: Literal["BRepBody"]
+
+
+class CombineToolBody(CombineBody):
+    index: int = Field(ge=0)
+
+
+class Combine(FeatureInspection):
+    type: Literal["CombineFeature"]
+    operation: Literal["join", "cut", "intersect"] | None
+    keep_tools: bool | None
+    new_component: bool | None
+    inputs_at_feature_start: bool
+    target_body: CombineBody | None
+    tool_bodies: IndexedCollection[CombineToolBody]
+
+    @model_validator(mode="after")
+    def check_definition(self):
+        if self.parametric is not True and (self.inputs_at_feature_start or any(value is not None for value in (
+                self.operation, self.keep_tools, self.new_component))):
+            raise ValueError("The recorded parametric Combine definition is unavailable")
+        if not self.inputs_at_feature_start and (self.target_body is not None or self.tool_bodies.total is not None):
+            raise ValueError("Original Combine body inputs require the feature start")
+        return self
+
+
 class Pattern(FeatureInspection):
     input_kind: Literal["faces", "features", "bodies", "occurrences", "construction_geometry"] | None
     inputs_at_feature_start: bool
@@ -783,7 +810,7 @@ class Hole(FeatureInspection):
 FEATURE_MODELS = {"ExtrudeFeature": Extrusion, "FilletFeature": Fillet, "HoleFeature": Hole,
                   "ChamferFeature": Chamfer, "ShellFeature": Shell, "RectangularPatternFeature": RectangularPattern,
                   "CircularPatternFeature": CircularPattern, "RevolveFeature": Revolve, "MirrorFeature": Mirror,
-                  "SweepFeature": Sweep, "LoftFeature": Loft}
+                  "SweepFeature": Sweep, "LoftFeature": Loft, "CombineFeature": Combine}
 TIMELINE_FEATURE_TYPES = frozenset(f"adsk::fusion::{kind}" for kind in FEATURE_MODELS)
 
 
@@ -833,6 +860,11 @@ def feature_entities(result):
     if result["type"] == "LoftFeature":
         yield from _loft_entities(result["sections"]["items"])
         yield from _loft_entities(result["guides"]["items"])
+        return
+    if result["type"] == "CombineFeature":
+        if result["target_body"] is not None:
+            yield result["target_body"]
+        yield from result["tool_bodies"]["items"]
         return
     if result["type"] in ("RectangularPatternFeature", "CircularPatternFeature"):
         for direction in (result.get("direction_one"), result.get("direction_two")):

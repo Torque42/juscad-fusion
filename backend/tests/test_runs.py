@@ -627,6 +627,38 @@ class RunTests(BackendServerCase):
         detail = record["tool_calls"][1]["result"]
         self.assertNotIn("ref", detail["generated_faces"]["items"][0])
 
+    async def test_combine_timeline_ref_routes_and_redacts_original_body_refs(self):
+        ws, _, adapter = await self.connect_design()
+        _, turn = await self.submit(adapter, "inspect the Cutter Combine")
+        run = turn["run_id"]
+        command = json.loads(await asyncio.wait_for(ws.recv(), 4))
+        kind = "adsk::fusion::CombineFeature"
+        ref = {"document_id": "a", "entity_token": "combine"}
+        self.assertEqual((command["tool"], command["target_document_id"]), ("list_timeline", "a"))
+        self.assertIn(kind, command["feature_ref_types"])
+        await self.send(ws, "tool_result", run_id=run, tool_call_id=command["tool_call_id"], result={
+            "document_name": "Housing_A", "filter": "all", "timeline_status": "available", "total": 1,
+            "warnings": 0, "errors": 0, "unknown_health": 0, "unreadable_groups": 0, "next_offset": None,
+            "entries": [dict(index=0, group_index=None, name="Cutter Combine", type=kind, health="rolled_back",
+                             message=None, ref=ref)],
+        })
+        command = json.loads(await asyncio.wait_for(ws.recv(), 4))
+        self.assertEqual((command["tool"], command["target_document_id"], command["arguments"]),
+                         ("inspect_feature", "a", {"entity_token": "combine"}))
+        target = dict(type="BRepBody", name="Plate", ref=ref | {"entity_token": "plate"})
+        cutter = dict(index=0, type="BRepBody", name="Tool", ref=ref | {"entity_token": "cutter"})
+        await self.send(ws, "tool_result", run_id=run, tool_call_id=command["tool_call_id"], result=dict(
+            document_id="a", document_name="Housing_A", type="CombineFeature", name="Cutter Combine",
+            component_name="Housing", parametric=True, health="rolled_back", message=None, operation="cut",
+            keep_tools=False, new_component=False, inputs_at_feature_start=True, target_body=target,
+            tool_bodies=dict(total=1, items=[cutter]),
+        ))
+        record = await self.state(run, "completed")
+        self.assertEqual(record["answer"], "Cutter Combine used Cut on Plate.")
+        detail = record["tool_calls"][1]["result"]
+        self.assertNotIn("ref", detail["target_body"])
+        self.assertNotIn("ref", detail["tool_bodies"]["items"][0])
+
     async def test_loft_timeline_ref_routes_and_redacts_section_refs(self):
         ws, _, adapter = await self.connect_design()
         _, turn = await self.submit(adapter, "inspect the Housing Loft")

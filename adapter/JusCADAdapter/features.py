@@ -10,6 +10,7 @@ EXTRUDE_TYPE = "adsk::fusion::ExtrudeFeature"
 REVOLVE_TYPE = "adsk::fusion::RevolveFeature"
 SWEEP_TYPE = "adsk::fusion::SweepFeature"
 LOFT_TYPE = "adsk::fusion::LoftFeature"
+COMBINE_TYPE = "adsk::fusion::CombineFeature"
 FILLET_TYPE = "adsk::fusion::FilletFeature"
 HOLE_TYPE = "adsk::fusion::HoleFeature"
 CHAMFER_TYPE = "adsk::fusion::ChamferFeature"
@@ -19,7 +20,7 @@ RECTANGULAR_PATTERN_TYPE = "adsk::fusion::RectangularPatternFeature"
 CIRCULAR_PATTERN_TYPE = "adsk::fusion::CircularPatternFeature"
 PATTERN_TYPES = (RECTANGULAR_PATTERN_TYPE, CIRCULAR_PATTERN_TYPE)
 SUPPORTED_FEATURE_TYPES = (EXTRUDE_TYPE, FILLET_TYPE, HOLE_TYPE, CHAMFER_TYPE, SHELL_TYPE, *PATTERN_TYPES,
-                           REVOLVE_TYPE, MIRROR_TYPE, SWEEP_TYPE, LOFT_TYPE)
+                           REVOLVE_TYPE, MIRROR_TYPE, SWEEP_TYPE, LOFT_TYPE, COMBINE_TYPE)
 MAX_REF_BYTES = 3072
 MAX_TEXT = 256
 MAX_PARAMETER_TEXT = 160
@@ -828,6 +829,30 @@ def _inspect_mirror(result, feature, design, document_id, timeline_item):
         originals["total"] = None
 
 
+def _inspect_combine(result, feature, design, document_id, timeline_item):
+    tools = {"total": None, "items": []}
+    result.update(operation=None, keep_tools=None, new_component=None, inputs_at_feature_start=False,
+                  target_body=None, tool_bodies=tools)
+    if result["parametric"] is not True:
+        return
+
+    operation = _feature_operation(feature)
+    result.update(operation=operation if operation in ("join", "cut", "intersect") else None,
+                  keep_tools=_bool(_read(lambda: feature.isKeepToolBodies)),
+                  new_component=_bool(_read(lambda: feature.isNewComponent)))
+    if not _at_feature_start(design, timeline_item):
+        return
+
+    result["inputs_at_feature_start"] = True
+    result["target_body"] = _entity_summary(design, document_id, _read(lambda: feature.targetBody), ("BRepBody",))
+    collection = _read(lambda: feature.toolBodies)
+    count = _read(lambda: collection.count)
+    if type(count) is int and count >= 0:
+        tools["total"] = count
+        _fill_indexed_entities(collection, tools, ResultBudget(result),
+                               lambda body: _entity_summary(design, document_id, body, ("BRepBody",)))
+
+
 def _hole_extent(definition, design, document_id):
     from adsk.fusion import ExtentDirections as Direction
 
@@ -942,6 +967,8 @@ def inspect_feature(doc, document_id, token):
         _inspect_shell(result, feature, design, document_id, timeline_item)
     elif feature_type == MIRROR_TYPE:
         _inspect_mirror(result, feature, design, document_id, timeline_item)
+    elif feature_type == COMBINE_TYPE:
+        _inspect_combine(result, feature, design, document_id, timeline_item)
     elif feature_type in PATTERN_TYPES:
         _inspect_pattern(result, feature, design, document_id, timeline_item,
                          rectangular=feature_type == RECTANGULAR_PATTERN_TYPE)

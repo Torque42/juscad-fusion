@@ -8,6 +8,27 @@ from backend.inspection import returned_refs
 
 
 class DocumentResultTests(unittest.TestCase):
+    def test_combine_validates_recorded_operation_and_scoped_original_bodies(self):
+        ref = dict(document_id="a", entity_token="target")
+        target = dict(type="BRepBody", name="Plate", ref=ref)
+        body = dict(index=1, type="BRepBody", name="Cutter", ref=ref | {"entity_token": "tool"})
+        result = dict(type="CombineFeature", document_id="a", document_name="Design", name="Cut", component_name="Root",
+                      parametric=True, health="rolled_back", message=None, operation="cut", keep_tools=False,
+                      new_component=False, inputs_at_feature_start=True, target_body=target,
+                      tool_bodies=dict(total=2, items=[body]))
+        self.assertTrue(valid_result("inspect_feature", result, "a"))
+        self.assertEqual(list(returned_refs("inspect_feature", result)), [ref, body["ref"]])
+        other = ref | {"document_id": "b"}
+        for change in (dict(operation="new_body"), dict(keep_tools=1), dict(parametric=False),
+                       dict(inputs_at_feature_start=False), dict(target_body=target | {"ref": other}),
+                       dict(tool_bodies=dict(total=2, items=[body | {"ref": other}])),
+                       dict(tool_bodies=dict(total=2, items=[body | {"type": "BRepFace"}]))):
+            self.assertFalse(valid_result("inspect_feature", result | change, "a"), change)
+        missing = dict(inputs_at_feature_start=False, target_body=None, tool_bodies=dict(total=None, items=[]))
+        self.assertTrue(valid_result("inspect_feature", result | missing, "a"))
+        self.assertTrue(valid_result("inspect_feature", result | missing | dict(parametric=None, operation=None,
+                         keep_tools=None, new_component=None), "a"))
+
     def test_loft_validates_nested_references_and_applicable_end_settings(self):
         ref = dict(document_id="a", entity_token="section")
         sketch = dict(type="Sketch", name="Sketch", ref=ref | {"entity_token": "sketch"})
