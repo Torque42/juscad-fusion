@@ -8,6 +8,34 @@ from backend.inspection import returned_refs
 
 
 class DocumentResultTests(unittest.TestCase):
+    def test_rib_validates_depth_and_original_curve_and_sketch_refs(self):
+        ref = dict(document_id="a", entity_token="curve")
+        sketch = dict(type="Sketch", name="Brace profile", ref=ref | {"entity_token": "sketch"})
+        curve = dict(index=0, type="SketchLine", name=None, ref=ref, sketch=sketch)
+        body = dict(index=0, type="BRepBody", name="Bracket", ref=ref | {"entity_token": "body"})
+        face = dict(index=0, type="BRepFace", name=None, ref=ref | {"entity_token": "face"})
+        result = dict(type="RibFeature", document_id="a", document_name="Design", name="Brace", component_name="Root",
+                      parametric=True, health="rolled_back", message=None, is_symmetric=True, is_direction_flipped=False,
+                      extent_type="distance", depth=dict(unit="mm", name="d5", expression="travel", value=35),
+                      thickness=dict(unit="mm", name="d4", expression="wall", value=4),
+                      inputs_at_feature_start=True, profile_curves=dict(total=1, items=[curve]),
+                      associated_bodies=dict(total=1, items=[body]), associated_faces=dict(total=1, items=[face]))
+        self.assertTrue(valid_result("inspect_feature", result, "a"))
+        self.assertEqual(list(returned_refs("inspect_feature", result)), [ref, sketch["ref"], body["ref"], face["ref"]])
+        self.assertTrue(valid_result("inspect_feature", result | {"extent_type": "to_next", "depth": None}, "a"))
+        foreign = ref | {"document_id": "b"}
+        for change in (dict(inputs_at_feature_start=False), dict(parametric=False), dict(extent_type="to_next"),
+                       dict(depth=result["depth"] | {"unit": "deg"}),
+                       dict(profile_curves=dict(total=1, items=[curve | {"type": "BRepEdge", "sketch": None}])),
+                       dict(profile_curves=dict(total=1, items=[curve | {"sketch": sketch | {"ref": foreign}}]))):
+            self.assertFalse(valid_result("inspect_feature", result | change, "a"), change)
+        for key, row in (("profile_curves", curve), ("associated_bodies", body), ("associated_faces", face)):
+            self.assertFalse(valid_result(
+                "inspect_feature", result | {key: dict(total=1, items=[row | {"ref": foreign}])}, "a"))
+        direct = dict(parametric=False, thickness=None, is_symmetric=None, is_direction_flipped=None, extent_type=None,
+                      depth=None, inputs_at_feature_start=False, profile_curves=dict(total=None, items=[]))
+        self.assertTrue(valid_result("inspect_feature", result | direct, "a"))
+
     def test_draft_validates_angle_modes_and_document_scoped_geometry(self):
         ref = dict(document_id="a", entity_token="original")
         original = dict(index=0, type="BRepFace", name=None, ref=ref)

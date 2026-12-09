@@ -49,6 +49,7 @@ class FeatureTests(unittest.TestCase):
             HoleTapTypes=Object(SimpleHoleTapType=0, ClearanceHoleTapType=1, TappedHoleTapType=2, TaperTappedHoleTapType=3),
             ThreadLocations=Object(HighEndThreadLocation=0, LowEndThreadLocation=1),
             ThickenTypes=Object(SharpThickenType=0, RoundedThickenType=1),
+            RibWebExtentTypes=Object(ToNextRibWebExtentType=0, DistanceRibWebExtentType=1),
             ExtentDirections=Object(PositiveExtentDirection=0, NegativeExtentDirection=1),
         )
         stub = patch.dict(sys.modules, {"adsk": Object(fusion=fusion), "adsk.fusion": fusion})
@@ -72,6 +73,58 @@ class FeatureTests(unittest.TestCase):
     def hole(self, **updates):
         return self.register("HoleFeature", "hole", **(dict(name="Drill", parentComponent=self.component,
             isParametric=True, healthState=0, holeType=0, holeTapType=0) | updates))
+
+    def test_rib_reads_extent_thickness_and_original_curves_only_at_feature_start(self):
+        sketch = self.register("Sketch", "layout", name="Brace profile")
+        line = self.register("SketchLine", "line", is_sketch_curve=True, parentSketch=sketch)
+        arc = self.register("SketchArc", "arc", is_sketch_curve=True, parentSketch=sketch)
+        body = self.register("BRepBody", "body", name="Bracket")
+        face = self.register("BRepFace", "face")
+        timeline = self.doc.design.timeline = Object(markerPosition=8)
+        feature = self.register("RibFeature", "rib", parentComponent=self.component, isParametric=True,
+            healthState=0, timelineObject=Object(index=4), thickness=Object(value=0.4, expression="wall", name="d4"),
+            isSymmetric=True, isFlipped=False, extentType=1,
+            depth=Object(value=3.5, expression="travel", name="d5"), curves=(line, arc),
+            bodies=items(body), faces=items(face))
+        current = inspect_feature(self.doc, "a", "rib")
+        self.assertEqual(current["thickness"], dict(value=4, expression="wall", name="d4", unit="mm"))
+        self.assertEqual(current["extent_type"], "distance")
+        self.assertEqual(current["depth"], dict(value=35, expression="travel", name="d5", unit="mm"))
+        self.assertIs(current["is_symmetric"], True)
+        self.assertIs(current["is_direction_flipped"], False)
+        self.assertFalse(current["inputs_at_feature_start"])
+        self.assertIsNone(current["profile_curves"]["total"])
+        self.assertEqual(current["associated_bodies"]["items"][0]["ref"]["entity_token"], "body")
+        self.assertEqual(current["associated_faces"]["items"][0]["ref"]["entity_token"], "face")
+        self.assertEqual(timeline.markerPosition, 8)
+
+        timeline.markerPosition = 4
+        feature.timelineObject.isRolledBack = True
+        feature.extentType = 0
+        feature.isFlipped = True
+        at_start = inspect_feature(self.doc, "a", "rib")
+        self.assertEqual(at_start["health"], "rolled_back")
+        self.assertTrue(at_start["inputs_at_feature_start"])
+        self.assertEqual(at_start["extent_type"], "to_next")
+        self.assertIsNone(at_start["depth"])
+        self.assertIs(at_start["is_direction_flipped"], True)
+        self.assertEqual([row["ref"]["entity_token"] for row in at_start["profile_curves"]["items"]], ["line", "arc"])
+        self.assertEqual(at_start["profile_curves"]["items"][1]["sketch"]["ref"]["entity_token"], "layout")
+        self.assertEqual(timeline.markerPosition, 4)
+
+        del sys.modules["adsk.fusion"].RibWebExtentTypes
+        limited = inspect_feature(self.doc, "a", "rib")
+        self.assertIsNone(limited["extent_type"])
+        self.assertIsNone(limited["depth"])
+        self.assertEqual(limited["associated_faces"]["total"], 1)
+
+        feature.isParametric = False
+        direct = inspect_feature(self.doc, "a", "rib")
+        for key in ("thickness", "is_symmetric", "is_direction_flipped", "extent_type", "depth"):
+            self.assertIsNone(direct[key])
+        self.assertFalse(direct["inputs_at_feature_start"])
+        self.assertIsNone(direct["profile_curves"]["total"])
+        self.assertEqual(direct["associated_faces"]["total"], 1)
 
     def test_draft_preserves_angle_modes_and_separates_original_faces(self):
         class FaceVector:

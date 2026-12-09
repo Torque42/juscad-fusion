@@ -227,7 +227,7 @@ async def respond(body: dict, request: Request):
                           "inspect the Edge Bevel chamfer", "inspect the Housing Shell", "inspect the Bolt Pattern",
                           "inspect the Collar revolve", "inspect the Stock Mirror", "inspect the Slot Sweep",
                           "inspect the Housing Loft", "inspect the Cutter Combine", "inspect the Stock Split",
-                          "inspect the Shaft Thread", "inspect the Wall Thicken", "inspect the Mold Draft"):
+                          "inspect the Shaft Thread", "inspect the Wall Thicken", "inspect the Mold Draft", "inspect the Brace Rib"):
                 output = call("inspect_feature", feature_ref=result["entries"][0]["ref"])
             elif result["next_offset"] is None:
                 output = reply(f'{result["document_name"]}: {result["warnings"]} warnings and {result["errors"]} errors.')
@@ -279,6 +279,11 @@ async def respond(body: dict, request: Request):
                 angles = result["definition"]
                 output = reply(f"{result['name']} uses {angles['angle_one']['value']:g} and "
                                f"{angles['angle_two']['value']:g} degrees.")
+            elif result["type"] == "RibFeature":
+                assert result["profile_curves"]["items"][0]["sketch"]["ref"] and result["associated_bodies"]["items"][0]["ref"]
+                assert result["extent_type"] == "distance" and result["is_symmetric"]
+                output = reply(f"{result['name']} is {result['thickness']['value']:g} mm total and "
+                               f"has a {result['depth']['value']:g} mm depth.")
             else:
                 sketch = result["profiles"]["items"][0]["sketch"]["name"]
                 expression = result["extent_one"]["distance"]["expression"]
@@ -424,7 +429,7 @@ async def respond(body: dict, request: Request):
                     "inspect the Edge Bevel chamfer", "inspect the Housing Shell", "inspect the Bolt Pattern",
                     "inspect the Collar revolve", "inspect the Stock Mirror", "inspect the Slot Sweep",
                     "inspect the Housing Loft", "inspect the Cutter Combine", "inspect the Stock Split",
-                    "inspect the Shaft Thread", "inspect the Wall Thicken", "inspect the Mold Draft"):
+                    "inspect the Shaft Thread", "inspect the Wall Thicken", "inspect the Mold Draft", "inspect the Brace Rib"):
         start = json.loads(inputs[-2]["content"])
         output = call("list_timeline", target_document_id=start["starting_document_id"], filter="all", offset=0)
     elif prompt == "which sketches are underconstrained":
