@@ -63,6 +63,10 @@ class AngleParameter(FeatureParameter):
     unit: Literal["deg"]
 
 
+class ScaleFactor(FeatureParameter):
+    unit: Literal["ratio"]
+
+
 class CountParameter(FeatureParameter):
     unit: Literal["count"]
     value: int | None = Field(ge=1)
@@ -957,12 +961,89 @@ class Web(RibOrWebInspection):
         return self
 
 
+class OffsetFaces(FeatureInspection):
+    type: Literal["OffsetFacesFeature"]
+    distance: LengthParameter | None
+    inputs_at_feature_start: bool
+    inputs: IndexedCollection[IndexedFeatureFace]
+    associated_bodies: IndexedCollection[IndexedFeatureBody]
+    associated_faces: IndexedCollection[IndexedFeatureFace]
+
+    @model_validator(mode="after")
+    def check_definition(self):
+        if self.parametric is not True and (self.distance is not None or self.inputs_at_feature_start):
+            raise ValueError("Offset Face settings require recorded parametric history")
+        if not self.inputs_at_feature_start and self.inputs.total is not None:
+            raise ValueError("Original offset faces require the feature start")
+        return self
+
+
+class ScaleInput(IndexedFeatureEntity):
+    type: Literal["BRepBody", "Sketch", "TSplineBody"]
+
+
+class ScalePivot(FeatureEntity):
+    type: Literal["ConstructionPoint", "BRepVertex", "SketchPoint"]
+
+
+class Scale(FeatureInspection):
+    type: Literal["ScaleFeature"]
+    is_uniform: bool | None
+    scale_factor: ScaleFactor | None
+    x_scale: ScaleFactor | None
+    y_scale: ScaleFactor | None
+    z_scale: ScaleFactor | None
+    inputs_at_feature_start: bool
+    pivot: ScalePivot | None
+    inputs: IndexedCollection[ScaleInput]
+    associated_bodies: IndexedCollection[IndexedFeatureBody]
+    associated_faces: IndexedCollection[IndexedFeatureFace]
+
+    @model_validator(mode="after")
+    def check_definition(self):
+        if self.parametric is not True and (self.is_uniform is not None or self.inputs_at_feature_start):
+            raise ValueError("Scale settings require recorded parametric history")
+        if not self.inputs_at_feature_start and (self.pivot is not None or self.inputs.total is not None):
+            raise ValueError("The Scale pivot and original inputs require the feature start")
+        if self.is_uniform is not True and self.scale_factor is not None:
+            raise ValueError("A uniform factor requires uniform Scale")
+        if self.is_uniform is not False and any(axis is not None for axis in (self.x_scale, self.y_scale, self.z_scale)):
+            raise ValueError("Axis factors require non-uniform Scale")
+        return self
+
+
+class Pipe(FeatureInspection):
+    type: Literal["PipeFeature"]
+    operation: FeatureOperation | None
+    section_type: Literal["circular", "square", "triangular"] | None
+    section_size: LengthParameter | None
+    is_hollow: bool | None
+    wall_thickness: LengthParameter | None
+    distance_one: FractionParameter | None
+    distance_two: FractionParameter | None
+    inputs_at_feature_start: bool
+    path: OrderedFeaturePath | None
+
+    @model_validator(mode="after")
+    def check_definition(self):
+        if self.parametric is not True:
+            raise ValueError("Pipe inspection requires recorded parametric history")
+        if self.wall_thickness is not None and self.is_hollow is not True:
+            raise ValueError("Wall thickness requires a hollow pipe")
+        if self.path is not None:
+            if not self.inputs_at_feature_start:
+                raise ValueError("The original Pipe path requires the feature start")
+            if self.path.closed is False and self.distance_two is not None:
+                raise ValueError("Reverse distance requires a closed Pipe path")
+        return self
+
+
 FEATURE_MODELS = {"ExtrudeFeature": Extrusion, "FilletFeature": Fillet, "HoleFeature": Hole,
                   "ChamferFeature": Chamfer, "ShellFeature": Shell, "RectangularPatternFeature": RectangularPattern,
                   "CircularPatternFeature": CircularPattern, "RevolveFeature": Revolve, "MirrorFeature": Mirror,
                   "SweepFeature": Sweep, "LoftFeature": Loft, "CombineFeature": Combine, "SplitBodyFeature": SplitBody,
                   "ThreadFeature": Thread, "ThickenFeature": Thicken, "DraftFeature": Draft, "RibFeature": Rib,
-                  "WebFeature": Web}
+                  "WebFeature": Web, "OffsetFacesFeature": OffsetFaces, "ScaleFeature": Scale, "PipeFeature": Pipe}
 TIMELINE_FEATURE_TYPES = frozenset(f"adsk::fusion::{kind}" for kind in FEATURE_MODELS)
 
 
@@ -1026,9 +1107,11 @@ def feature_entities(result):
                 yield tool["sketch"]
         yield from result["split_bodies"]["items"]
         return
-    if result["type"] in ("ThreadFeature", "ThickenFeature", "DraftFeature"):
+    if result["type"] in ("ThreadFeature", "ThickenFeature", "DraftFeature", "OffsetFacesFeature", "ScaleFeature"):
         if result["type"] == "DraftFeature" and result["pull_reference"] is not None:
             yield result["pull_reference"]
+        if result["type"] == "ScaleFeature" and result["pivot"] is not None:
+            yield result["pivot"]
         input_key = "input_cylindrical_faces" if result["type"] == "ThreadFeature" else "inputs"
         for key in (input_key, "associated_bodies", "associated_faces"):
             yield from result[key]["items"]
@@ -1037,6 +1120,9 @@ def feature_entities(result):
         yield from _path_entities(result["profile_curves"])
         yield from result["associated_bodies"]["items"]
         yield from result["associated_faces"]["items"]
+        return
+    if result["type"] == "PipeFeature":
+        yield from _path_entities(result["path"])
         return
     if result["type"] in ("RectangularPatternFeature", "CircularPatternFeature"):
         for direction in (result.get("direction_one"), result.get("direction_two")):

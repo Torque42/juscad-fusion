@@ -8,6 +8,45 @@ from backend.inspection import returned_refs
 
 
 class DocumentResultTests(unittest.TestCase):
+    def test_inspect_offset_scale_and_pipe_validates_original_reference_scope(self):
+        base = dict(document_id="a", document_name="Design", name="Feature", component_name="Root",
+                    parametric=True, health="rolled_back", message=None, inputs_at_feature_start=True)
+        ref = dict(document_id="a", entity_token="source")
+        foreign = ref | {"document_id": "b"}
+        entity = dict(name=None, ref=ref)
+        empty = dict(total=None, items=[])
+        geometry = dict(associated_bodies=empty, associated_faces=empty)
+        distance = dict(unit="mm", name="d3", expression="-wall", value=-2)
+        offset = base | geometry | dict(type="OffsetFacesFeature", distance=distance,
+                                        inputs=dict(total=1, items=[entity | dict(type="BRepFace", index=0)]))
+        pivot = entity | dict(type="ConstructionPoint")
+        ratio = dict(unit="ratio", name="d4", expression="scaleRatio", value=1.5)
+        scale = base | geometry | dict(type="ScaleFeature", is_uniform=True, scale_factor=ratio, x_scale=None,
+                                       y_scale=None, z_scale=None, pivot=pivot, inputs=empty)
+        sketch = entity | dict(type="Sketch", ref=ref | {"entity_token": "sketch"})
+        segment = entity | dict(type="SketchLine", index=0, sketch=sketch, opposes_source=False)
+        path = dict(closed=False, total=1, items=[segment])
+        fraction = dict(unit="fraction", name="d2", expression="0.4", value=0.4)
+        pipe = base | dict(type="PipeFeature", operation="new_body", section_type="circular",
+                           section_size=distance | {"value": 12, "expression": "12 mm"}, is_hollow=False,
+                           wall_thickness=None, distance_one=fraction, distance_two=None, path=path)
+
+        for result, refs in ((offset, [ref]), (scale, [ref]), (pipe, [ref, sketch["ref"]])):
+            with self.subTest(feature_type=result["type"]):
+                self.assertTrue(valid_result("inspect_feature", result, "a"))
+                self.assertEqual(list(returned_refs("inspect_feature", result)), refs)
+                self.assertFalse(valid_result("inspect_feature", result | {"inputs_at_feature_start": False}, "a"))
+
+        self.assertFalse(valid_result("inspect_feature", offset | {"inputs": dict(total=1, items=[
+            offset["inputs"]["items"][0] | {"ref": foreign}])}, "a"))
+        self.assertFalse(valid_result("inspect_feature", scale | {"pivot": pivot | {"ref": foreign}}, "a"))
+        self.assertFalse(valid_result("inspect_feature", scale | {"x_scale": ratio}, "a"))
+        for unsupported in (False, None, 1, 1.0):
+            self.assertFalse(valid_result("inspect_feature", pipe | {"parametric": unsupported}, "a"))
+        self.assertFalse(valid_result("inspect_feature", pipe | {"distance_two": fraction}, "a"))
+        self.assertFalse(valid_result("inspect_feature", pipe | {"path": path | {"items": [
+            segment | {"sketch": sketch | {"ref": foreign}}]}}, "a"))
+
     def test_web_validates_extend_curves_and_document_scoped_refs(self):
         ref = dict(document_id="a", entity_token="curve")
         sketch = dict(type="Sketch", name="Web layout", ref=ref | {"entity_token": "sketch"})

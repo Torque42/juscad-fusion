@@ -50,6 +50,7 @@ class FeatureTests(unittest.TestCase):
             ThreadLocations=Object(HighEndThreadLocation=0, LowEndThreadLocation=1),
             ThickenTypes=Object(SharpThickenType=0, RoundedThickenType=1),
             RibWebExtentTypes=Object(ToNextRibWebExtentType=0, DistanceRibWebExtentType=1),
+            PipeSectionTypes=Object(CircularPipeSectionType=0, SquarePipeSectionType=1, TriangularPipeSectionType=2),
             ExtentDirections=Object(PositiveExtentDirection=0, NegativeExtentDirection=1),
         )
         stub = patch.dict(sys.modules, {"adsk": Object(fusion=fusion), "adsk.fusion": fusion})
@@ -73,6 +74,94 @@ class FeatureTests(unittest.TestCase):
     def hole(self, **updates):
         return self.register("HoleFeature", "hole", **(dict(name="Drill", parentComponent=self.component,
             isParametric=True, healthState=0, holeType=0, holeTapType=0) | updates))
+
+    def test_offset_faces_reports_signed_distance_and_original_faces_only_at_start(self):
+        original = self.register("BRepFace", "original")
+        generated = self.register("BRepFace", "generated")
+        timeline = self.doc.design.timeline = Object(markerPosition=8)
+        self.register("OffsetFacesFeature", "offset", parentComponent=self.component, isParametric=True,
+                      healthState=0, timelineObject=Object(index=4), distance=Object(value=-0.2, expression="-wall", name="d3"),
+                      inputFaces=(original,), faces=items(generated))
+
+        computed = inspect_feature(self.doc, "a", "offset")
+        self.assertEqual(computed["distance"], dict(value=-2, expression="-wall", name="d3", unit="mm"))
+        self.assertEqual(computed["inputs"], dict(total=None, items=[]))
+        self.assertEqual(computed["associated_faces"]["items"][0]["ref"]["entity_token"], "generated")
+        self.assertEqual(timeline.markerPosition, 8)
+
+        timeline.markerPosition = 4
+        at_start = inspect_feature(self.doc, "a", "offset")
+        self.assertTrue(at_start["inputs_at_feature_start"])
+        self.assertEqual(at_start["inputs"]["items"][0]["ref"]["entity_token"], "original")
+        self.assertEqual(timeline.markerPosition, 4)
+
+    def test_scale_keeps_axis_factors_separate_from_uniform_and_gates_the_pivot(self):
+        pivot = self.register("BRepVertex", "pivot")
+        solid = self.register("BRepBody", "solid")
+        sketch = self.register("Sketch", "sketch")
+        timeline = self.doc.design.timeline = Object(markerPosition=8)
+        feature = self.register("ScaleFeature", "scale", parentComponent=self.component, isParametric=True,
+                                healthState=0, timelineObject=Object(index=4), isUniform=True, point=pivot,
+                                inputEntities=items(solid, sketch), scaleFactor=Object(value=1.5, expression="ratio", name="d4"),
+                                xScale=Object(value=0.75), yScale=Object(value=1.25), zScale=Object(value=2.0))
+        computed = inspect_feature(self.doc, "a", "scale")
+        self.assertEqual(computed["scale_factor"], dict(value=1.5, expression="ratio", name="d4", unit="ratio"))
+        self.assertIsNone(computed["x_scale"])
+        self.assertIsNone(computed["pivot"])
+        self.assertEqual(computed["inputs"]["total"], None)
+
+        timeline.markerPosition = 4
+        original = inspect_feature(self.doc, "a", "scale")
+        self.assertEqual(original["pivot"]["ref"]["entity_token"], "pivot")
+        self.assertEqual([row["type"] for row in original["inputs"]["items"]], ["BRepBody", "Sketch"])
+        feature.isUniform = False
+        feature.inputEntities = items(solid)
+        axes = inspect_feature(self.doc, "a", "scale")
+        self.assertIsNone(axes["scale_factor"])
+        self.assertEqual([axes[key]["value"] for key in ("x_scale", "y_scale", "z_scale")], [0.75, 1.25, 2])
+        self.assertEqual(timeline.markerPosition, 4)
+        feature.isParametric = False
+        direct = inspect_feature(self.doc, "a", "scale")
+        self.assertIsNone(direct["is_uniform"])
+        self.assertIsNone(direct["pivot"])
+        self.assertIsNone(direct["inputs"]["total"])
+
+    def test_pipe_reports_hollow_closed_settings_and_rejects_direct_modeling(self):
+        sketch = self.register("Sketch", "sketch")
+        line = self.register("SketchLine", "line", is_sketch_curve=True, parentSketch=sketch)
+        edge = self.register("BRepEdge", "edge")
+        segments = (Object(entity=edge, isOpposedToEntity=True), Object(entity=line, isOpposedToEntity=False))
+        path = native("Path", isClosed=True, count=2, item=segments.__getitem__)
+        timeline = self.doc.design.timeline = Object(markerPosition=8)
+        feature = self.register("PipeFeature", "pipe", parentComponent=self.component, isParametric=True,
+                                healthState=0, timelineObject=Object(index=4), operation=3, sectionType=1, isHollow=True,
+                                sectionSize=Object(value=1.2), sectionThickness=Object(value=0.2),
+                                distanceOne=Object(value=0.3), distanceTwo=Object(value=0.2), path=path)
+        computed = inspect_feature(self.doc, "a", "pipe")
+        self.assertEqual(computed["section_type"], "square")
+        self.assertEqual(computed["section_size"]["value"], 12)
+        self.assertEqual(computed["wall_thickness"]["value"], 2)
+        self.assertEqual(computed["distance_one"]["value"], 0.3)
+        self.assertEqual(computed["distance_two"]["value"], 0.2)
+        self.assertIsNone(computed["path"])
+
+        timeline.markerPosition = 4
+        original = inspect_feature(self.doc, "a", "pipe")
+        self.assertTrue(original["path"]["closed"])
+        first, second = original["path"]["items"]
+        self.assertEqual(first["ref"]["entity_token"], "edge")
+        self.assertIs(first["opposes_source"], True)
+        self.assertEqual(second["sketch"]["ref"]["entity_token"], "sketch")
+        self.assertEqual(timeline.markerPosition, 4)
+
+        path.isClosed = False
+        feature.isHollow = False
+        other = inspect_feature(self.doc, "a", "pipe")
+        self.assertIsNone(other["distance_two"])
+        self.assertIsNone(other["wall_thickness"])
+        feature.isParametric = False
+        with self.assertRaisesRegex(InspectionError, "expected_supported_feature"):
+            inspect_feature(self.doc, "a", "pipe")
 
     def test_web_reads_curve_extension_and_preserves_native_profile_order(self):
         sketch = self.register("Sketch", "layout", name="Web layout")

@@ -17,6 +17,9 @@ THICKEN_TYPE = "adsk::fusion::ThickenFeature"
 DRAFT_TYPE = "adsk::fusion::DraftFeature"
 RIB_TYPE = "adsk::fusion::RibFeature"
 WEB_TYPE = "adsk::fusion::WebFeature"
+OFFSET_FACES_TYPE = "adsk::fusion::OffsetFacesFeature"
+SCALE_TYPE = "adsk::fusion::ScaleFeature"
+PIPE_TYPE = "adsk::fusion::PipeFeature"
 FILLET_TYPE = "adsk::fusion::FilletFeature"
 HOLE_TYPE = "adsk::fusion::HoleFeature"
 CHAMFER_TYPE = "adsk::fusion::ChamferFeature"
@@ -27,7 +30,7 @@ CIRCULAR_PATTERN_TYPE = "adsk::fusion::CircularPatternFeature"
 PATTERN_TYPES = (RECTANGULAR_PATTERN_TYPE, CIRCULAR_PATTERN_TYPE)
 SUPPORTED_FEATURE_TYPES = (EXTRUDE_TYPE, FILLET_TYPE, HOLE_TYPE, CHAMFER_TYPE, SHELL_TYPE, *PATTERN_TYPES,
                            REVOLVE_TYPE, MIRROR_TYPE, SWEEP_TYPE, LOFT_TYPE, COMBINE_TYPE, SPLIT_BODY_TYPE, THREAD_TYPE,
-                           THICKEN_TYPE, DRAFT_TYPE, RIB_TYPE, WEB_TYPE)
+                           THICKEN_TYPE, DRAFT_TYPE, RIB_TYPE, WEB_TYPE, OFFSET_FACES_TYPE, SCALE_TYPE, PIPE_TYPE)
 MAX_REF_BYTES = 3072
 MAX_TEXT = 256
 MAX_PARAMETER_TEXT = 160
@@ -299,7 +302,7 @@ def _sweep_model_parameters(feature, component, roles):
     return matches
 
 
-def _sweep_fraction(parameter):
+def _path_fraction(parameter):
     setting = _parameter(parameter, "fraction")
     if setting is not None and setting["value"] is not None and not 0 <= setting["value"] <= 1:
         setting["value"] = None
@@ -331,8 +334,8 @@ def _rail_sweep_distances(feature, component, guide_extent, first, second):
         active = first
     elif active_role is None and len(path_roles) < 2 and second is None:
         active = first if first is not UNREADABLE else None
-    return {"distance_one": _sweep_fraction(active), "guide_direction_flipped": flipped,
-            "guide_distance": _sweep_fraction(parameters.get(SWEEP_RAIL_ROLES.get(active_role))) if full_extents else None}
+    return {"distance_one": _path_fraction(active), "guide_direction_flipped": flipped,
+            "guide_distance": _path_fraction(parameters.get(SWEEP_RAIL_ROLES.get(active_role))) if full_extents else None}
 
 
 def _sweep_distances(feature, component, mode, guide_extent):
@@ -342,7 +345,7 @@ def _sweep_distances(feature, component, mode, guide_extent):
         return _rail_sweep_distances(feature, component, guide_extent, first, second)
     if mode is None:
         # Without the mode, two recorded parameters can describe a rail with just one active side.
-        return {"distance_one": _sweep_fraction(first) if first is not UNREADABLE and second is None else None,
+        return {"distance_one": _path_fraction(first) if first is not UNREADABLE and second is None else None,
                 "distance_two": None}
     if first is UNREADABLE or second is UNREADABLE:
         parameters = _sweep_model_parameters(feature, component, SWEEP_RAIL_ROLES) or {}
@@ -355,7 +358,7 @@ def _sweep_distances(feature, component, mode, guide_extent):
             first_role = _read(lambda: first.role)
             second = against if first_role == "AlongDistance" or (
                 first_role != "AgainstDistance" and "AlongDistance" in parameters) else None
-    return {"distance_one": _sweep_fraction(first), "distance_two": _sweep_fraction(second)}
+    return {"distance_one": _path_fraction(first), "distance_two": _path_fraction(second)}
 
 
 def _ordered_path_summary(path):
@@ -1035,6 +1038,56 @@ def _inspect_rib_or_web(result, feature, design, document_id, timeline_item):
     _fill_feature_geometry(result, feature, design, document_id, "profile_curves", curves, read_curve)
 
 
+def _inspect_offset_faces(result, feature, design, document_id, timeline_item):
+    parametric = result["parametric"] is True
+    before_feature = parametric and _at_feature_start(design, timeline_item)
+    result.update(distance=_parameter(_read(lambda: feature.distance), "mm") if parametric else None,
+                  inputs_at_feature_start=before_feature)
+    inputs = _read(lambda: feature.inputFaces) if before_feature else None
+    _fill_feature_geometry(result, feature, design, document_id, "inputs", inputs,
+                           lambda face: _entity_summary(design, document_id, face, ("BRepFace",)))
+
+
+def _inspect_scale(result, feature, design, document_id, timeline_item):
+    parametric = result["parametric"] is True
+    before_feature = parametric and _at_feature_start(design, timeline_item)
+    uniform = _bool(_read(lambda: feature.isUniform)) if parametric else None
+    pivot = _read(lambda: feature.point) if before_feature else None
+    result.update(is_uniform=uniform, scale_factor=None, x_scale=None, y_scale=None, z_scale=None,
+                  inputs_at_feature_start=before_feature,
+                  pivot=_entity_summary(design, document_id, pivot, ("ConstructionPoint", "BRepVertex", "SketchPoint")))
+    if uniform is True:
+        result["scale_factor"] = _parameter(_read(lambda: feature.scaleFactor), "ratio")
+    elif uniform is False:
+        result.update(x_scale=_parameter(_read(lambda: feature.xScale), "ratio"),
+                      y_scale=_parameter(_read(lambda: feature.yScale), "ratio"),
+                      z_scale=_parameter(_read(lambda: feature.zScale), "ratio"))
+    inputs = _read(lambda: feature.inputEntities) if before_feature else None
+    _fill_feature_geometry(result, feature, design, document_id, "inputs", inputs,
+                           lambda entity: _entity_summary(design, document_id, entity, ("BRepBody", "Sketch", "TSplineBody")))
+
+
+def _inspect_pipe(result, feature, design, document_id, timeline_item):
+    from adsk.fusion import PipeSectionTypes as Section
+
+    before_feature = _at_feature_start(design, timeline_item)
+    path = _read(lambda: feature.path) if before_feature else None
+    path_summary = _ordered_path_summary(path)
+    hollow = _bool(_read(lambda: feature.isHollow))
+    sections = {Section.CircularPipeSectionType: "circular", Section.SquarePipeSectionType: "square",
+                Section.TriangularPipeSectionType: "triangular"}
+    result.update(operation=_feature_operation(feature), section_type=sections.get(_read(lambda: feature.sectionType)),
+                  section_size=_parameter(_read(lambda: feature.sectionSize), "mm"), is_hollow=hollow,
+                  wall_thickness=_parameter(_read(lambda: feature.sectionThickness), "mm") if hollow is True else None,
+                  distance_one=_path_fraction(_read(lambda: feature.distanceOne)),
+                  distance_two=_path_fraction(_read(lambda: feature.distanceTwo))
+                  if path_summary is None or path_summary["closed"] is not False else None,
+                  inputs_at_feature_start=before_feature, path=path_summary)
+    if path_summary is not None:
+        _fill_indexed_entities(path, path_summary, ResultBudget(result),
+                               lambda segment: _ordered_path_segment(segment, design, document_id))
+
+
 def _inspect_hole(result, feature, design, document_id):
     from adsk.fusion import HoleTapTypes as Tap, HoleTypes as Type
 
@@ -1081,6 +1134,9 @@ def inspect_feature(doc, document_id, token):
     native = _read(lambda: feature.nativeObject)
     if native is not None:
         feature = native
+    parametric = _bool(_read(lambda: feature.isParametric))
+    if feature_type == PIPE_TYPE and parametric is not True:
+        raise InspectionError("expected_supported_feature")
     component = _read(lambda: feature.parentComponent)
     if _read(lambda: component.parentDesign) != design:
         raise InspectionError("expected_feature_owned_by_target_design")
@@ -1089,7 +1145,6 @@ def inspect_feature(doc, document_id, token):
                      Health.ErrorFeatureHealthState: "error", Health.SuppressedFeatureHealthState: "suppressed",
                      Health.RolledBackFeatureHealthState: "rolled_back"}
     health = health_states.get(_read(lambda: feature.healthState), "unknown")
-    parametric = _bool(_read(lambda: feature.isParametric))
     timeline_item = _read(lambda: feature.timelineObject) if parametric is True else None
     if _read(lambda: timeline_item.isSuppressed) is True:
         health = "suppressed"
@@ -1127,6 +1182,12 @@ def inspect_feature(doc, document_id, token):
         _inspect_draft(result, feature, design, document_id, timeline_item)
     elif feature_type in (RIB_TYPE, WEB_TYPE):
         _inspect_rib_or_web(result, feature, design, document_id, timeline_item)
+    elif feature_type == OFFSET_FACES_TYPE:
+        _inspect_offset_faces(result, feature, design, document_id, timeline_item)
+    elif feature_type == SCALE_TYPE:
+        _inspect_scale(result, feature, design, document_id, timeline_item)
+    elif feature_type == PIPE_TYPE:
+        _inspect_pipe(result, feature, design, document_id, timeline_item)
     elif feature_type in PATTERN_TYPES:
         _inspect_pattern(result, feature, design, document_id, timeline_item,
                          rectangular=feature_type == RECTANGULAR_PATTERN_TYPE)
