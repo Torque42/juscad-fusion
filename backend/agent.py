@@ -43,6 +43,8 @@ from .tool_results import fits_result_budget, model_json, valid_preview_id
 
 log = logging.getLogger("uvicorn.error.juscad")
 CATALOGUE = ("search_designs", "list_folder")
+# Answered by the backend itself; never dispatched to the Fusion adapter.
+LOCAL_TOOLS = ("get_fusion_expression_reference", "read_chat_turn")
 EDIT_NOT_STARTED = {
     "open_saved_design": "Opening the saved design did not start:",
     "insert_linked_component": "Component insertion did not start:",
@@ -795,7 +797,7 @@ async def execute(store, session, run, name, args, target_name=None, assistant_t
     if call is None:
         raise RunError("run_canceled")
     event("tool.created", run_id=run, tool_call_id=call, tool=name)
-    if name in ("get_fusion_expression_reference", "read_chat_turn"):
+    if name in LOCAL_TOOLS:
         if not await store.dispatch(run, call):
             raise RunError("run_canceled")
         result = ({"reference": EXPRESSION_REFERENCE} if name == "get_fusion_expression_reference"
