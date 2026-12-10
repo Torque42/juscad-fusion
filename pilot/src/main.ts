@@ -1,5 +1,5 @@
 import "./style.css";
-import {active, renderTurn, type Turn} from "./chat";
+import {active, renderTurn, unchangedFinishedTurn, type Turn} from "./chat";
 
 type Adapter = {adapter_session_id: string; label: string; active_run_id?: string};
 type Recent = {conversation_id: string; title: string; last_run_id: string};
@@ -103,12 +103,26 @@ function controls() {
     !adapter ? "Choose a Fusion instance above to send a message." : sending ? "Sending…" : "";
 }
 
+function updateTurns(update: () => void) {
+  const focused = document.activeElement;
+  const details = focused?.matches(".tool-activity summary") && turns.contains(focused)
+    ? focused.parentElement : null;
+  const runId = details?.closest<HTMLElement>("article")?.dataset.run;
+  const callId = details?.dataset.call;
+  update();
+  if (!runId || focused?.isConnected) return;
+  const article = turns.querySelector(`article[data-run="${CSS.escape(runId)}"]`);
+  const summary = callId === undefined ? "details.tool-activity > summary" :
+    `details.tool-call[data-call="${CSS.escape(callId)}"] > summary`;
+  article?.querySelector<HTMLElement>(summary)?.focus({preventScroll:true});
+}
+
 function applyTurn(turn: Turn, forceScroll = false) {
   const atBottom = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 90;
   const previous = turns.lastElementChild as HTMLElement | null;
   const replacing = previous && previous.dataset.run === turn.run_id;
   const next = renderTurn(turn, replacing ? previous : undefined);
-  if (replacing) previous.replaceWith(next);
+  if (replacing) updateTurns(() => previous.replaceWith(next));
   else turns.append(next);
   latest = turn;
   el("empty").hidden = true;
@@ -200,8 +214,16 @@ async function loadChat(id: string) {
     if (version !== routeVersion || sending || latest !== old) return;
     const atBottom = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 90;
     const last = history.at(-1)!;
-    const openDetails = new Map(Array.from(turns.children, child => [(child as HTMLElement).dataset.run, child as HTMLElement]));
-    turns.replaceChildren(...history.map(t => renderTurn(t, openDetails.get(t.run_id))));
+    const existing = Array.from(turns.children) as HTMLElement[];
+    const previousTurns = new Map(existing.map(article => [article.dataset.run, article]));
+    // Keep finished turns mounted during background refreshes so their controls retain focus and feedback.
+    const changed = history.findIndex((turn, index) => !unchangedFinishedTurn(existing[index], turn));
+    const keep = changed === -1 ? history.length : changed;
+    const replacements = history.slice(keep).map(turn => renderTurn(turn, previousTurns.get(turn.run_id)));
+    updateTurns(() => {
+      for (const article of existing.slice(keep)) article.remove();
+      turns.append(...replacements);
+    });
     latest = last;
     if (!loaded || active(last) || !select.value) restoreAdapter(last.adapter_session_id);
     loaded = true;

@@ -8,14 +8,21 @@ type EditWarning = {
 type Activation = {attempt: number; document_name: string; reason: string; resuming: boolean};
 type ToolCall = {tool_call_id: string; name: string; status: string; arguments: {name?: string; apply?: boolean};
   result: unknown; error: string | null; warning?: EditWarning | null; decision?: string | null;
-  activation?: Activation | null};
+  activation?: Activation | null; updated_at?: string};
 export type Turn = {
   run_id: string; conversation_id: string; adapter_session_id: string; prompt: string;
-  status: string; answer: string | null; error: string | null;
+  status: string; answer: string | null; error: string | null; updated_at?: string;
   tool_calls: ToolCall[];
 };
 export function active(turn?: Turn) {
   return !!turn && ["running", "waiting_for_fusion", "canceling"].includes(turn.status);
+}
+function turnRevision(turn: Turn) {
+  return JSON.stringify([turn.status, turn.updated_at,
+    turn.tool_calls.map(call => [call.tool_call_id, call.status, call.updated_at])]);
+}
+export function unchangedFinishedTurn(article: HTMLElement | undefined, turn: Turn) {
+  return !active(turn) && article?.dataset.run === turn.run_id && article.dataset.revision === turnRevision(turn);
 }
 const markdown = new MarkdownIt({html: false}).disable("image");
 const phases: Record<string, string> = {
@@ -23,6 +30,12 @@ const phases: Record<string, string> = {
   canceling: "Stopping after the current tool call…", canceled: "Stopped",
   failed: "Request failed", interrupted: "Interrupted by a backend restart",
 };
+const toolStatuses: Record<string, string> = {
+  pending: "Queued", dispatched: "Dispatched", received: "Received by adapter",
+  unknown: "Outcome unknown", completed: "Completed", failed: "Failed",
+};
+const inFlightToolStatuses = ["dispatched", "received", "unknown"];
+
 function node(tag: string, cls: string, text: string) {
   const el = document.createElement(tag);
   el.className = cls;
@@ -85,9 +98,73 @@ function activationCard(turn: Turn, call: ToolCall, activation: Activation) {
   return card;
 }
 
+function copyResponse(markdownSource: string) {
+  const actions = node("div", "response-actions", "");
+  const copy = document.createElement("button");
+  copy.type = "button";
+  copy.textContent = "Copy response";
+  const status = node("span", "", "");
+  status.setAttribute("role", "status");
+  copy.addEventListener("click", async () => {
+    if (copy.getAttribute("aria-disabled") === "true") return;
+    copy.setAttribute("aria-disabled", "true");
+    status.textContent = "";
+    try {
+      await navigator.clipboard.writeText(markdownSource);
+      status.textContent = "Copied";
+    } catch {
+      status.textContent = "Couldn’t copy response.";
+    } finally {
+      copy.removeAttribute("aria-disabled");
+    }
+  });
+  actions.append(copy, status);
+  return actions;
+}
+
+function toolActivity(turn: Turn, previous?: HTMLElement) {
+  const activity = document.createElement("details");
+  activity.className = "tool-activity";
+  const previousActivity = previous?.querySelector<HTMLDetailsElement>("details.tool-activity");
+  activity.open = previousActivity?.open ?? false;
+  const expandedCalls = new Set(Array.from(
+    previousActivity?.querySelectorAll<HTMLDetailsElement>(".tool-call[open]") ?? [],
+    row => row.dataset.call,
+  ));
+  const count = turn.tool_calls.length;
+  activity.append(node("summary", "", count === 1 ? "1 tool call" : count + " tool calls"));
+
+  for (const tool of turn.tool_calls) {
+    const row = document.createElement("details");
+    row.className = "tool-call";
+    row.dataset.call = tool.tool_call_id;
+    row.open = expandedCalls.has(tool.tool_call_id);
+    const name = tool.name.replaceAll("_", " ").trim();
+    let status = toolStatuses[tool.status] ?? tool.status;
+    if (active(turn) && inFlightToolStatuses.includes(tool.status)) {
+      if (tool.activation) status = tool.activation.resuming ? "Resuming" : "Waiting for design switch";
+      else if (tool.warning) status = tool.decision ? "Applying decision" : "Waiting for edit decision";
+    }
+    const summary = node("summary", "", "");
+    const labels = node("span", "tool-call-labels", "");
+    labels.append(node("span", "tool-call-name", name.charAt(0).toUpperCase() + name.slice(1)),
+                  node("span", "", status));
+    summary.append(labels);
+
+    const showResult = tool.result !== null &&
+      (!tool.error || ["select_entities", "update_component_link"].includes(tool.name));
+    const data = [tool.name + " · " + tool.status, tool.error,
+                  showResult ? JSON.stringify(tool.result, null, 2) : null].filter(Boolean).join("\n");
+    row.append(summary, node("pre", "", data));
+    activity.append(row);
+  }
+  return activity;
+}
+
 export function renderTurn(turn: Turn, previous?: HTMLElement): HTMLElement {
   const article = document.createElement("article");
   article.dataset.run = turn.run_id;
+  article.dataset.revision = turnRevision(turn);
   const label = node("div", "agent-label", "JusCAD");
   const mark = document.createElementNS("http://www.w3.org/2000/svg", "svg");
   const use = document.createElementNS(mark.namespaceURI, "use");
@@ -96,21 +173,10 @@ export function renderTurn(turn: Turn, previous?: HTMLElement): HTMLElement {
   mark.append(use);
   label.prepend(mark);
   article.append(node("div", "question", turn.prompt), label);
-  if (turn.tool_calls.length) {
-    const detail = document.createElement("details");
-    detail.open = previous?.querySelector("details")?.open ?? false;
-    detail.append(node("summary", "", turn.tool_calls.length === 1 ? "1 tool call" : turn.tool_calls.length + " tool calls"));
-    for (const tool of turn.tool_calls) {
-      const showResult = tool.result !== null &&
-        (!tool.error || ["select_entities", "update_component_link"].includes(tool.name));
-      const data = [tool.error, showResult ? JSON.stringify(tool.result, null, 2) : null].filter(Boolean).join("\n");
-      detail.append(node("pre", "", tool.name + " · " + tool.status + (data ? "\n" + data : "")));
-    }
-    article.append(detail);
-  }
-  const pending = turn.tool_calls.find(c => c.warning && ["dispatched", "received", "unknown"].includes(c.status));
+  if (turn.tool_calls.length) article.append(toolActivity(turn, previous));
+  const pending = turn.tool_calls.find(c => c.warning && inFlightToolStatuses.includes(c.status));
   if (pending?.warning && active(turn)) article.append(warningCard(turn, pending, pending.warning));
-  const switching = active(turn) && turn.tool_calls.find(c => c.activation && ["dispatched", "received", "unknown"].includes(c.status));
+  const switching = active(turn) && turn.tool_calls.find(c => c.activation && inFlightToolStatuses.includes(c.status));
   if (switching && switching.activation) article.append(activationCard(turn, switching, switching.activation));
   if (turn.answer) {
     const answer = node("div", "response", "");
@@ -120,7 +186,7 @@ export function renderTurn(turn: Turn, previous?: HTMLElement): HTMLElement {
       link.target = "_blank";
       link.rel = "noopener noreferrer";
     }
-    article.append(answer);
+    article.append(answer, copyResponse(turn.answer));
   }
   if (turn.status !== "completed" && !((pending || switching) && turn.status === "running")) {
     const lastCall = turn.tool_calls.at(-1);

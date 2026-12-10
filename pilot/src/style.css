@@ -54,9 +54,16 @@ article{padding:9px 0 25px}
 code,pre{font: .9em/1.5 AdwaitaMono,monospace}
 .response pre,details pre{background:var(--canvas);padding:12px;border-radius:4px}
 .response blockquote{margin:10px 0;border-left:3px solid var(--accent);padding-left:12px}
+.response-actions{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:10px;font-size:13px;color:var(--muted)}
+.response-actions button{background:transparent;border:1px solid var(--border);border-radius:4px;padding:4px 8px}
+.response-actions button:not([aria-disabled=true]):hover{background:var(--grid);color:var(--ink)}
+.response-actions button[aria-disabled=true]{cursor:default}
 details,.phase,#connection,#error{font-size:13px;color:var(--muted)}
 details{margin:8px 0}
 details summary{cursor:pointer;width:fit-content}
+.tool-call{margin:6px 0 6px 12px}
+.tool-call-labels{display:inline-flex;flex-wrap:wrap;column-gap:10px}
+.tool-call-name{color:var(--ink);font-weight:550;overflow-wrap:anywhere}
 footer{padding-top:8px;padding-bottom:max(20px,env(safe-area-inset-bottom))}
 #connection:not(:empty),#error:not(:empty){margin-bottom:8px}
 #error{color:var(--ink)}
