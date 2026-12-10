@@ -627,6 +627,42 @@ class RunTests(BackendServerCase):
         detail = record["tool_calls"][1]["result"]
         self.assertNotIn("ref", detail["generated_faces"]["items"][0])
 
+    async def test_web_timeline_ref_routes_and_redacts_original_and_associated_geometry(self):
+        ws, _, adapter = await self.connect_design()
+        _, turn = await self.submit(adapter, "inspect the Channel Web")
+        run = turn["run_id"]
+        command = json.loads(await asyncio.wait_for(ws.recv(), 4))
+        kind = "adsk::fusion::WebFeature"
+        ref = {"document_id": "a", "entity_token": "web"}
+        self.assertEqual((command["tool"], command["target_document_id"]), ("list_timeline", "a"))
+        self.assertIn(kind, command["feature_ref_types"])
+        await self.send(ws, "tool_result", run_id=run, tool_call_id=command["tool_call_id"], result={
+            "document_name": "Housing_A", "filter": "all", "timeline_status": "available", "total": 1,
+            "warnings": 0, "errors": 0, "unknown_health": 0, "unreadable_groups": 0, "next_offset": None,
+            "entries": [dict(index=0, group_index=None, name="Channel Web", type=kind, health="rolled_back",
+                             message=None, ref=ref)],
+        })
+        command = json.loads(await asyncio.wait_for(ws.recv(), 4))
+        self.assertEqual((command["tool"], command["target_document_id"], command["arguments"]),
+                         ("inspect_feature", "a", {"entity_token": "web"}))
+        sketch = dict(type="Sketch", name="Web layout", ref=ref | {"entity_token": "sketch"})
+        curve = dict(index=0, type="SketchLine", name=None, ref=ref | {"entity_token": "curve"}, sketch=sketch)
+        body = dict(index=0, type="BRepBody", name="Channel", ref=ref | {"entity_token": "body"})
+        await self.send(ws, "tool_result", run_id=run, tool_call_id=command["tool_call_id"], result=dict(
+            document_id="a", document_name="Housing_A", type="WebFeature", name="Channel Web",
+            component_name="Housing", parametric=True, health="rolled_back", message=None,
+            is_direction_flipped=False, is_symmetric=True, extend_curves=False, extent_type="to_next",
+            thickness=dict(unit="mm", name="d4", expression="wall", value=4), depth=None,
+            inputs_at_feature_start=True, profile_curves=dict(total=1, items=[curve]),
+            associated_bodies=dict(total=1, items=[body]), associated_faces=dict(total=0, items=[]),
+        ))
+        record = await self.state(run, "completed")
+        self.assertEqual(record["answer"], "Channel Web is To Next with Extend Curves off.")
+        detail = record["tool_calls"][1]["result"]
+        self.assertNotIn("ref", detail["profile_curves"]["items"][0])
+        self.assertNotIn("ref", detail["profile_curves"]["items"][0]["sketch"])
+        self.assertNotIn("ref", detail["associated_bodies"]["items"][0])
+
     async def test_rib_timeline_ref_routes_and_redacts_original_and_associated_geometry(self):
         ws, _, adapter = await self.connect_design()
         _, turn = await self.submit(adapter, "inspect the Brace Rib")

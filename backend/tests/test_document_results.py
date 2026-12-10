@@ -8,6 +8,31 @@ from backend.inspection import returned_refs
 
 
 class DocumentResultTests(unittest.TestCase):
+    def test_web_validates_extend_curves_and_document_scoped_refs(self):
+        ref = dict(document_id="a", entity_token="curve")
+        sketch = dict(type="Sketch", name="Web layout", ref=ref | {"entity_token": "sketch"})
+        curve = dict(index=0, type="SketchLine", name=None, ref=ref, sketch=sketch)
+        body = dict(index=0, type="BRepBody", name="Channel", ref=ref | {"entity_token": "body"})
+        face = dict(index=0, type="BRepFace", name=None, ref=ref | {"entity_token": "face"})
+        result = dict(type="WebFeature", document_id="a", document_name="Design", name="Web", component_name="Root",
+                      parametric=True, health="rolled_back", message=None, is_symmetric=True, is_direction_flipped=False,
+                      extend_curves=False, extent_type="to_next", depth=None,
+                      thickness=dict(unit="mm", name="d4", expression="wall", value=4),
+                      inputs_at_feature_start=True, profile_curves=dict(total=1, items=[curve]),
+                      associated_bodies=dict(total=1, items=[body]), associated_faces=dict(total=1, items=[face]))
+        self.assertTrue(valid_result("inspect_feature", result, "a"))
+        self.assertEqual(list(returned_refs("inspect_feature", result)), [ref, sketch["ref"], body["ref"], face["ref"]])
+        self.assertFalse(valid_result("inspect_feature", result | {"type": "RibFeature"}, "a"))
+        self.assertFalse(valid_result("inspect_feature", result | {"extend_curves": "true"}, "a"))
+        self.assertFalse(valid_result("inspect_feature", result | {"inputs_at_feature_start": False}, "a"))
+        foreign = sketch | {"ref": ref | {"document_id": "b"}}
+        self.assertFalse(valid_result("inspect_feature", result | {
+            "profile_curves": dict(total=1, items=[curve | {"sketch": foreign}])}, "a"))
+        direct = dict(parametric=False, thickness=None, is_symmetric=None, is_direction_flipped=None, extent_type=None,
+                      depth=None, inputs_at_feature_start=False, profile_curves=dict(total=None, items=[]))
+        self.assertFalse(valid_result("inspect_feature", result | direct, "a"))
+        self.assertTrue(valid_result("inspect_feature", result | direct | {"extend_curves": None}, "a"))
+
     def test_rib_validates_depth_and_original_curve_and_sketch_refs(self):
         ref = dict(document_id="a", entity_token="curve")
         sketch = dict(type="Sketch", name="Brace profile", ref=ref | {"entity_token": "sketch"})

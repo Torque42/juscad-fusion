@@ -917,8 +917,7 @@ class Draft(FeatureInspection):
         return self
 
 
-class Rib(FeatureInspection):
-    type: Literal["RibFeature"]
+class RibOrWebInspection(FeatureInspection):
     thickness: LengthParameter | None
     is_symmetric: bool | None
     is_direction_flipped: bool | None
@@ -933,13 +932,28 @@ class Rib(FeatureInspection):
     def check_definition(self):
         if self.parametric is not True and (self.inputs_at_feature_start or any(value is not None for value in (
                 self.thickness, self.is_symmetric, self.is_direction_flipped, self.extent_type, self.depth))):
-            raise ValueError("Rib settings require recorded parametric history")
+            raise ValueError("Rib and Web settings require recorded parametric history")
         if not self.inputs_at_feature_start and self.profile_curves.total is not None:
-            raise ValueError("Original Rib curves require the feature start")
+            raise ValueError("Original Rib and Web curves require the feature start")
         if any(curve.type not in SKETCH_CURVE_TYPES for curve in self.profile_curves.items):
-            raise ValueError("Rib inputs require sketch curves")
+            raise ValueError("Rib and Web inputs require sketch curves")
         if self.depth is not None and self.extent_type != "distance":
-            raise ValueError("Rib depth applies only to a fixed-distance extent")
+            raise ValueError("Depth applies only to a fixed-distance Rib or Web extent")
+        return self
+
+
+class Rib(RibOrWebInspection):
+    type: Literal["RibFeature"]
+
+
+class Web(RibOrWebInspection):
+    type: Literal["WebFeature"]
+    extend_curves: bool | None
+
+    @model_validator(mode="after")
+    def check_extension(self):
+        if self.parametric is not True and self.extend_curves is not None:
+            raise ValueError("Extend Curves requires recorded parametric history")
         return self
 
 
@@ -947,7 +961,8 @@ FEATURE_MODELS = {"ExtrudeFeature": Extrusion, "FilletFeature": Fillet, "HoleFea
                   "ChamferFeature": Chamfer, "ShellFeature": Shell, "RectangularPatternFeature": RectangularPattern,
                   "CircularPatternFeature": CircularPattern, "RevolveFeature": Revolve, "MirrorFeature": Mirror,
                   "SweepFeature": Sweep, "LoftFeature": Loft, "CombineFeature": Combine, "SplitBodyFeature": SplitBody,
-                  "ThreadFeature": Thread, "ThickenFeature": Thicken, "DraftFeature": Draft, "RibFeature": Rib}
+                  "ThreadFeature": Thread, "ThickenFeature": Thicken, "DraftFeature": Draft, "RibFeature": Rib,
+                  "WebFeature": Web}
 TIMELINE_FEATURE_TYPES = frozenset(f"adsk::fusion::{kind}" for kind in FEATURE_MODELS)
 
 
@@ -1018,7 +1033,7 @@ def feature_entities(result):
         for key in (input_key, "associated_bodies", "associated_faces"):
             yield from result[key]["items"]
         return
-    if result["type"] == "RibFeature":
+    if result["type"] in ("RibFeature", "WebFeature"):
         yield from _path_entities(result["profile_curves"])
         yield from result["associated_bodies"]["items"]
         yield from result["associated_faces"]["items"]

@@ -74,6 +74,48 @@ class FeatureTests(unittest.TestCase):
         return self.register("HoleFeature", "hole", **(dict(name="Drill", parentComponent=self.component,
             isParametric=True, healthState=0, holeType=0, holeTapType=0) | updates))
 
+    def test_web_reads_curve_extension_and_preserves_native_profile_order(self):
+        sketch = self.register("Sketch", "layout", name="Web layout")
+        curves = tuple(self.register(kind, token, is_sketch_curve=True, parentSketch=sketch)
+                       for kind, token in (("SketchLine", "first"), ("SketchArc", "second"), ("SketchLine", "third")))
+        body = self.register("BRepBody", "body", name="Channel")
+        face = self.register("BRepFace", "face")
+        timeline = self.doc.design.timeline = Object(markerPosition=8)
+        feature = self.register("WebFeature", "web", parentComponent=self.component, isParametric=True,
+            healthState=0, timelineObject=Object(index=4), thickness=Object(value=0.4, expression="wall", name="d4"),
+            isSymmetric=True, isFlipped=True, isExtended=False, extentType=1,
+            depth=Object(value=2.4, expression="depth", name="d5"), curves=curves, bodies=items(body), faces=items(face))
+        current = inspect_feature(self.doc, "a", "web")
+        self.assertEqual(current["thickness"], dict(value=4, expression="wall", name="d4", unit="mm"))
+        self.assertEqual(current["extent_type"], "distance")
+        self.assertEqual(current["depth"], dict(value=24, expression="depth", name="d5", unit="mm"))
+        self.assertIs(current["is_direction_flipped"], True)
+        self.assertIs(current["extend_curves"], False)
+        self.assertFalse(current["inputs_at_feature_start"])
+        self.assertIsNone(current["profile_curves"]["total"])
+        self.assertEqual(timeline.markerPosition, 8)
+
+        timeline.markerPosition = 4
+        feature.timelineObject.isRolledBack = True
+        feature.isExtended = True
+        feature.extentType = 0
+        original = inspect_feature(self.doc, "a", "web")
+        self.assertEqual(original["health"], "rolled_back")
+        self.assertTrue(original["inputs_at_feature_start"])
+        self.assertIs(original["extend_curves"], True)
+        self.assertEqual(original["extent_type"], "to_next")
+        self.assertIsNone(original["depth"])
+        self.assertEqual([row["ref"]["entity_token"] for row in original["profile_curves"]["items"]],
+                         ["first", "second", "third"])
+        self.assertTrue(all(row["sketch"]["ref"]["entity_token"] == "layout" for row in original["profile_curves"]["items"]))
+        self.assertEqual(timeline.markerPosition, 4)
+
+        feature.isParametric = False
+        direct = inspect_feature(self.doc, "a", "web")
+        self.assertIsNone(direct["extend_curves"])
+        self.assertIsNone(direct["profile_curves"]["total"])
+        self.assertEqual(direct["associated_faces"]["items"][0]["ref"]["entity_token"], "face")
+
     def test_rib_reads_extent_thickness_and_original_curves_only_at_feature_start(self):
         sketch = self.register("Sketch", "layout", name="Brace profile")
         line = self.register("SketchLine", "line", is_sketch_curve=True, parentSketch=sketch)

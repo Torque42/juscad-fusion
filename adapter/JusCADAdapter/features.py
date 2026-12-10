@@ -16,6 +16,7 @@ THREAD_TYPE = "adsk::fusion::ThreadFeature"
 THICKEN_TYPE = "adsk::fusion::ThickenFeature"
 DRAFT_TYPE = "adsk::fusion::DraftFeature"
 RIB_TYPE = "adsk::fusion::RibFeature"
+WEB_TYPE = "adsk::fusion::WebFeature"
 FILLET_TYPE = "adsk::fusion::FilletFeature"
 HOLE_TYPE = "adsk::fusion::HoleFeature"
 CHAMFER_TYPE = "adsk::fusion::ChamferFeature"
@@ -26,7 +27,7 @@ CIRCULAR_PATTERN_TYPE = "adsk::fusion::CircularPatternFeature"
 PATTERN_TYPES = (RECTANGULAR_PATTERN_TYPE, CIRCULAR_PATTERN_TYPE)
 SUPPORTED_FEATURE_TYPES = (EXTRUDE_TYPE, FILLET_TYPE, HOLE_TYPE, CHAMFER_TYPE, SHELL_TYPE, *PATTERN_TYPES,
                            REVOLVE_TYPE, MIRROR_TYPE, SWEEP_TYPE, LOFT_TYPE, COMBINE_TYPE, SPLIT_BODY_TYPE, THREAD_TYPE,
-                           THICKEN_TYPE, DRAFT_TYPE, RIB_TYPE)
+                           THICKEN_TYPE, DRAFT_TYPE, RIB_TYPE, WEB_TYPE)
 MAX_REF_BYTES = 3072
 MAX_TEXT = 256
 MAX_PARAMETER_TEXT = 160
@@ -1003,13 +1004,15 @@ def _inspect_draft(result, feature, design, document_id, timeline_item):
                            lambda face: _entity_summary(design, document_id, face, ("BRepFace",)))
 
 
-def _inspect_rib(result, feature, design, document_id, timeline_item):
+def _inspect_rib_or_web(result, feature, design, document_id, timeline_item):
     from adsk import fusion
 
     parametric = result["parametric"] is True
     before_feature = parametric and _at_feature_start(design, timeline_item)
     result.update(thickness=None, is_symmetric=None, is_direction_flipped=None, extent_type=None, depth=None,
                   inputs_at_feature_start=before_feature)
+    if result["type"] == "WebFeature":
+        result["extend_curves"] = _bool(_read(lambda: feature.isExtended)) if parametric else None
     if parametric:
         native_extents = _read(lambda: fusion.RibWebExtentTypes)
         extent_type = None
@@ -1122,8 +1125,8 @@ def inspect_feature(doc, document_id, token):
         _inspect_thicken(result, feature, design, document_id, timeline_item)
     elif feature_type == DRAFT_TYPE:
         _inspect_draft(result, feature, design, document_id, timeline_item)
-    elif feature_type == RIB_TYPE:
-        _inspect_rib(result, feature, design, document_id, timeline_item)
+    elif feature_type in (RIB_TYPE, WEB_TYPE):
+        _inspect_rib_or_web(result, feature, design, document_id, timeline_item)
     elif feature_type in PATTERN_TYPES:
         _inspect_pattern(result, feature, design, document_id, timeline_item,
                          rectangular=feature_type == RECTANGULAR_PATTERN_TYPE)
