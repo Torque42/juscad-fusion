@@ -46,7 +46,7 @@ from .parameters import list_parameters
 from .physical_properties import get_physical_properties
 from .save_design import save_design
 from .saved_design import OPEN_NOT_STARTED, is_standalone_design, open_saved_design, saved_design
-from .select_entities import select_entities
+from .select_entities import ActivationRequired, select_entities, selection_document
 from .selection import read_selection
 from .sketches import list_sketch_entities, list_sketches
 from .transport import Adapter
@@ -154,7 +154,12 @@ class Execute(adsk.core.CustomEventHandler):
             if is_edit_tool(tool, arguments):
                 value = owner.edit_tool(session[0], call, tool, target, arguments)
             elif tool == "select_entities":
-                doc = owner.target_document(target)
+                activate = arguments.get("activate_target")
+                if activate is None:
+                    doc = owner.target_document(target)
+                else:
+                    doc = selection_document(lambda: owner.target_document(target), owner.app.userInterface,
+                                             activate=activate)
                 value = select_entities(doc, target, owner.app.userInterface, arguments["tokens"],
                                         append=arguments.get("append", False))
             else:
@@ -167,12 +172,16 @@ class Execute(adsk.core.CustomEventHandler):
         except SuppressionUnverified as exc:
             owner.app.log(traceback.format_exc())
             result = {"error": str(exc), "code": "suppression_unverified"}
+        except ActivationRequired as exc:
+            result = {"error": "activation_required", "activation_reason": str(exc)}
         except InspectionError as exc:
             result = {"error": str(exc)}
         except DocumentClosed:
             result = {"error": "document_closed"}
         except DocumentUnavailable:
-            result = {"error": "document_unavailable"}
+            result = ({"error": "activation_required", "activation_reason": "document_unavailable"}
+                      if tool == "select_entities" and arguments.get("activate_target") is True
+                      else {"error": "document_unavailable"})
         except Exception as exc:
             owner.app.log(traceback.format_exc())
             trace_event("fusion.exception", tool_call_id=call, tool=tool, error_type=type(exc).__name__,

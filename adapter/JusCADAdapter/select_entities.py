@@ -1,8 +1,33 @@
 """Set the ordinary UI selection on Fusion's main thread."""
 
 from .diagnostics import event
-from .inspection import InspectionError, resolve_entity
+from .inspection import InspectionError, READ_ERRORS, resolve_entity
 from .selection import read_selection
+
+
+class ActivationRequired(Exception):
+    pass
+
+
+def selection_document(resolve, ui, *, activate):
+    doc = resolve()
+    if not activate:
+        if not doc.isActive:
+            raise ActivationRequired("target_inactive")
+        return doc
+    if ui.activeCommand != "SelectCommand":
+        raise ActivationRequired("fusion_command_active")
+    if not doc.isActive:
+        try:
+            doc.activate()
+        except READ_ERRORS:
+            # Resolve again to distinguish a closed target from a failed switch.
+            resolve()
+            raise ActivationRequired("activation_failed") from None
+        doc = resolve()
+        if not doc.isActive:
+            raise ActivationRequired("activation_failed")
+    return doc
 
 
 def entities(selections):

@@ -356,6 +356,42 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone((await self.read())["result"]["name"])
         self.assertTrue(self.dispatched.empty())
 
+    async def test_selection_activation_is_deduplicated_across_retries_and_reconnect(self):
+        tool, target, args = "select_entities", "a", {"tokens": ["face"], "append": True}
+        fields = {"tool": tool, "target_document_id": target, "arguments": args, "allow_activation": True}
+        self.assertEqual((await self.call("selection", **fields))["type"], "tool_received")
+        await self.dispatched_call(tool, target, args | {"activate_target": False})
+        self.adapter.finished("selection", {"error": "activation_required", "activation_reason": "target_inactive"})
+        pause = await self.read()
+        self.assertEqual(pause["activation_attempt"], 1)
+        self.assertEqual(await self.call("selection", **fields), pause)
+        self.assertTrue(self.dispatched.empty())
+
+        await self.socket.close()
+        await self.connect("reconnect")
+        self.assertEqual(await self.call("selection", "get_tool_status"), pause)
+        for invalid in (False, 0, 2):
+            response = await self.call("selection", "resume_tool", activation_attempt=invalid)
+            self.assertEqual(response["code"], "call_not_waiting_for_activation")
+        receipt = await self.call("selection", "resume_tool", activation_attempt=1)
+        self.assertEqual(receipt["type"], "tool_received")
+        await self.dispatched_call(tool, target, args | {"activate_target": True})
+        self.assertEqual(await self.call("selection", "resume_tool", activation_attempt=1), receipt)
+        self.assertTrue(self.dispatched.empty())
+
+        self.adapter.finished("selection", {"error": "activation_required", "activation_reason": "activation_failed"})
+        retry = await self.read()
+        self.assertEqual(retry["activation_attempt"], 2)
+        self.assertEqual(await self.call("selection", "resume_tool", activation_attempt=1), retry)
+        self.assertTrue(self.dispatched.empty())
+        self.assertEqual((await self.call("selection", "resume_tool", activation_attempt=2))["type"], "tool_received")
+        await self.dispatched_call(tool, target, args | {"activate_target": True})
+        self.adapter.finished("selection", {"error": "document_closed"})
+        closed = await self.read()
+        self.assertEqual(closed["error"], "document_closed")
+        self.assertEqual(await self.call("selection", "resume_tool", activation_attempt=2), closed)
+        self.assertTrue(self.dispatched.empty())
+
     async def test_list_queued_and_replayed_across_reconnect(self):
         tool = "list_open_documents"
         for fields in ({"arguments": {"extra": 1}}, {"target_document_id": "a"}):

@@ -23,7 +23,7 @@ class ReplacementTests(unittest.IsolatedAsyncioTestCase):
         session = SimpleNamespace(pending=None, snapshot={}, socket=AsyncMock())
         task = asyncio.create_task(execute(store, session, "run", "replace_component", self.args, "Assembly"))
         await asyncio.sleep(0)
-        await session.pending.events.put(reply)
+        await session.pending.events.put((self, reply))
         return store, task
 
     async def test_preflight_can_be_reported_to_model(self):

@@ -79,6 +79,7 @@ ALTER TABLE tool_calls ADD COLUMN IF NOT EXISTS model_call_id text;
 ALTER TABLE tool_calls ADD COLUMN IF NOT EXISTS dispatched_at timestamptz;
 ALTER TABLE tool_calls ADD COLUMN IF NOT EXISTS received_at timestamptz;
 ALTER TABLE tool_calls ADD COLUMN IF NOT EXISTS warning jsonb;
+ALTER TABLE tool_calls ADD COLUMN IF NOT EXISTS activation jsonb;
 ALTER TABLE tool_calls ADD COLUMN IF NOT EXISTS decision text;
 ALTER TABLE tool_calls ADD COLUMN IF NOT EXISTS assistant_text text;
 ALTER TABLE tool_calls ADD COLUMN IF NOT EXISTS document_name text;
@@ -231,7 +232,8 @@ class RunStore:
                 return status
             dispatched = await conn.fetchval("""
                 SELECT EXISTS (SELECT FROM tool_calls WHERE run_id=$1
-                               AND status IN ('dispatched','received','unknown'))
+                               AND status IN ('dispatched','received','unknown')
+                               AND (activation IS NULL OR activation->>'dispatched' = 'true'))
             """, run)
             await conn.execute("""
                 UPDATE runs SET cancel_requested=true, updated_at=now(),
@@ -239,8 +241,11 @@ class RunStore:
                 WHERE run_id=$1
             """, run, dispatched)
             await conn.execute("""
-                UPDATE tool_calls SET status='failed', error='canceled_before_dispatch', updated_at=now()
-                WHERE run_id=$1 AND status='pending'
+                UPDATE tool_calls SET status='failed',
+                    error=CASE WHEN status='pending' THEN 'canceled_before_dispatch' ELSE 'canceled_before_resume' END,
+                    updated_at=now()
+                WHERE run_id=$1 AND (status='pending' OR
+                      (status IN ('dispatched','received','unknown') AND activation->>'dispatched'='false'))
             """, run)
             await conn.execute("""
                 UPDATE tool_calls SET decision='cancel' WHERE run_id=$1 AND warning IS NOT NULL
@@ -281,6 +286,75 @@ class RunStore:
 
     async def warning_decision(self, call):
         return await self.pool.fetchval("SELECT decision FROM tool_calls WHERE tool_call_id=$1", call)
+
+    async def record_activation(self, run, call, attempt, reason, document_name):
+        activation = {"attempt": attempt, "reason": reason, "document_name": document_name,
+                      "resuming": False, "dispatched": False}
+        recorded = await self.pool.fetchval("""
+            UPDATE tool_calls SET status='received', updated_at=now(),
+                activation=CASE WHEN (activation->>'attempt')::integer=$4 THEN activation ELSE $3 END,
+                events=CASE WHEN (activation->>'attempt')::integer=$4 THEN events
+                            ELSE events || jsonb_build_array(jsonb_build_object('activation',$3::jsonb)) END
+            WHERE run_id=$1 AND tool_call_id=$2 AND status IN ('dispatched','received','unknown')
+                AND (activation IS NULL OR (activation->>'attempt')::integer <= $4)
+            RETURNING true
+        """, run, call, activation, attempt)
+        if recorded:
+            self.notify(run)
+        return bool(recorded)
+
+    async def choose_activation(self, run, call, attempt):
+        async with self.pool.acquire() as conn, conn.transaction():
+            row = await conn.fetchrow("SELECT status,cancel_requested FROM runs WHERE run_id=$1 FOR UPDATE", run)
+            if not row:
+                return None
+            pending = await conn.fetchrow("""
+                SELECT status,activation FROM tool_calls WHERE run_id=$1 AND tool_call_id=$2 FOR UPDATE
+            """, run, call)
+            if not pending or not (activation := pending["activation"]):
+                return None
+            if row["status"] not in ("running", "waiting_for_fusion"):
+                return row["status"]
+            if row["cancel_requested"]:
+                return "canceling"
+            if pending["status"] not in ("dispatched", "received", "unknown"):
+                return pending["status"]
+            if activation["resuming"]:
+                return "resuming"
+            if activation["attempt"] != attempt:
+                return "waiting"
+            await conn.execute("""
+                UPDATE tool_calls SET activation=jsonb_set(activation, '{resuming}', 'true'), updated_at=now(),
+                    events=events || jsonb_build_array(jsonb_build_object('resume_activation',$2::integer))
+                WHERE tool_call_id=$1
+            """, call, attempt)
+        self.notify(run)
+        return "resuming"
+
+    async def activation_action(self, run, call, attempt):
+        # A paused adapter has confirmed this call has no work in progress.
+        async with self.pool.acquire() as conn, conn.transaction():
+            row = await conn.fetchrow("SELECT status,cancel_requested FROM runs WHERE run_id=$1 FOR UPDATE", run)
+            if row["status"] not in ("running", "waiting_for_fusion"):
+                return "canceled"
+            activation = await conn.fetchval("SELECT activation FROM tool_calls WHERE tool_call_id=$1", call)
+            if not activation or activation["attempt"] != attempt:
+                return None
+            if not row["cancel_requested"]:
+                if not activation["resuming"]:
+                    return None
+                await conn.execute("""
+                    UPDATE tool_calls SET activation=jsonb_set(activation, '{dispatched}', 'true'), updated_at=now()
+                    WHERE tool_call_id=$1 AND activation->>'dispatched'='false'
+                """, call)
+                return "resume"
+            await conn.execute("""
+                UPDATE tool_calls SET status='failed', error='canceled_before_resume', updated_at=now()
+                WHERE tool_call_id=$1
+            """, call)
+            await conn.execute("UPDATE runs SET status='canceled', updated_at=now() WHERE run_id=$1", run)
+        self.notify(run)
+        return "canceled"
 
     async def dispatch(self, run, call):
         # The same row lock orders Cancel against permission to send the CAD command.
@@ -485,7 +559,7 @@ class RunStore:
             """, key)
             turns = {row["run_id"]: {**row, "tool_calls": []} for row in rows}
             calls = await conn.fetch("""
-                SELECT run_id,tool_call_id,name,arguments,status,result,error,warning,decision,created_at,updated_at
+                SELECT run_id,tool_call_id,name,arguments,status,result,error,warning,decision,activation,created_at,updated_at
                 FROM tool_calls WHERE run_id=ANY($1::text[]) ORDER BY created_at,tool_call_id
             """, list(turns))
             for call in calls:

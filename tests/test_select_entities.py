@@ -2,7 +2,7 @@ import unittest
 from types import SimpleNamespace as Obj
 
 from adapter.JusCADAdapter.inspection import InspectionError
-from adapter.JusCADAdapter.select_entities import select_entities
+from adapter.JusCADAdapter.select_entities import ActivationRequired, select_entities, selection_document
 
 
 class Picks:
@@ -50,6 +50,26 @@ class SelectionEditTests(unittest.TestCase):
 
     def select(self, *tokens, append=False):
         return select_entities(self.doc, "assy", self.ui, tokens, append=append)
+
+    def test_selection_document_waits_for_confirmation_and_verifies_activation(self):
+        self.doc.isActive = False
+        calls = []
+        self.doc.activate = lambda: calls.append("activate")
+        resolve = lambda: self.doc
+        with self.assertRaisesRegex(ActivationRequired, "target_inactive"):
+            selection_document(resolve, self.ui, activate=False)
+        self.assertEqual(calls, [])
+        self.ui.activeCommand = "Extrude"
+        with self.assertRaisesRegex(ActivationRequired, "fusion_command_active"):
+            selection_document(resolve, self.ui, activate=True)
+        self.assertEqual(calls, [])
+        self.ui.activeCommand = "SelectCommand"
+        with self.assertRaisesRegex(ActivationRequired, "activation_failed"):
+            selection_document(resolve, self.ui, activate=True)
+        self.assertEqual(calls, ["activate"])
+        self.doc.activate = lambda: setattr(self.doc, "isActive", True)
+        self.assertIs(selection_document(resolve, self.ui, activate=True), self.doc)
+        self.assertIs(selection_document(resolve, self.ui, activate=False), self.doc)
 
     def test_append_preserves_existing_order_and_skips_existing_entities(self):
         self.select(append=True)

@@ -82,6 +82,8 @@ class CallRecord:
     feature_ref_types: tuple = ()
     decision: str | None = None
     pending_warning: dict | None = None
+    allow_activation: bool = False
+    activation_attempt: int = 0
 
 
 class ProtocolError(ValueError):
@@ -257,6 +259,7 @@ class Adapter:
         target = msg.get("target_document_id")
         tool = msg.get("tool")
         arguments = msg.get("arguments")
+        allow_activation = tool == "select_entities" and msg.get("allow_activation") is True
         include_refs = tool == "list_sketches" and msg.get("include_sketch_refs") is True
         feature_ref_types = ()
         if tool == "list_timeline":
@@ -296,8 +299,17 @@ class Adapter:
                 self.waiting.append(call)
                 self._dispatch_next()
         elif kind == "resume_tool":
-            # These session queries never request document activation.
-            reject("call_not_waiting_for_activation")
+            attempt = msg.get("activation_attempt")
+            if (record is None or type(attempt) is not int
+                    or not 0 < attempt <= record.activation_attempt):
+                reject("call_not_waiting_for_activation")
+            elif attempt != record.activation_attempt or record.reply.get("error") != "activation_required":
+                self._publish(record.reply)
+            else:
+                record.reply = {"type": "tool_received", **ids}
+                self._publish(record.reply)
+                self.waiting.append(call)
+                self._dispatch_next()
         elif kind != "execute_tool":
             reject("unknown_request")
         elif msg.get("tool") not in TOOLS:
@@ -376,14 +388,15 @@ class Adapter:
         elif tool not in TARGETED_TOOLS and tool not in (*CATALOGUE, *DESIGN_READS) and target is not None:
             reject("invalid_arguments")
         elif record is not None and (record.tool != msg["tool"] or record.target != target or record.arguments != arguments
-                                     or record.include_refs != include_refs or record.feature_ref_types != feature_ref_types):
+                                     or record.include_refs != include_refs or record.feature_ref_types != feature_ref_types
+                                     or record.allow_activation != allow_activation):
             reject("call_id_conflict")
         elif record is not None:
             self._publish(record.reply)
         else:
             receipt = {"type": "tool_received", **ids}
             self.calls[call] = CallRecord(tool, target, arguments, receipt, include_refs=include_refs,
-                                          feature_ref_types=feature_ref_types)
+                                          feature_ref_types=feature_ref_types, allow_activation=allow_activation)
             self._publish(receipt)
             self.waiting.append(call)
             self._dispatch_next()
@@ -403,6 +416,8 @@ class Adapter:
                         arguments = {**arguments, "include_refs": True}
                     if record.feature_ref_types:
                         arguments = {**arguments, "feature_ref_types": record.feature_ref_types}
+                    if record.allow_activation:
+                        arguments = {**arguments, "activate_target": record.activation_attempt > 0}
                     self.wake_fusion(call, record.tool, record.target, arguments)
             except Exception:
                 LOG.exception("Could not signal Fusion")
@@ -410,6 +425,9 @@ class Adapter:
                     # Dispatch never reached Fusion. Keep the proposed edit resolvable.
                     warning = {**record.pending_warning, "reason": "fusion_event_unavailable"}
                     self._record_result(call, {"result": warning})
+                elif record.activation_attempt:
+                    self._record_result(call, {"error": "activation_required",
+                                               "activation_reason": "fusion_event_unavailable"})
                 else:
                     self._record_result(call, {"error": "fusion_event_unavailable"})
             else:
@@ -426,6 +444,9 @@ class Adapter:
     def _record_result(self, call, result):
         record = self.calls[call]
         message = {**record.reply, "type": "tool_result", **result}
+        if result.get("error") == "activation_required" and record.allow_activation:
+            record.activation_attempt += 1
+            message["activation_attempt"] = record.activation_attempt
         if result.get("result", {}).get("status") == "warning_pending":
             record.pending_warning = result["result"]
             record.decision = None

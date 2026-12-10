@@ -51,11 +51,13 @@ class RunTests(BackendServerCase):
         self.addCleanup(env.stop)
         await super().asyncSetUp()
 
-    async def submit(self, adapter, prompt="What design is active?", conversation=None):
+    async def submit(self, adapter, prompt="What design is active?", conversation=None, *, allow_activation=False):
         def send():
             body = json.dumps({"adapter_session_id": adapter, "prompt": prompt, "conversation_id": conversation}).encode()
-            req = Request("http://" + self.address + "/runs", data=body,
-                          headers={"Content-Type": "application/json"})
+            headers = {"Content-Type": "application/json"}
+            if allow_activation:
+                headers["X-JusCAD-Activation"] = "1"
+            req = Request("http://" + self.address + "/runs", data=body, headers=headers)
             try:
                 with urlopen(req, timeout=3) as response:
                     return response.status, json.load(response)
@@ -2012,6 +2014,149 @@ class RunTests(BackendServerCase):
         self.assertEqual(raw["arguments"]["ref"], face)
         self.assertEqual(raw["result"]["owning_body"]["ref"], body)
 
+    async def paused_selection(self, ws, adapter):
+        documents = [{"id": "a", "name": "Assembly"}, {"id": "b", "name": "Other Design"}]
+        await self.send(ws, "documents", documents=documents, active_document_id="a")
+        await self.wait_for(lambda: self.app.state.adapter_sessions[adapter].snapshot.documents[0].name == "Assembly")
+        _, turn = await self.submit(adapter, "highlight the second selected entity", allow_activation=True)
+        run = turn["run_id"]
+        cmd = json.loads(await asyncio.wait_for(ws.recv(), 4))
+        items = [{"type": "Occurrence", "label": f"Pin:{i}", "ref": {"document_id": "a", "entity_token": f"pin-{i}"}}
+                 for i in (1, 2)]
+        result = {"document_id": "a", "document_name": "Assembly", "items": items, "total": 2, "omitted": 0}
+        await self.send(ws, "documents", documents=documents, active_document_id="b")
+        await self.send(ws, "tool_result", run_id=run, tool_call_id=cmd["tool_call_id"], result=result)
+        selection = json.loads(await asyncio.wait_for(ws.recv(), 4))
+        self.assertEqual((selection["tool"], selection["target_document_id"], selection["allow_activation"]),
+                         ("select_entities", "a", True))
+        ids = {"run_id": run, "tool_call_id": selection["tool_call_id"]}
+        await self.send(ws, "tool_received", **ids)
+        await self.send(ws, "tool_result", **ids, error="activation_required",
+                        activation_reason="target_inactive", activation_attempt=1)
+        await self.activation_state(run, attempt=1, resuming=False)
+        return ids, {**result, "status": "applied", "items": items[1:], "total": 1}
+
+    async def activation_state(self, run, *, attempt, resuming):
+        async with asyncio.timeout(5):
+            while True:
+                record = await self.get("/runs/" + run)
+                activation = record["tool_calls"][-1]["activation"]
+                if activation and (activation["attempt"], activation["resuming"]) == (attempt, resuming):
+                    return activation
+                await asyncio.sleep(0.02)
+
+    async def resume_selection(self, ids, attempt):
+        def post():
+            path = f'/runs/{ids["run_id"]}/calls/{ids["tool_call_id"]}/resume/{attempt}'
+            request = Request("http://" + self.address + path, method="POST")
+            with urlopen(request, timeout=3) as reply:
+                return json.load(reply)["status"]
+        return await asyncio.to_thread(post)
+
+    async def test_switch_continue_shares_state_and_requires_fresh_consent_for_a_retry(self):
+        ws, _, adapter = await self.connect_design()
+        ids, selected = await self.paused_selection(ws, adapter)
+        run = ids["run_id"]
+        self.assertEqual((await self.submit(adapter))[0], 409)
+
+        self.assertEqual(await asyncio.gather(*(self.resume_selection(ids, 1) for _ in range(2))),
+                         ["resuming", "resuming"])
+        self.assertEqual(json.loads(await asyncio.wait_for(ws.recv(), 4)),
+                         {"v": 1, "type": "resume_tool", "activation_attempt": 1, **ids})
+        state = await self.activation_state(run, attempt=1, resuming=True)
+        self.assertEqual(state["document_name"], "Assembly")
+        await self.send(ws, "tool_received", **ids)
+        await self.send(ws, "tool_result", **ids, error="activation_required",
+                        activation_reason="activation_failed", activation_attempt=2)
+        state = await self.activation_state(run, attempt=2, resuming=False)
+        self.assertEqual(state["reason"], "activation_failed")
+        await self.send(ws, "tool_result", **ids, error="activation_required",
+                        activation_reason="target_inactive", activation_attempt=1)
+        self.assertEqual(await self.resume_selection(ids, 1), "waiting")
+        self.assertEqual(await self.resume_selection(ids, 2), "resuming")
+        self.assertEqual(json.loads(await asyncio.wait_for(ws.recv(), 4)),
+                         {"v": 1, "type": "resume_tool", "activation_attempt": 2, **ids})
+        await self.send(ws, "tool_received", **ids)
+        await self.send(ws, "tool_result", **ids, result=selected)
+        record = await self.state(run, "completed")
+        self.assertEqual(record["answer"], "1 selected.")
+        self.assertEqual(await self.resume_selection(ids, 2), "completed")
+        with self.assertRaises(TimeoutError):
+            await asyncio.wait_for(ws.recv(), 0.1)
+
+    async def test_switch_continue_status_recovers_resume_and_closed_target_after_disconnect(self):
+        ws, identity, adapter = await self.connect_design()
+        ids, _ = await self.paused_selection(ws, adapter)
+        run = ids["run_id"]
+        self.assertEqual(await self.resume_selection(ids, 1), "resuming")
+        self.assertEqual(json.loads(await asyncio.wait_for(ws.recv(), 4))["type"], "resume_tool")
+        await ws.close()
+        await self.state(run, "waiting_for_fusion")
+        ws = await self.websocket()
+        await self.send(ws, "reconnect", **identity)
+        await ws.recv()
+        await self.snapshot(ws, "b")
+        self.assertEqual(json.loads(await asyncio.wait_for(ws.recv(), 4)),
+                         {"v": 1, "type": "get_tool_status", **ids})
+        await self.send(ws, "tool_result", **ids, error="activation_required",
+                        activation_reason="target_inactive", activation_attempt=1)
+        self.assertEqual(json.loads(await asyncio.wait_for(ws.recv(), 4)),
+                         {"v": 1, "type": "resume_tool", "activation_attempt": 1, **ids})
+        await self.send(ws, "tool_result", **ids, error="document_closed")
+        record = await self.state(run, "canceled")
+        self.assertEqual(record["error"], "Run canceled because “Assembly” was closed.")
+        self.assertEqual([call["status"] for call in record["tool_calls"]], ["completed", "failed"])
+        self.assertEqual(await self.resume_selection(ids, 1), "canceled")
+
+    async def test_reconnected_pause_ignores_receipt_from_superseded_socket(self):
+        ws, identity, adapter = await self.connect_design()
+        ids, selected = await self.paused_selection(ws, adapter)
+        session = self.app.state.adapter_sessions[adapter]
+        old_socket = session.socket
+        run = ids["run_id"]
+        await ws.close()
+        await self.state(run, "waiting_for_fusion")
+        ws = await self.websocket()
+        await self.send(ws, "reconnect", **identity)
+        await ws.recv()
+        await self.snapshot(ws, "b")
+        self.assertEqual(json.loads(await asyncio.wait_for(ws.recv(), 4))["type"], "get_tool_status")
+        await self.send(ws, "tool_result", **ids, error="activation_required",
+                        activation_reason="target_inactive", activation_attempt=1)
+        async with asyncio.timeout(4):
+            while (await self.get("/runs/" + run))["tool_calls"][-1]["status"] != "received":
+                await asyncio.sleep(0.02)
+        # The original socket can still finish persisting a receipt it received before reconnect.
+        session.pending.events.put_nowait((old_socket, {"type": "tool_received", **ids}))
+        self.assertEqual(await self.resume_selection(ids, 1), "resuming")
+        self.assertEqual(json.loads(await asyncio.wait_for(ws.recv(), 4))["type"], "resume_tool")
+        await self.send(ws, "tool_result", **ids, result=selected)
+        await self.state(run, "completed")
+
+    async def test_stop_while_waiting_for_confirmation_releases_adapter_without_switching(self):
+        ws, _, adapter = await self.connect_design()
+        ids, _ = await self.paused_selection(ws, adapter)
+        run = ids["run_id"]
+        self.assertEqual(await self.cancel(run), "canceled")
+        self.assertEqual(await self.resume_selection(ids, 1), "canceled")
+        record = await self.state(run, "canceled")
+        self.assertEqual(record["tool_calls"][-1]["error"], "canceled_before_resume")
+        self.assertIsNone((await self.get(f"/adapters/{adapter}")).get("active_run_id"))
+        with self.assertRaises(TimeoutError):
+            await asyncio.wait_for(ws.recv(), 0.1)
+
+    async def test_stop_after_offline_confirmation_releases_an_undispatched_resume(self):
+        ws, _, adapter = await self.connect_design()
+        ids, _ = await self.paused_selection(ws, adapter)
+        run = ids["run_id"]
+        await ws.close()
+        await self.state(run, "waiting_for_fusion")
+        self.assertEqual(await self.resume_selection(ids, 1), "resuming")
+        self.assertEqual(await self.cancel(run), "canceled")
+        record = await self.state(run, "canceled")
+        self.assertEqual(record["tool_calls"][-1]["error"], "canceled_before_resume")
+        self.assertIsNone((await self.get(f"/adapters/{adapter}")).get("active_run_id"))
+
     async def test_select_entities_uses_scoped_refs_and_returns_observation(self):
         ws, _, adapter = await self.connect_design()
         _, turn = await self.submit(adapter, "highlight the second selected entity")
@@ -2024,6 +2169,7 @@ class RunTests(BackendServerCase):
         cmd = json.loads(await asyncio.wait_for(ws.recv(), 4))
         self.assertEqual((cmd["tool"], cmd["target_document_id"], cmd["arguments"]),
                          ("select_entities", "a", {"tokens": ["pin-2"]}))
+        self.assertNotIn("allow_activation", cmd)
         await self.send(ws, "tool_result", run_id=run, tool_call_id=cmd["tool_call_id"],
                         result={**result, "status": "applied", "items": items[1:], "total": 1})
         record = await self.state(run, "completed")

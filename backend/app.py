@@ -7,10 +7,10 @@ import os
 import secrets
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass
-from typing import Literal
+from typing import Annotated, Literal
 from uuid import uuid4
 
-from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Path, Request, WebSocket, WebSocketDisconnect
 from fastapi.encoders import jsonable_encoder
 from fastapi.exception_handlers import http_exception_handler, request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
@@ -168,7 +168,8 @@ def create_app():
         event("run.accepted", request_id=http.state.request_id, run_id=run,
               conversation_id=request.conversation_id or run, adapter_session_id=session.id)
         task = asyncio.create_task(run_agent(app.state.store, app.state.provider, app.state.model,
-                                             session, run, request.prompt, starting))
+                                             session, run, request.prompt, starting,
+                                             allow_activation=http.headers.get("X-JusCAD-Activation") == "1"))
         tasks[run] = task
         task.add_done_callback(lambda _: tasks.pop(run, None))
         return {"run_id": run, "conversation_id": request.conversation_id or run}
@@ -203,6 +204,18 @@ def create_app():
         event("tool.decision", run_id=run_id, tool_call_id=call_id, decision=decision)
         wake_run(run_id)
         return {"decision": decision}
+
+    @app.post("/runs/{run_id}/calls/{call_id}/resume/{attempt}")
+    async def resume_tool(run_id: str, call_id: str, attempt: Annotated[int, Path(ge=1, le=2**31 - 1)]):
+        if app.state.store is None:
+            raise HTTPException(503, "Resuming tool calls requires DATABASE_URL")
+        status = await app.state.store.choose_activation(run_id, call_id, attempt)
+        if status is None:
+            raise HTTPException(409, "This tool call has no pending design switch.")
+        if status == "resuming":
+            event("tool.resume_requested", run_id=run_id, tool_call_id=call_id, activation_attempt=attempt)
+            wake_run(run_id)
+        return {"status": status}
 
     @app.post("/runs/{run_id}/cancel")
     async def cancel_run(run_id: str):
@@ -304,7 +317,7 @@ def create_app():
                     if pending and (run, call) == (pending.run, pending.call):
                         await app.state.store.adapter_message("reply", message)
                         event("adapter.reply", run_id=run, tool_call_id=call, kind=message["type"])
-                        pending.events.put_nowait(message)
+                        pending.events.put_nowait((socket, message))
                     else:
                         event("adapter.unmatched_reply", adapter_session_id=session.id, run_id=run, tool_call_id=call)
                 else:

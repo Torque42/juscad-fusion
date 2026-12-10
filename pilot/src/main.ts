@@ -67,8 +67,9 @@ turns.addEventListener("click", async event => {
   choices.forEach(b => b.disabled = true);
   const version = routeVersion;
   try {
-    const path = button.dataset.decision === "cancel" ? "/cancel" :
-      "/calls/" + encodeURIComponent(button.dataset.call!) + "/decisions/" + button.dataset.decision;
+    const call = "/calls/" + encodeURIComponent(button.dataset.call!);
+    const path = button.dataset.decision === "cancel" ? "/cancel" : button.dataset.decision === "resume" ?
+      call + "/resume/" + encodeURIComponent(button.dataset.attempt!) : call + "/decisions/" + button.dataset.decision;
     await request("/runs/" + encodeURIComponent(id) + path, {method: "POST"});
     if (version === routeVersion) error.textContent = "";
   } catch (e) {
@@ -262,7 +263,7 @@ form.onsubmit = async event => {
   error.textContent = "";
   try {
     const reply = await request<{run_id: string; conversation_id: string}>("/runs", {
-      method: "POST", headers: {"Content-Type": "application/json"},
+      method: "POST", headers: {"Content-Type": "application/json", "X-JusCAD-Activation": "1"},
       body: JSON.stringify({adapter_session_id: adapter, prompt: text, conversation_id: chat}),
     });
     diagnostic("run.accepted", {run_id: reply.run_id, conversation_id: reply.conversation_id, adapter_session_id: adapter});

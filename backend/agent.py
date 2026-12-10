@@ -278,7 +278,8 @@ TOOL_DESCRIPTIONS = {
                       "Accepts document_id or file_id refs as returned. Saved-file reads use the live design "
                       "if open, including unsaved edits, or the latest saved design in the background. Returns geometry, "
                       "measurements with units, physical properties, and related entities.",
-    "select_entities": "Show or highlight exact current-turn refs in the specified active design. Use append=false to "
+    "select_entities": "Show or highlight exact current-turn refs in the target design. An inactive target pauses for "
+                       "the engineer to approve switching designs. Use append=false to "
                        "replace the selection in the requested order ([] clears). Use append=true to retain the current "
                        "selection and add missing entities in order ([] makes no change). On failure report the observed state.",
     "get_selection": "Read the current ordinary canvas/browser selection in the active Fusion design. Returns "
@@ -785,7 +786,7 @@ def inspection_file_id(name, args):
 
 
 async def execute(store, session, run, name, args, target_name=None, assistant_text=None, joint_read=None, model_call_id=None,
-                  *, configuration_continuation=None):
+                  *, configuration_continuation=None, allow_activation=False):
     if name == "check_assembly" and args["checks"] is not None:
         args = {**args, "checks": list(dict.fromkeys(args["checks"]))}
     if name == "list_component_links" and args["filter"] is None:
@@ -891,6 +892,8 @@ async def execute(store, session, run, name, args, target_name=None, assistant_t
     waiting = False
     warning_ready = False
     decision_sent = False
+    activation_ready = None
+    resume_sent = None
     try:
         while True:
             socket = session.socket if session.snapshot is not None else None
@@ -907,6 +910,8 @@ async def execute(store, session, run, name, args, target_name=None, assistant_t
                     if not await store.dispatch(run, call):
                         raise RunError("run_canceled")
                     command = {"type": "execute_tool", "tool": name, "arguments": arguments}
+                    if allow_activation and name == "select_entities":
+                        command["allow_activation"] = True
                     if name == "list_sketches":
                         # Older adapters ignore optional command fields and return the legacy rows.
                         command["include_sketch_refs"] = True
@@ -917,6 +922,7 @@ async def execute(store, session, run, name, args, target_name=None, assistant_t
                         command["target_document_id"] = target
                 else:
                     warning_ready = False
+                    activation_ready = resume_sent = None
                     command = {"type": "get_tool_status"}
                 last_socket = socket
                 try:
@@ -944,11 +950,33 @@ async def execute(store, session, run, name, args, target_name=None, assistant_t
                             session.socket = None
                         continue
 
-            message = await pending.events.get()
-            if message is None:
+            if socket and activation_ready is not None and activation_ready != resume_sent:
+                action = await store.activation_action(run, call, activation_ready)
+                if action == "canceled":
+                    return None
+                if action == "resume":
+                    frame = {**ids, "type": "resume_tool", "activation_attempt": activation_ready}
+                    try:
+                        await store.adapter_message("dispatch", frame)
+                        event("adapter.send", run_id=run, tool_call_id=call, kind=frame["type"], tool=name)
+                        await socket.send_json(frame)
+                        resume_sent = activation_ready
+                    except (OSError, WebSocketDisconnect, RuntimeError) as exc:
+                        event("adapter.send_failed", run_id=run, tool_call_id=call, kind=frame["type"],
+                              error_type=type(exc).__name__)
+                        if session.socket is socket:
+                            session.socket = None
+                        continue
+
+            reply = await pending.events.get()
+            if reply is None:
                 continue
+            source, message = reply
             kind = message["type"]
             if kind == "tool_received":
+                if name == "select_entities" and source is not session.socket:
+                    continue
+                activation_ready = None
                 await store.call_state(call, "received")
                 continue
             if kind == "tool_status":
@@ -1048,6 +1076,18 @@ async def execute(store, session, run, name, args, target_name=None, assistant_t
             else:
                 error = message.get("error") or message.get("code") or "invalid_tool_reply"
             if not isinstance(error, str):
+                error = "invalid_tool_reply"
+            if allow_activation and name == "select_entities" and kind == "tool_result" and error == "activation_required":
+                if source is not session.socket:
+                    continue
+                attempt = message.get("activation_attempt")
+                reason = message.get("activation_reason")
+                if (type(attempt) is int and 1 <= attempt < 2**31 and reason in (
+                        "target_inactive", "activation_failed", "fusion_command_active",
+                        "document_unavailable", "fusion_event_unavailable")):
+                    if await store.record_activation(run, call, attempt, reason, target_name or "Target design"):
+                        activation_ready = attempt
+                    continue
                 error = "invalid_tool_reply"
             if target is not None and kind == "tool_result" and error == "document_closed":
                 await store.target_closed(run, call, target_name)
@@ -1152,7 +1192,7 @@ async def execute(store, session, run, name, args, target_name=None, assistant_t
             session.pending = None
 
 
-async def run_agent(store, client, model, session, run, prompt, starting_document=None):
+async def run_agent(store, client, model, session, run, prompt, starting_document=None, *, allow_activation=False):
     reasoning = {"reasoning": {"effort": "medium"}} if model == "gpt-6.2-sol" else {}
     try:
         known_documents = {}
@@ -1249,7 +1289,7 @@ async def run_agent(store, client, model, session, run, prompt, starting_documen
                                         "rejected_before_execution")
                 result = await execute(store, session, run, proposed.name, args, target_names.get(target),
                                        response.output_text or None, joint_read, proposed.call_id,
-                                       configuration_continuation=continuation)
+                                       configuration_continuation=continuation, allow_activation=allow_activation)
             except ToolError as exc:
                 event("tool.failure", run_id=run, tool=proposed.name, execution=exc.output["execution"])
                 if exc.output["execution"] == "rejected_before_execution":
