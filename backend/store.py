@@ -64,6 +64,10 @@ ALTER TABLE provider_attempts ADD COLUMN IF NOT EXISTS destination jsonb;
 UPDATE runs SET conversation_id=run_id WHERE conversation_id IS NULL;
 ALTER TABLE runs ALTER COLUMN conversation_id SET NOT NULL;
 CREATE INDEX IF NOT EXISTS conversation_turns ON runs(conversation_id, created_at, run_id);
+CREATE TABLE IF NOT EXISTS conversation_titles (
+    conversation_id text PRIMARY KEY REFERENCES runs(run_id) ON DELETE CASCADE,
+    title text NOT NULL
+);
 CREATE UNIQUE INDEX IF NOT EXISTS active_run_per_conversation ON runs(conversation_id)
     WHERE status IN ('running','waiting_for_fusion');
 CREATE UNIQUE INDEX IF NOT EXISTS active_run_per_adapter ON runs(adapter_session_id)
@@ -104,6 +108,10 @@ CREATE INDEX IF NOT EXISTS adapter_messages_by_call ON adapter_messages(tool_cal
 
 async def codecs(conn):
     await conn.set_type_codec("jsonb", schema="pg_catalog", encoder=model_json, decoder=json.loads)
+
+
+def normalize_chat_title(text):
+    return re.sub(CHAT_TITLE_SPACES, " ", text).strip(" ")
 
 
 class RunStore:
@@ -448,18 +456,30 @@ class RunStore:
 
     async def conversations(self, search=None):
         if search is not None:
-            search = re.sub(CHAT_TITLE_SPACES, " ", search).strip(" ") or None
+            search = normalize_chat_title(search) or None
         return await self.pool.fetch("""
-            SELECT latest.conversation_id, left(first_turn.prompt, 80) AS title,
-                   latest.run_id AS last_run_id, latest.updated_at
-            FROM (SELECT DISTINCT ON (conversation_id) conversation_id, run_id, updated_at
-                  FROM runs ORDER BY conversation_id, created_at DESC, run_id DESC) latest
-            JOIN runs first_turn ON first_turn.run_id=latest.conversation_id
+            WITH chats AS (
+                SELECT latest.conversation_id, COALESCE(saved.title, left(first_turn.prompt, 80)) AS title,
+                       saved.title AS custom_title, latest.run_id AS last_run_id, latest.updated_at
+                FROM (SELECT DISTINCT ON (conversation_id) conversation_id, run_id, updated_at
+                      FROM runs ORDER BY conversation_id, created_at DESC, run_id DESC) latest
+                JOIN runs first_turn ON first_turn.run_id=latest.conversation_id
+                LEFT JOIN conversation_titles saved ON saved.conversation_id=latest.conversation_id
+            )
+            SELECT * FROM chats
             WHERE $1::text IS NULL OR strpos(
-                lower(regexp_replace(left(first_turn.prompt, 80), $2, ' ', 'g')), lower($1)
+                lower(regexp_replace(title, $2, ' ', 'g')), lower($1)
             ) > 0
-            ORDER BY latest.updated_at DESC, latest.run_id DESC LIMIT 100
+            ORDER BY updated_at DESC, last_run_id DESC LIMIT 100
         """, search, CHAT_TITLE_SPACES)
+
+    async def rename_conversation(self, conversation, title):
+        return await self.pool.fetchval("""
+            INSERT INTO conversation_titles (conversation_id, title)
+            SELECT run_id, $2 FROM runs WHERE run_id=$1 AND conversation_id=$1
+            ON CONFLICT (conversation_id) DO UPDATE SET title=EXCLUDED.title
+            RETURNING title
+        """, conversation, title)
 
     async def has_conversation(self, conversation):
         return await self.pool.fetchval("""
@@ -568,6 +588,10 @@ class RunStore:
                 FROM runs WHERE {column}=$1 ORDER BY created_at, run_id
             """, key)
             turns = {row["run_id"]: {**row, "tool_calls": []} for row in rows}
+            if whole_chat and rows:
+                custom_title = await conn.fetchval("SELECT title FROM conversation_titles WHERE conversation_id=$1", key)
+                if custom_title is not None:
+                    turns[rows[0]["run_id"]]["conversation_title"] = custom_title
             calls = await conn.fetch("""
                 SELECT run_id,tool_call_id,name,arguments,status,result,error,warning,decision,activation,created_at,updated_at
                 FROM tool_calls WHERE run_id=ANY($1::text[]) ORDER BY created_at,tool_call_id

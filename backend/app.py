@@ -23,7 +23,7 @@ from .agent import PendingCall, run_agent
 from .diagnostics import BACKEND_BUILD, HttpDiagnostics, backend_log, event
 from .documents import DocumentInventory
 from .provider_trace import TracedModelClient
-from .store import RunStore
+from .store import RunStore, normalize_chat_title
 
 log = logging.getLogger("uvicorn.error.juscad")
 
@@ -197,6 +197,18 @@ def create_app():
         if not turns:
             raise HTTPException(404, "Unknown conversation")
         return turns
+
+    @app.patch("/conversations/{conversation_id}")
+    async def rename_conversation(conversation_id: str, title: Annotated[str, Body(embed=True)]):
+        title = normalize_chat_title(title)
+        if not 1 <= len(title) <= 80 or re.search(r"[\x00\ud800-\udfff]", title):
+            raise HTTPException(422, "Enter a chat title of 1 to 80 characters.")
+        if app.state.store is None:
+            raise HTTPException(503, "Renaming chats requires DATABASE_URL")
+        saved = await app.state.store.rename_conversation(conversation_id, title)
+        if saved is None:
+            raise HTTPException(404, "Unknown conversation")
+        return {"title": saved}
 
     def wake_run(run_id):
         for session in sessions.values():

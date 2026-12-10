@@ -11,6 +11,7 @@ type ToolCall = {tool_call_id: string; name: string; status: string; arguments: 
   activation?: Activation | null; updated_at?: string};
 export type Turn = {
   run_id: string; conversation_id: string; adapter_session_id: string; prompt: string;
+  conversation_title?: string;
   status: string; answer: string | null; error: string | null; updated_at?: string;
   tool_calls: ToolCall[];
 };

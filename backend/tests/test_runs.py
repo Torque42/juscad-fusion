@@ -1658,6 +1658,43 @@ class RunTests(BackendServerCase):
         next_run = await store.reserve("two", None, "next", first)
         self.assertEqual((await store.get(next_run))["conversation_id"], first)
 
+    async def test_rename_chat_updates_discovery_without_touching_the_transcript(self):
+        store = self.app.state.store
+        chat = await store.reserve("tester", None, "Original bracket question")
+        await store.run_state(chat, "completed", answer="Original answer")
+        followup = await store.reserve("tester", None, "Follow-up", chat)
+        await store.run_state(followup, "completed", answer="Follow-up answer")
+
+        async def send(path, body, method):
+            def fetch():
+                req = Request("http://" + self.address + path, method=method,
+                              data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
+                try:
+                    with urlopen(req, timeout=3) as response:
+                        return response.status, json.load(response)
+                except HTTPError as response:
+                    return response.code, json.load(response)
+            return await asyncio.to_thread(fetch)
+
+        path = "/conversations/" + chat
+        original = await self.get(path)
+        before = (await self.get("/conversations"))[0]
+        self.assertEqual(before["title"], "Original bracket question")
+        self.assertNotIn("conversation_title", original[0])
+
+        self.assertEqual(await send(path, {"title": "  Jig\u00a0 drawing  "}, "PATCH"), (200, {"title": "Jig drawing"}))
+        self.assertEqual(await send(path, {"title": "Jig drawing"}, "PATCH"), (200, {"title": "Jig drawing"}))
+        self.assertEqual(await self.get(path), [{**original[0], "conversation_title": "Jig drawing"}, original[1]])
+        renamed = {**before, "title": "Jig drawing", "custom_title": "Jig drawing"}
+        self.assertEqual(await self.get("/conversations"), [renamed])
+        self.assertEqual(await send("/conversations/search", {"query": "JIG"}, "POST"), (200, [renamed]))
+        self.assertEqual(await send("/conversations/search", {"query": "Original bracket"}, "POST"), (200, []))
+
+        for invalid in (" \u00a0", "x" * 81, "x\x00", "\ud800"):
+            self.assertEqual((await send(path, {"title": invalid}, "PATCH"))[0], 422)
+        self.assertEqual((await send("/conversations/" + followup, {"title": "Wrong ID"}, "PATCH"))[0], 404)
+        self.assertEqual((await self.get(path))[0]["conversation_title"], "Jig drawing")
+
     async def test_validation_then_empty_design(self):
         ws, _, adapter = await self.connect_design()
         code, body = await self.submit(adapter, "request unknown tool")

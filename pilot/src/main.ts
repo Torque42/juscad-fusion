@@ -2,7 +2,7 @@ import "./style.css";
 import {active, renderTurn, unchangedFinishedTurn, type Turn} from "./chat";
 
 type Adapter = {adapter_session_id: string; label: string; active_run_id?: string};
-type Recent = {conversation_id: string; title: string; last_run_id: string};
+type Recent = {conversation_id: string; title: string; custom_title?: string | null; last_run_id: string};
 function el<T extends HTMLElement = HTMLElement>(id: string): T {
   return document.getElementById(id) as T;
 }
@@ -10,9 +10,21 @@ const select = el<HTMLSelectElement>("adapter"), prompt = el<HTMLTextAreaElement
 const form = el<HTMLFormElement>("form"), send = el<HTMLButtonElement>("send"), stop = el<HTMLButtonElement>("stop");
 const feed = el("feed"), turns = el("turns"), error = el("error"), connection = el("connection");
 const chatSearch = el<HTMLInputElement>("chat-search"), searchStatus = el("chat-search-status");
+const chatList = el("chats"), chatActions = el("chat-actions");
+const actionStatus = el("chat-action-status"), renameChat = el<HTMLButtonElement>("rename-chat");
+const copyChatLink = el<HTMLButtonElement>("copy-chat-link");
+const renameDialog = el<HTMLDialogElement>("rename-dialog"), renameForm = el<HTMLFormElement>("rename-form");
+const renameTitle = el<HTMLInputElement>("rename-title"), renameSave = el<HTMLButtonElement>("rename-save");
+const renameCancel = el<HTMLButtonElement>("rename-cancel"), renameError = el("rename-error");
 const url = (id: string) => "/?chat=" + encodeURIComponent(id);
 let chat: string | null = null, latest: Turn | undefined;
 let routeVersion = 0;
+let titleVersion = 0, currentTitleVersion = 0, renameDialogVersion = 0, copyNoticeTimer: number | undefined;
+let copyVersion = 0;
+let renameInFlight = false;
+let currentCustomTitle: string | null = null;
+let actionTarget: Recent | null = null, actionTrigger: HTMLButtonElement | null = null;
+let renameTarget: string | null = null;
 let adapters: Adapter[] = [], recents: Recent[] = [], online = false, loaded = false;
 let searchMatches: Recent[] | null = null;
 let searchRequest: AbortController | undefined, searchTimer: number | undefined;
@@ -92,6 +104,7 @@ function controls() {
   const busy = adapter?.active_run_id;
   const elsewhere = !!busy && busy !== latest?.run_id;
   el("busy").hidden = !elsewhere;
+  renameChat.disabled = !online || renameInFlight;
   if (elsewhere) el<HTMLAnchorElement>("active").href = "/?run=" + encodeURIComponent(busy);
   select.disabled = current || sending || !loaded;
   prompt.readOnly = sending;
@@ -169,19 +182,48 @@ function watch() {
     }
   };
 }
+function chatRow(item: Recent) {
+  const row = document.createElement("div");
+  row.className = "chat-row";
+  row.dataset.chatId = item.conversation_id;
+  const link = document.createElement("a");
+  link.href = url(item.conversation_id);
+  link.textContent = item.custom_title ?? chatTitle(item.title);
+  link.title = item.title;
+  if (chat === item.conversation_id) link.setAttribute("aria-current", "page");
+  const actions = document.createElement("button");
+  actions.className = "chat-row-actions";
+  actions.type = "button";
+  actions.textContent = "⋯";
+  actions.setAttribute("aria-label", "Actions for " + item.title);
+  actions.setAttribute("aria-controls", "chat-actions");
+  actions.setAttribute("aria-expanded", "false");
+  actions.onclick = () => openChatActions(item, actions);
+  row.append(link, actions);
+  return row;
+}
+
+function focusChatRow(id: string, control: "a" | "button") {
+  const row = el("sidebar").querySelector(`.chat-row[data-chat-id="${CSS.escape(id)}"]`);
+  (row?.querySelector<HTMLElement>(control) ?? chatSearch).focus({preventScroll:true});
+}
+
 function renderChatList() {
+  // Keep the open menu and its row mounted until the engineer finishes with it.
+  if (actionTrigger) return;
   const list = searchMatches ?? recents;
-  const stamp = JSON.stringify(list.map(c => [c.conversation_id,c.title])) + chat;
+  const current = chat && loaded && !list.some(item => item.conversation_id === chat)
+    ? {conversation_id: chat, title: el("title").textContent!, custom_title: currentCustomTitle, last_run_id: latest!.run_id}
+    : null;
+  const stamp = JSON.stringify([chat, current, list.map(c => [c.conversation_id, c.title, c.custom_title])]);
   if (stamp === lastList) return;
   lastList = stamp;
-  el("chats").replaceChildren(...list.map(c => {
-    const a = document.createElement("a");
-    a.href = url(c.conversation_id);
-    a.textContent = chatTitle(c.title);
-    a.title = c.title;
-    if (chat === c.conversation_id) a.setAttribute("aria-current", "page");
-    return a;
-  }));
+  const focused = document.activeElement;
+  const rowId = focused?.closest<HTMLElement>(".chat-row")?.dataset.chatId;
+  el("current-chat").hidden = !current;
+  el("current-chat-row").replaceChildren(...(current ? [chatRow(current)] : []));
+  chatList.replaceChildren(...list.map(chatRow));
+  if (rowId) focusChatRow(rowId, focused instanceof HTMLButtonElement ? "button" : "a");
 }
 
 async function searchChats(query: string, signal: AbortSignal) {
@@ -199,11 +241,12 @@ async function searchChats(query: string, signal: AbortSignal) {
   }
 }
 
-chatSearch.oninput = () => {
+function refreshChatSearch(keepMatches = false) {
   window.clearTimeout(searchTimer);
   searchRequest?.abort();
   const query = chatSearch.value.trim();
-  searchMatches = query ? [] : null;
+  if (!query) searchMatches = null;
+  else if (!keepMatches) searchMatches = [];
   el("chat-list-heading").textContent = query ? "Search results" : "Recent chats";
   searchStatus.textContent = query ? "Searching chats…" : "";
   renderChatList();
@@ -211,7 +254,8 @@ chatSearch.oninput = () => {
   searchRequest = new AbortController();
   const {signal} = searchRequest;
   searchTimer = window.setTimeout(() => { void searchChats(query, signal); }, 200);
-};
+}
+chatSearch.oninput = () => refreshChatSearch();
 
 function showAdapters() {
   const id = select.value;
@@ -235,10 +279,151 @@ function chatTitle(prompt: string) {
 }
 function title(text: string) {
   el("title").textContent = text;
+  el("title").title = text;
   document.title = text + " · JusCAD";
 }
+
+function closeChatActions(restoreFocus = false) {
+  const trigger = actionTrigger;
+  if (!trigger) return;
+  actionTrigger = actionTarget = null;
+  chatActions.hidePopover();
+  trigger.setAttribute("aria-expanded", "false");
+  el("sidebar").append(chatActions);
+  if (restoreFocus) (trigger.getClientRects().length ? trigger : el("menu")).focus({preventScroll:true});
+  queueMicrotask(renderChatList);
+}
+function openChatActions(item: Recent, button: HTMLButtonElement) {
+  const togglingOff = actionTrigger === button;
+  closeChatActions();
+  if (togglingOff) return;
+  actionTrigger = button;
+  actionTarget = item;
+  button.setAttribute("aria-expanded", "true");
+  button.after(chatActions);
+  chatActions.showPopover();
+  const anchor = button.getBoundingClientRect();
+  const {width, height} = chatActions.getBoundingClientRect();
+  const left = Math.min(anchor.right - width, innerWidth - width - 8);
+  const top = anchor.bottom + height + 8 <= innerHeight ? anchor.bottom : anchor.top - height;
+  chatActions.style.left = Math.max(8, left) + "px";
+  chatActions.style.top = Math.max(8, top) + "px";
+  (renameChat.disabled ? copyChatLink : renameChat).focus({preventScroll:true});
+}
+document.addEventListener("click", event => {
+  if (event.target instanceof Node && !actionTrigger?.contains(event.target) && !chatActions.contains(event.target)) {
+    closeChatActions();
+  }
+});
+chatActions.addEventListener("focusout", event => {
+  const next = event.relatedTarget;
+  if (next instanceof Node && next !== actionTrigger && !chatActions.contains(next)) closeChatActions();
+});
+chatActions.addEventListener("keydown", event => {
+  if (event.key === "Tab" && event.shiftKey && event.target === (renameChat.disabled ? copyChatLink : renameChat)) {
+    event.preventDefault();
+    closeChatActions(true);
+  }
+});
+chatList.addEventListener("scroll", () => closeChatActions(chatActions.contains(document.activeElement)));
+window.addEventListener("resize", () => closeChatActions(chatActions.contains(document.activeElement)));
+
+function closeRenameDialog(restoreFocus = false) {
+  const target = renameTarget;
+  renameTarget = null;
+  renameDialog.close();
+  if (restoreFocus && target) focusChatRow(target, "button");
+}
+
+renameChat.onclick = () => {
+  if (!actionTarget) return;
+  renameDialogVersion++;
+  renameTarget = actionTarget.conversation_id;
+  renameTitle.value = actionTarget.custom_title ?? chatTitle(actionTarget.title);
+  renameError.textContent = "";
+  closeChatActions(true);
+  renameDialog.showModal();
+  renameTitle.select();
+};
+renameCancel.onclick = () => closeRenameDialog(true);
+renameDialog.addEventListener("cancel", event => {
+  event.preventDefault();
+  if (!renameInFlight) closeRenameDialog(true);
+});
+renameTitle.oninput = () => { renameError.textContent = ""; };
+renameForm.onsubmit = async event => {
+  event.preventDefault();
+  if (!renameTarget || renameSave.disabled) return;
+  const name = renameTitle.value.trim().replace(/\s+/g, " ");
+  if (!name || Array.from(name).length > 80) {
+    renameError.textContent = "Enter a chat title of 1 to 80 characters.";
+    renameTitle.focus();
+    return;
+  }
+  const id = renameTarget, dialogVersion = renameDialogVersion;
+  renameInFlight = true;
+  renameTitle.readOnly = true;
+  renameCancel.disabled = true;
+  renameSave.disabled = true;
+  renameSave.textContent = "Saving…";
+  controls();
+  renameError.textContent = "";
+  try {
+    const saved = await request<{title: string}>("/conversations/" + encodeURIComponent(id), {
+      method: "PATCH", headers: {"Content-Type": "application/json"}, body: JSON.stringify({title: name}),
+      signal: AbortSignal.timeout(10000),
+    });
+    titleVersion++;
+    if (chat === id) {
+      currentTitleVersion++;
+      currentCustomTitle = saved.title;
+      title(saved.title);
+    }
+    const renamed = (item: Recent) => item.conversation_id === id ? {...item, title: saved.title, custom_title: saved.title} : item;
+    recents = recents.map(renamed);
+    if (searchMatches !== null) searchMatches = searchMatches.map(renamed);
+    if (dialogVersion === renameDialogVersion) closeRenameDialog(true);
+    if (searchMatches === null) renderChatList();
+    else refreshChatSearch(true);
+  } catch (failure) {
+    if (dialogVersion === renameDialogVersion && renameDialog.open) {
+      const timedOut = failure instanceof DOMException && failure.name === "TimeoutError";
+      renameError.textContent = failure instanceof TypeError || timedOut
+        ? "Couldn’t confirm the rename. Try again." : (failure as Error).message;
+      renameTitle.focus();
+    }
+  } finally {
+    renameInFlight = false;
+    renameTitle.readOnly = false;
+    renameCancel.disabled = false;
+    renameSave.disabled = false;
+    renameSave.textContent = "Save";
+    controls();
+  }
+};
+
+copyChatLink.onclick = async () => {
+  if (!actionTarget) return;
+  const id = actionTarget.conversation_id;
+  const version = routeVersion;
+  const copy = ++copyVersion;
+  closeChatActions(true);
+  let message = "Link copied";
+  try {
+    await navigator.clipboard.writeText(new URL(url(id), location.origin).href);
+  } catch {
+    message = id === chat ? "Couldn’t copy the link. Copy it from the address bar."
+      : "Couldn’t copy the link. Open the chat to copy its URL.";
+  }
+  if (version !== routeVersion || copy !== copyVersion) return;
+  window.clearTimeout(copyNoticeTimer);
+  actionStatus.textContent = message;
+  copyNoticeTimer = window.setTimeout(() => { actionStatus.textContent = ""; }, 4000);
+};
+
 async function loadChat(id: string) {
   const version = routeVersion;
+  const titleAtStart = currentTitleVersion;
   loadingHistory = true;
   controls();
   const old = latest;
@@ -260,7 +445,11 @@ async function loadChat(id: string) {
     latest = last;
     if (!loaded || active(last) || !select.value) restoreAdapter(last.adapter_session_id);
     loaded = true;
-    title(chatTitle(history[0].prompt));
+    if (titleAtStart === currentTitleVersion) {
+      currentCustomTitle = history[0].conversation_title ?? null;
+      title(currentCustomTitle ?? chatTitle(history[0].prompt));
+    }
+    renderChatList();
     el("empty").hidden = true;
     if (!old || atBottom) feed.scrollTop = feed.scrollHeight;
     watch();
@@ -284,15 +473,23 @@ async function loadChat(id: string) {
 async function refresh() {
   // Capture the route before the fetch: a first submission can establish a chat meanwhile.
   const route = chat;
+  const titleAtStart = titleVersion;
   try {
     const [instances, list] = await Promise.all([request<Adapter[]>("/adapters"), request<Recent[]>("/conversations")]);
     adapters = instances;
     if (!online) diagnostic("backend.connected", {});
     online = true;
     showAdapters();
-    recents = list;
-    renderChatList();
-    const lastId = list.find(c => c.conversation_id === chat)?.last_run_id;
+    const current = list.find(c => c.conversation_id === chat);
+    if (titleAtStart === titleVersion) {
+      recents = list;
+      if (loaded && current?.custom_title && currentCustomTitle !== current.custom_title) {
+        currentCustomTitle = current.custom_title;
+        title(currentCustomTitle);
+      }
+      renderChatList();
+    }
+    const lastId = current?.last_run_id;
     if (route && route === chat && !sending && !loadingHistory &&
         (!loaded || (lastId && lastId !== latest?.run_id) || streamOffline)) {
       await loadChat(route);
@@ -334,7 +531,7 @@ form.onsubmit = async event => {
     fit();
     applyTurn({run_id: reply.run_id, conversation_id: chat, adapter_session_id: adapter, prompt: text,
       status:"running", answer:null, error:null, tool_calls:[]}, true);
-    recents = [{conversation_id: chat, title: el("title").textContent!, last_run_id:reply.run_id},
+    recents = [{conversation_id: chat, title: el("title").textContent!, custom_title: currentCustomTitle, last_run_id:reply.run_id},
       ...recents.filter(c => c.conversation_id !== chat)];
     renderChatList();
     watch();
@@ -378,7 +575,15 @@ function nav(toggle = false) {
 }
 el("menu").onclick = () => nav(true);
 el("scrim").onclick = () => { nav(true); el("menu").focus(); };
-document.onkeydown = e => { if (e.key === "Escape" && document.body.classList.contains("nav-open") && mobile.matches) el("scrim").click(); };
+document.onkeydown = event => {
+  if (event.key !== "Escape" || renameDialog.open) return;
+  if (actionTrigger) {
+    event.preventDefault();
+    closeChatActions(true);
+  } else if (document.body.classList.contains("nav-open") && mobile.matches) {
+    el("scrim").click();
+  }
+};
 mobile.addEventListener("change", () => nav());
 nav();
 function theme(value: string) {
@@ -398,6 +603,12 @@ function openChat(id: string | null) {
   const initial = routeVersion === 0;
   routeVersion++;
   chat = id;
+  currentCustomTitle = null;
+  closeChatActions();
+  renameDialogVersion++;
+  closeRenameDialog();
+  window.clearTimeout(copyNoticeTimer);
+  actionStatus.textContent = "";
   latest = undefined;
   watch();
   sending = false;
