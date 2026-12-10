@@ -19,6 +19,10 @@ svg{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.65;strok
 .new{margin:32px 0 28px;display:flex;align-items:center;gap:9px;text-decoration:none;background:var(--ink);color:var(--canvas);border-radius:4px;padding:9px 12px;font-weight:550;font-size:14px}
 .new:hover,#send:enabled:hover,#stop:hover{opacity:.85}
 #sidebar h2,.sidebar-footer{font:12px/1.5 AdwaitaMono,monospace;color:var(--muted);margin:0 8px 8px}
+#chat-search{flex:none;width:100%;margin:0 0 14px;padding:7px 9px;border:1px solid var(--border);border-radius:4px;background:var(--surface);color:var(--ink);font:inherit;font-size:14px}
+#chat-search::placeholder{color:var(--muted)}
+#chat-search-status{margin:0 8px 8px;color:var(--muted);font-size:13px}
+#chat-search-status:empty{margin:0}
 #chats{overflow:auto;flex:1;min-height:0}
 #chats a{display:block;border-radius:4px;padding:8px 10px;text-decoration:none;font-size:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 #chats a:hover,.icon:hover{background:var(--grid)}

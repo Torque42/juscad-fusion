@@ -1616,6 +1616,40 @@ class RunTests(BackendServerCase):
                          [separate["run_id"], second["run_id"]])
         self.assertEqual((await self.submit(adapter, "bad target", "absent"))[0], 404)
 
+    async def test_conversation_search_matches_saved_titles_beyond_recents(self):
+        await self.app.state.store.pool.execute("""
+            INSERT INTO runs (run_id, conversation_id, adapter_session_id, prompt, status, created_at, updated_at)
+            VALUES ('older', 'older', 'test', E'Gear\\n Rack 100%_A', 'completed', now()-interval '3 days', now()-interval '3 days'),
+                   ('other', 'other', 'test', 'Gear rack 100xxA', 'completed', now()-interval '2 days', now()-interval '2 days'),
+                   ('newer', 'newer', 'test', 'Gear\u00a0rack 100%_B', 'completed', now()-interval '1 day', now()-interval '1 day'),
+                   ('followup', 'newer', 'test', 'Unique follow-up', 'completed', now(), now());
+            INSERT INTO runs (run_id, conversation_id, adapter_session_id, prompt, status)
+            SELECT 'recent-'||i, 'recent-'||i, 'test', 'Recent chat '||i, 'completed'
+            FROM generate_series(1, 102) AS i;
+        """)
+
+        async def search(query):
+            def send():
+                req = Request("http://" + self.address + "/conversations/search",
+                              data=json.dumps({"query": query}).encode(), headers={"Content-Type": "application/json"})
+                with urlopen(req, timeout=3) as response:
+                    return json.load(response)
+            return await asyncio.to_thread(send)
+
+        recent = await self.get("/conversations")
+        self.assertEqual(len(recent), 100)
+        self.assertNotIn("older", [row["conversation_id"] for row in recent])
+        matches = await search("  GeaR\u202f  RacK 100%_ ")
+        self.assertEqual([(row["conversation_id"], row["last_run_id"]) for row in matches],
+                         [("newer", "followup"), ("older", "older")])
+        self.assertEqual(len(await search("recent chat")), 100)
+        self.assertEqual(await search("unique follow-up"), [])
+        self.assertEqual(await search(" \t "), recent)
+        for invalid_query in ("gear\x00", "\ud800", "x" * 161):
+            with self.subTest(query=repr(invalid_query)), self.assertRaises(HTTPError) as invalid:
+                await search(invalid_query)
+            self.assertEqual(invalid.exception.code, 422)
+
     async def test_conversation_reservations_across_adapters(self):
         store = self.app.state.store
         first = await store.reserve("one", None, "first")

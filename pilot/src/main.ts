@@ -9,10 +9,13 @@ function el<T extends HTMLElement = HTMLElement>(id: string): T {
 const select = el<HTMLSelectElement>("adapter"), prompt = el<HTMLTextAreaElement>("prompt");
 const form = el<HTMLFormElement>("form"), send = el<HTMLButtonElement>("send"), stop = el<HTMLButtonElement>("stop");
 const feed = el("feed"), turns = el("turns"), error = el("error"), connection = el("connection");
+const chatSearch = el<HTMLInputElement>("chat-search"), searchStatus = el("chat-search-status");
 const url = (id: string) => "/?chat=" + encodeURIComponent(id);
 let chat: string | null = null, latest: Turn | undefined;
 let routeVersion = 0;
 let adapters: Adapter[] = [], recents: Recent[] = [], online = false, loaded = false;
+let searchMatches: Recent[] | null = null;
+let searchRequest: AbortController | undefined, searchTimer: number | undefined;
 let sending = false, stopping = false, stream: EventSource | null = null, watching = "";
 let discoveryError = "";
 let streamOffline = false, lastList = "", lastOptions = "", loadingHistory = false;
@@ -42,7 +45,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   try {
     response = await fetch("/api" + path, {cache: "no-store", ...init, headers});
   } catch (failure) {
-    if (!polling) diagnostic("api.unreachable", {method, path, request_id});
+    if (!polling && !init?.signal?.aborted) diagnostic("api.unreachable", {method, path, request_id});
     throw failure;
   }
   if (!polling) diagnostic("api.response", {method, path, request_id, status: response.status,
@@ -54,7 +57,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   try {
     return await response.json();
   } catch (failure) {
-    diagnostic("api.invalid_json", {method, path, request_id, status: response.status});
+    if (!init?.signal?.aborted) diagnostic("api.invalid_json", {method, path, request_id, status: response.status});
     throw failure;
   }
 }
@@ -166,8 +169,8 @@ function watch() {
     }
   };
 }
-function showRecent(list: Recent[]) {
-  recents = list;
+function renderChatList() {
+  const list = searchMatches ?? recents;
   const stamp = JSON.stringify(list.map(c => [c.conversation_id,c.title])) + chat;
   if (stamp === lastList) return;
   lastList = stamp;
@@ -180,6 +183,36 @@ function showRecent(list: Recent[]) {
     return a;
   }));
 }
+
+async function searchChats(query: string, signal: AbortSignal) {
+  try {
+    const matches = await request<Recent[]>("/conversations/search", {
+      method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({query}), signal,
+    });
+    if (signal.aborted) return;
+    searchMatches = matches;
+    searchStatus.textContent = matches.length ? "" : "No matching chats.";
+    renderChatList();
+  } catch {
+    if (!signal.aborted) searchStatus.textContent = "Couldn’t search chats. Change the search to try again.";
+  }
+}
+
+chatSearch.oninput = () => {
+  window.clearTimeout(searchTimer);
+  searchRequest?.abort();
+  const query = chatSearch.value.trim();
+  searchMatches = query ? [] : null;
+  el("chat-list-heading").textContent = query ? "Search results" : "Recent chats";
+  searchStatus.textContent = query ? "Searching chats…" : "";
+  renderChatList();
+  if (!query) return;
+  searchRequest = new AbortController();
+  const {signal} = searchRequest;
+  searchTimer = window.setTimeout(() => { void searchChats(query, signal); }, 200);
+};
+
 function showAdapters() {
   const id = select.value;
   const options = adapters.map(a => [a.adapter_session_id, a.label + " · " + a.adapter_session_id.slice(0,6)]);
@@ -257,7 +290,8 @@ async function refresh() {
     if (!online) diagnostic("backend.connected", {});
     online = true;
     showAdapters();
-    showRecent(list);
+    recents = list;
+    renderChatList();
     const lastId = list.find(c => c.conversation_id === chat)?.last_run_id;
     if (route && route === chat && !sending && !loadingHistory &&
         (!loaded || (lastId && lastId !== latest?.run_id) || streamOffline)) {
@@ -300,8 +334,9 @@ form.onsubmit = async event => {
     fit();
     applyTurn({run_id: reply.run_id, conversation_id: chat, adapter_session_id: adapter, prompt: text,
       status:"running", answer:null, error:null, tool_calls:[]}, true);
-    showRecent([{conversation_id: chat, title: el("title").textContent!, last_run_id:reply.run_id},
-      ...recents.filter(c => c.conversation_id !== chat)]);
+    recents = [{conversation_id: chat, title: el("title").textContent!, last_run_id:reply.run_id},
+      ...recents.filter(c => c.conversation_id !== chat)];
+    renderChatList();
     watch();
   } catch (failure) {
     if (version !== routeVersion) return;
@@ -373,7 +408,7 @@ function openChat(id: string | null) {
   select.value = "";
   prompt.value = sessionStorage.getItem(draftKey()) ?? "";
   fit();
-  showRecent(recents);
+  renderChatList();
   if (id) {
     if (initial) {
       el("empty").hidden = true;

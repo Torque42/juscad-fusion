@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import re
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from uuid import uuid4
 
@@ -14,6 +15,10 @@ from .body_topology import BODY_TOPOLOGY_PAGES
 from .features import feature_entities
 from .inspection import pilot_inspection
 from .tool_results import model_json
+
+
+# Match the whitespace that the Pilot collapses when displaying chat titles.
+CHAT_TITLE_SPACES = r"[\t-\r \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]+"
 
 
 SCHEMA = """
@@ -441,15 +446,20 @@ class RunStore:
         event("tool.state", run_id=run, tool_call_id=call, status=status)
         self.notify(run)
 
-    async def conversations(self):
+    async def conversations(self, search=None):
+        if search is not None:
+            search = re.sub(CHAT_TITLE_SPACES, " ", search).strip(" ") or None
         return await self.pool.fetch("""
             SELECT latest.conversation_id, left(first_turn.prompt, 80) AS title,
                    latest.run_id AS last_run_id, latest.updated_at
             FROM (SELECT DISTINCT ON (conversation_id) conversation_id, run_id, updated_at
                   FROM runs ORDER BY conversation_id, created_at DESC, run_id DESC) latest
             JOIN runs first_turn ON first_turn.run_id=latest.conversation_id
+            WHERE $1::text IS NULL OR strpos(
+                lower(regexp_replace(left(first_turn.prompt, 80), $2, ' ', 'g')), lower($1)
+            ) > 0
             ORDER BY latest.updated_at DESC, latest.run_id DESC LIMIT 100
-        """)
+        """, search, CHAT_TITLE_SPACES)
 
     async def has_conversation(self, conversation):
         return await self.pool.fetchval("""

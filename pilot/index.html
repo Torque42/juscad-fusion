@@ -18,8 +18,10 @@
   <aside id="sidebar" aria-label="Conversations">
     <div class="brand"><svg aria-hidden="true"><use href="#mark"/></svg>JusCAD</div>
     <a class="new" href="/"><svg aria-hidden="true"><use href="#plus"/></svg>New chat</a>
-    <h2>Recent chats</h2>
-    <nav id="chats" aria-label="Recent chats"></nav>
+    <input id="chat-search" type="search" aria-label="Search chat titles" placeholder="Search chats" maxlength="160" autocomplete="off">
+    <h2 id="chat-list-heading">Recent chats</h2>
+    <p id="chat-search-status" role="status"></p>
+    <nav id="chats" aria-labelledby="chat-list-heading"></nav>
     <div class="sidebar-footer">Fusion Pilot</div>
   </aside>
   <button id="scrim" aria-label="Close sidebar"></button>

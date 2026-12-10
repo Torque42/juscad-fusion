@@ -4,13 +4,14 @@ import asyncio
 import json
 import logging
 import os
+import re
 import secrets
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass
 from typing import Annotated, Literal
 from uuid import uuid4
 
-from fastapi import FastAPI, HTTPException, Path, Request, WebSocket, WebSocketDisconnect
+from fastapi import Body, FastAPI, HTTPException, Path, Request, WebSocket, WebSocketDisconnect
 from fastapi.encoders import jsonable_encoder
 from fastapi.exception_handlers import http_exception_handler, request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
@@ -179,6 +180,14 @@ def create_app():
         if app.state.store is None:
             raise HTTPException(503, "Conversation history requires DATABASE_URL")
         return [dict(row) for row in await app.state.store.conversations()]
+
+    @app.post("/conversations/search")
+    async def search_conversations(query: Annotated[str, Body(embed=True)]):
+        if len(query) > 160 or re.search(r"[\x00\ud800-\udfff]", query):
+            raise HTTPException(422, "Search requires valid text of at most 160 characters.")
+        if app.state.store is None:
+            raise HTTPException(503, "Conversation history requires DATABASE_URL")
+        return [dict(row) for row in await app.state.store.conversations(query)]
 
     @app.get("/conversations/{conversation_id}")
     async def conversation(conversation_id: str):
