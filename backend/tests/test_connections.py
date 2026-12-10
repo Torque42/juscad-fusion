@@ -103,15 +103,19 @@ class ConnectionTests(BackendServerCase):
         adapter_id = identity["adapter_session_id"]
         session = self.app.state.adapter_sessions[adapter_id]
         self.assertEqual(await self.get(), [])
-        for active in ("a", "b", None):
-            await self.snapshot(ws, active)
+        documents = [{"id": "a", "name": "Gearbox"}, {"id": "b", "name": "Housing"}]
+        names = {doc["id"]: doc["name"] for doc in documents}
+        adapter = {"adapter_session_id": adapter_id, "label": "Mac", "status": "connected"}
+        for active in ("a", "b", None, "a"):
+            await self.send(ws, "documents", documents=documents, active_document_id=active)
             await self.wait_for(lambda: session.snapshot and session.snapshot.active_document_id == active)
-            self.assertEqual(await self.get(), [
-                {"adapter_session_id": adapter_id, "label": "Mac", "status": "connected"}])
+            expected = adapter if active is None else {**adapter, "active_document_name": names[active]}
+            self.assertEqual(await self.get(), [expected])
+            self.assertEqual(await self.get("/adapters/" + adapter_id), expected)
         await ws.close()
         await self.wait_for(lambda: session.socket is None)
         self.assertEqual(await self.get(), [])
-        self.assertEqual((await self.get("/adapters/" + adapter_id))["status"], "disconnected")
+        self.assertEqual(await self.get("/adapters/" + adapter_id), {**adapter, "status": "disconnected"})
 
     async def test_authenticated_replacement_and_distinct_sessions(self):
         first, identity = await self.register()

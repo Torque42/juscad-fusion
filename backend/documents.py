@@ -21,6 +21,10 @@ class DocumentInventory(BaseModel):
     active_document_id: str | None
     documents: list[Document]
 
+    @property
+    def active_document(self) -> Document | None:
+        return next((doc for doc in self.documents if doc.id == self.active_document_id), None)
+
     @model_validator(mode="after")
     def check_ids(self):
         ids = {doc.id for doc in self.documents}

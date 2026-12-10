@@ -1,7 +1,7 @@
 import "./style.css";
 import {active, renderTurn, unchangedFinishedTurn, type Turn} from "./chat";
 
-type Adapter = {adapter_session_id: string; label: string; active_run_id?: string};
+type Adapter = {adapter_session_id: string; label: string; active_run_id?: string; active_document_name?: string};
 type Recent = {conversation_id: string; title: string; custom_title?: string | null; last_run_id: string};
 function el<T extends HTMLElement = HTMLElement>(id: string): T {
   return document.getElementById(id) as T;
@@ -9,6 +9,8 @@ function el<T extends HTMLElement = HTMLElement>(id: string): T {
 const select = el<HTMLSelectElement>("adapter"), prompt = el<HTMLTextAreaElement>("prompt");
 const form = el<HTMLFormElement>("form"), send = el<HTMLButtonElement>("send"), stop = el<HTMLButtonElement>("stop");
 const feed = el("feed"), turns = el("turns"), error = el("error"), connection = el("connection");
+const activeDesign = el("active-design"), activeDesignLabel = el("active-design-label");
+const activeDesignName = el("active-design-name");
 const chatSearch = el<HTMLInputElement>("chat-search"), searchStatus = el("chat-search-status");
 const chatList = el("chats"), chatActions = el("chat-actions");
 const actionStatus = el("chat-action-status"), renameChat = el<HTMLButtonElement>("rename-chat");
@@ -113,6 +115,14 @@ function controls() {
   send.hidden = current;
   send.disabled = sending || current || !loaded || !online || !adapter || elsewhere || !prompt.value.trim();
   el("dot").classList.toggle("connected", online && !!adapter);
+  const designName = online ? adapter?.active_document_name : undefined;
+  const hasDesign = designName !== undefined;
+  const designStatus = online && adapter ? (hasDesign ? designName.trim() || "Unnamed design" : "No active design") : "";
+  if (activeDesignLabel.hidden === hasDesign) {
+    activeDesignLabel.hidden = !hasDesign;
+    activeDesign.title = hasDesign ? "Current Fusion design" : "";
+  }
+  if (activeDesignName.textContent !== designStatus) activeDesignName.textContent = designStatus;
   connection.textContent = loadingHistory && !loaded ? "Opening chat…" : !online ? discoveryError || "Connecting to the backend…" : streamOffline ? "Reconnecting to live updates…" :
     select.value && !adapter ? "Fusion disconnected. Waiting for reconnection or another instance." :
     !adapters.length ? "Waiting for Fusion. Start the JusCAD adapter in Fusion to connect." :

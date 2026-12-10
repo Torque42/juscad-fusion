@@ -36,6 +36,7 @@ class AdapterInfo(BaseModel):
     adapter_session_id: str
     label: str
     active_run_id: str | None = None
+    active_document_name: str | None = None
     status: Literal["connected", "disconnected"]
 
 
@@ -63,9 +64,11 @@ class Session:
             self.pending.events.put_nowait(None)
 
     def info(self, active_run_id=None):
-        ready = self.socket is not None and self.snapshot is not None
+        snapshot = self.snapshot if self.socket is not None else None
+        document = snapshot.active_document if snapshot is not None else None
         return AdapterInfo(adapter_session_id=self.id, label=self.label, active_run_id=active_run_id,
-                           status="connected" if ready else "disconnected")
+                           active_document_name=document.name if document is not None else None,
+                           status="connected" if snapshot is not None else "disconnected")
 
 
 async def receive(socket):
@@ -158,7 +161,8 @@ def create_app():
         if session.socket is None or session.snapshot is None:
             raise HTTPException(409, "Adapter disconnected")
         snapshot = session.snapshot
-        starting = next(((d.id, d.name) for d in snapshot.documents if d.id == snapshot.active_document_id), None)
+        document = snapshot.active_document
+        starting = (document.id, document.name) if document is not None else None
         run = await app.state.store.reserve(session.id, snapshot.active_document_id,
                                             request.prompt, request.conversation_id,
                                             diagnostics={"pilot_request_id": http.state.request_id,
