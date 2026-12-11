@@ -1,4 +1,5 @@
-import MarkdownIt from "markdown-it";
+import "katex/dist/katex.min.css";
+import {answerMarkdown} from "./answer-markdown";
 
 type Reading = {expression: string; value: number; unit: string | null};
 type EditWarning = {
@@ -27,7 +28,6 @@ function turnRevision(turn: Turn) {
 export function unchangedFinishedTurn(article: HTMLElement | undefined, turn: Turn) {
   return !active(turn) && article?.dataset.run === turn.run_id && article.dataset.revision === turnRevision(turn);
 }
-const markdown = new MarkdownIt({html: false}).disable("image");
 const phases: Record<string, string> = {
   running: "Thinking…", waiting_for_fusion: "Waiting for Fusion to reconnect…",
   canceling: "Stopping after the current tool call…", canceled: "Stopped",
@@ -214,7 +214,7 @@ function toolActivity(turn: Turn, live: boolean, current: ToolCall | undefined, 
 }
 
 export function renderAnswer(answer: HTMLElement, source: string, preview = false) {
-  answer.innerHTML = markdown.render(source);
+  answer.innerHTML = answerMarkdown.render(source);
   for (const link of answer.querySelectorAll("a")) {
     if (preview) link.replaceWith(...link.childNodes);
     else {

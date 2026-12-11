@@ -25,6 +25,7 @@
 - The Pilot polls the adapter and recent-chat lists every two seconds after each refresh completes. It submits and cancels runs over HTTP. Each tab viewing an active run receives its persisted state and subsequent updates through Server-Sent Events keyed by `run_id`. Closing a browser tab leaves the run and its reservation alive. If the Pilot loses the submission acknowledgment, it retains the draft. The engineer can check recent chats and explicitly resend.
 - The Pilot streams model text tagged as a final answer. An untagged final answer appears when the run completes. Reconnecting restores the preview, completion replaces it with the saved answer, and stopping or failing clears it.
 - Tool rows stay visible in order while the agent works and show their resolved target designs when available. **Thinking…** appears between calls, and required Fusion decisions appear inline. When the answer starts, the rows fold into an expandable summary and preserve open details.
+- The Pilot renders inline and display math in saved and streaming answers. **Copy response** preserves the original Markdown.
 
 ## Adapter sessions, documents, and tool calls
 

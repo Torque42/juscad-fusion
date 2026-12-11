@@ -79,6 +79,8 @@ article{padding:9px 0 25px}
 .response pre,details pre,.response table{overflow:auto;max-width:100%}
 .response table{display:block;border-collapse:collapse}
 .response td,.response th{padding:5px 10px;border:1px solid var(--border);text-align:left}
+.response .katex-display{overflow-x:auto;max-width:100%}
+.response .katex-display>.katex{width:max-content;min-width:100%}
 code,pre{font: .9em/1.5 AdwaitaMono,monospace}
 .response pre,details pre{background:var(--canvas);padding:12px;border-radius:4px}
 .response blockquote{margin:10px 0;border-left:3px solid var(--accent);padding-left:12px}
