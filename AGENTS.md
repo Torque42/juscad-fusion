@@ -3,10 +3,15 @@
 - Get the user's explicit approval before writing code.
 - Discuss the work thoroughly with the user and settle important decisions together before implementation.
 - When proposing or implementing Fusion tools, consult the Fusion Mac demo (`../juscad-fusion-mac-demo`). Look at its tool catalogue for capability ideas and read the relevant native Fusion implementation and tests for API usage and known edge cases. Carry forward what fits the production harness.
-- Use Codex and OpenClaw as references when deciding which capabilities to add, with the Pilot as the current priority. Read the relevant public source code and tests in both projects to understand how the features work. Use documentation to supplement the code and carry forward patterns that fit JusCAD.
 - Base design discussions and implementation decisions on what makes the production harness capable, correct, and fast for engineers using Fusion. Favor simplicity where it serves that goal. Define the intended behavior independently of planned tests, demos, and fixtures. Derive tests from that behavior and revise them when it changes.
 - Keep `SPECS.md` concise and current. Record agreed software specifications and indicate which are implemented and which are pending.
 - Show the user the proposed change and get permission before creating or updating `SPECS.md`.
+
+## Codex and OpenCode references
+
+- Draw on Codex and OpenCode for behavior and implementation across the entire JusCAD harness. Check both projects for comparable approaches before making decisions. Read the relevant source code closely, including callers and tests where they explain the behavior. Use documentation, issue discussions, and other research alongside the code.
+- If either project offers a reasonably applicable approach, discuss it with the user even for a small decision. Get the user's agreement before adopting it, adapting it, or choosing another approach. When neither project offers an applicable precedent, handle routine choices directly and bring important decisions to the user.
+- Batch related decisions. For each one, show the applicable Codex and OpenCode approaches with source links, compare them with the JusCAD-specific options, and give a recommendation. Present shared approaches once and link both implementations.
 
 ## Worker workflow
 
