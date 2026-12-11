@@ -2,6 +2,7 @@ import "./style.css";
 import {active, renderAnswer, renderTurn, unchangedFinishedTurn, type Turn} from "./chat";
 import {createModelMenu, type ModelChoice} from "./model-menu";
 import {createImageComposer, encodeImages, type ChatImage} from "./chat-images";
+import {chatMarkdown, chatMarkdownFilename} from "./chat-export";
 
 type Adapter = {adapter_session_id: string; label: string; active_run_id?: string; active_document_name?: string};
 type Recent = {conversation_id: string; title: string; custom_title?: string | null; last_run_id: string; updated_at?: string};
@@ -27,6 +28,7 @@ const chatSearch = el<HTMLInputElement>("chat-search"), searchStatus = el("chat-
 const chatList = el("chats"), chatActions = el("chat-actions");
 const actionStatus = el("chat-action-status"), renameChat = el<HTMLButtonElement>("rename-chat");
 const copyChatLink = el<HTMLButtonElement>("copy-chat-link");
+const downloadChat = el<HTMLButtonElement>("download-chat");
 const renameDialog = el<HTMLDialogElement>("rename-dialog"), renameForm = el<HTMLFormElement>("rename-form");
 const renameTitle = el<HTMLInputElement>("rename-title"), renameSave = el<HTMLButtonElement>("rename-save");
 const renameCancel = el<HTMLButtonElement>("rename-cancel"), renameError = el("rename-error");
@@ -45,8 +47,8 @@ let modelRefreshAt = 0;
 let submittedPrompts: SubmittedPrompt[] = [];
 let recalledPrompt: {runId: string; value: string} | undefined;
 let routeVersion = 0;
-let titleVersion = 0, currentTitleVersion = 0, renameDialogVersion = 0, copyNoticeTimer: number | undefined;
-let copyVersion = 0;
+let titleVersion = 0, currentTitleVersion = 0, renameDialogVersion = 0, actionNoticeTimer: number | undefined;
+let actionNoticeVersion = 0;
 let renameInFlight = false;
 let currentCustomTitle: string | null = null;
 let actionTarget: Recent | null = null, actionTrigger: HTMLButtonElement | null = null;
@@ -741,11 +743,17 @@ renameForm.onsubmit = async event => {
   }
 };
 
+function showActionNotice(message: string) {
+  window.clearTimeout(actionNoticeTimer);
+  actionStatus.textContent = message;
+  actionNoticeTimer = window.setTimeout(() => { actionStatus.textContent = ""; }, 4000);
+}
+
 copyChatLink.onclick = async () => {
   if (!actionTarget) return;
   const id = actionTarget.conversation_id;
   const version = routeVersion;
-  const copy = ++copyVersion;
+  const notice = ++actionNoticeVersion;
   closeChatActions(true);
   let message = "Link copied";
   try {
@@ -754,10 +762,41 @@ copyChatLink.onclick = async () => {
     message = id === chat ? "Couldn’t copy the link. Copy it from the address bar."
       : "Couldn’t copy the link. Open the chat to copy its URL.";
   }
-  if (version !== routeVersion || copy !== copyVersion) return;
-  window.clearTimeout(copyNoticeTimer);
-  actionStatus.textContent = message;
-  copyNoticeTimer = window.setTimeout(() => { actionStatus.textContent = ""; }, 4000);
+  if (version === routeVersion && notice === actionNoticeVersion) showActionNotice(message);
+};
+
+downloadChat.onclick = async () => {
+  const target = actionTarget;
+  if (!target || downloadChat.disabled) return;
+  const version = routeVersion;
+  const notice = ++actionNoticeVersion;
+  closeChatActions(true);
+  downloadChat.disabled = true;
+  let message = "Download started.";
+  try {
+    const history = await request<Turn[]>("/conversations/" + encodeURIComponent(target.conversation_id), {
+      signal: AbortSignal.timeout(10000),
+    });
+    const name = history[0].conversation_title ?? chatTitle(history[0].prompt);
+    const file = new Blob([chatMarkdown(name, history)], {type: "text/markdown;charset=utf-8"});
+    const href = URL.createObjectURL(file);
+    const link = document.createElement("a");
+    link.href = href;
+    link.download = chatMarkdownFilename(name);
+    link.hidden = true;
+    document.body.append(link);
+    try {
+      link.click();
+    } finally {
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(href), 30000);
+    }
+  } catch {
+    message = "Couldn’t download the chat. Try again.";
+  } finally {
+    downloadChat.disabled = false;
+  }
+  if (version === routeVersion && notice === actionNoticeVersion) showActionNotice(message);
 };
 
 async function loadChat(id: string) {
@@ -1055,7 +1094,7 @@ function openChat(id: string | null) {
   closeChatActions();
   renameDialogVersion++;
   closeRenameDialog();
-  window.clearTimeout(copyNoticeTimer);
+  window.clearTimeout(actionNoticeTimer);
   actionStatus.textContent = "";
   latest = undefined;
   watch();
