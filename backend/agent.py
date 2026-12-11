@@ -1194,8 +1194,9 @@ async def execute(store, session, run, name, args, target_name=None, assistant_t
             session.pending = None
 
 
-async def run_agent(store, client, model, session, run, prompt, starting_document=None, *, allow_activation=False):
-    reasoning = {"reasoning": {"effort": "medium"}} if model == "gpt-6.2-sol" else {}
+async def run_agent(store, client, model, session, run, prompt, starting_document=None, *,
+                    reasoning_effort=None, allow_activation=False):
+    reasoning = {"reasoning": {"effort": reasoning_effort}} if reasoning_effort is not None else {}
     try:
         known_documents = {}
         known_refs = set()

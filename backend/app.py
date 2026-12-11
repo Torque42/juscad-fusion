@@ -26,7 +26,9 @@ from .provider_trace import TracedModelClient
 from .store import RunStore, normalize_chat_title
 
 log = logging.getLogger("uvicorn.error.juscad")
-MODEL_LABELS = {"gpt-6.2-sol": "Sol", "gpt-6.2-astra": "Astra"}
+MODEL_LABELS = {"gpt-6.2-sol": "GPT-6.2 Sol", "gpt-6.2-astra": "GPT-6.2 Astra"}
+REASONING_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+DEFAULT_REASONING_EFFORT = "medium"
 
 
 class ProtocolError(ValueError):
@@ -47,6 +49,7 @@ class Submission(BaseModel):
     conversation_id: str | None = Field(default=None, min_length=1, max_length=128)
     prompt: str = Field(min_length=1, max_length=32000)
     model: str | None = Field(default=None, min_length=1, max_length=128)
+    reasoning_effort: str | None = Field(default=None, min_length=1, max_length=16)
 
 
 @dataclass
@@ -145,9 +148,13 @@ def create_app():
 
     @app.get("/models")
     async def list_models():
-        return {"default_model": app.state.model, "models": [
-            {"id": model, "label": MODEL_LABELS.get(model, model)} for model in app.state.selectable_models
-        ]}
+        models = []
+        for model in app.state.selectable_models:
+            choice = {"id": model, "label": MODEL_LABELS.get(model, model)}
+            if model in MODEL_LABELS:
+                choice.update(reasoning_efforts=REASONING_EFFORTS, default_reasoning_effort=DEFAULT_REASONING_EFFORT)
+            models.append(choice)
+        return {"default_model": app.state.model, "models": models}
 
     @app.get("/adapters/{session_id}", response_model_exclude_none=True)
     async def get_adapter(session_id: str) -> AdapterInfo:
@@ -164,6 +171,11 @@ def create_app():
         model = request.model if request.model is not None else app.state.model
         if model not in app.state.selectable_models:
             raise HTTPException(422, "Choose an available model.")
+        effort = request.reasoning_effort
+        if effort is not None and (model not in MODEL_LABELS or effort not in REASONING_EFFORTS):
+            raise HTTPException(422, "Choose an available reasoning effort for this model.")
+        if effort is None and model in MODEL_LABELS:
+            effort = DEFAULT_REASONING_EFFORT
         if app.state.store is None or app.state.provider is None:
             raise HTTPException(503, "Run submission requires DATABASE_URL and OPENAI_API_KEY")
         session = sessions.get(request.adapter_session_id)
@@ -180,17 +192,20 @@ def create_app():
                                             request.prompt, request.conversation_id,
                                             diagnostics={"pilot_request_id": http.state.request_id,
                                                          "backend_build": BACKEND_BUILD, "adapter_build": session.adapter_build,
-                                                         "fusion_version": session.fusion_version, "model": model})
+                                                         "fusion_version": session.fusion_version, "model": model,
+                                                         "reasoning_effort": effort})
         if run is None:
             raise HTTPException(409, "Conversation or adapter busy" if request.conversation_id else "Adapter busy")
         event("run.accepted", request_id=http.state.request_id, run_id=run,
-              conversation_id=request.conversation_id or run, adapter_session_id=session.id, model=model)
+              conversation_id=request.conversation_id or run, adapter_session_id=session.id,
+              model=model, reasoning_effort=effort)
         task = asyncio.create_task(run_agent(app.state.store, app.state.provider, model,
-                                             session, run, request.prompt, starting,
+                                             session, run, request.prompt, starting, reasoning_effort=effort,
                                              allow_activation=http.headers.get("X-JusCAD-Activation") == "1"))
         tasks[run] = task
         task.add_done_callback(lambda _: tasks.pop(run, None))
-        return {"run_id": run, "conversation_id": request.conversation_id or run, "requested_model": model}
+        return {"run_id": run, "conversation_id": request.conversation_id or run,
+                "requested_model": model, "requested_reasoning_effort": effort}
 
     @app.get("/conversations")
     async def conversations():

@@ -585,6 +585,7 @@ class RunStore:
                     CASE WHEN cancel_requested AND status IN ('running','waiting_for_fusion')
                          THEN 'canceling' ELSE status END AS status,
                     answer, error, created_at, updated_at, diagnostics->>'model' AS requested_model,
+                    diagnostics->>'reasoning_effort' AS requested_reasoning_effort,
                     CASE WHEN answer IS NOT NULL THEN (
                         SELECT CASE WHEN outcome->>'status' = 'completed' AND outcome->'calls' = '[]'::jsonb
                                     THEN outcome->>'model' END

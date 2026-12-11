@@ -58,7 +58,23 @@
       <div id="composer-context">
         <svg aria-hidden="true"><use href="#design"/></svg>
         <div id="active-design" role="status"><span id="active-design-label" hidden>Current Fusion design · </span><span id="active-design-name"></span></div>
-        <select id="model-picker" aria-label="Model for next message" hidden></select>
+        <button id="run-settings-button" type="button" popovertarget="run-settings" aria-haspopup="menu" aria-expanded="false" aria-controls="model-menu" hidden>
+          <span id="settings-model"></span><span id="settings-effort"></span>
+        </button>
+        <div id="run-settings" popover="auto">
+          <div id="model-menu" class="settings-panel" role="menu" aria-label="Model">
+            <div class="settings-heading" aria-hidden="true">Model</div>
+            <div id="model-options" role="group"></div>
+            <button id="open-effort" type="button" role="menuitem" tabindex="-1" aria-haspopup="menu" aria-expanded="false" aria-controls="effort-menu">
+              <span>Effort</span><span id="menu-effort-value" class="settings-detail"></span><span class="settings-arrow" aria-hidden="true"></span>
+            </button>
+          </div>
+          <div id="effort-menu" class="settings-panel" role="menu" aria-label="Reasoning effort" aria-describedby="effort-hint" hidden>
+            <button id="effort-back" type="button" role="menuitem" tabindex="-1"><span aria-hidden="true">‹</span> Back to models</button>
+            <p id="effort-hint" class="settings-heading">Higher effort can take longer and use more tokens.</p>
+            <div id="effort-options" role="group"></div>
+          </div>
+        </div>
       </div>
     </footer>
     <dialog id="rename-dialog" aria-labelledby="rename-heading">

@@ -52,11 +52,14 @@ class RunTests(BackendServerCase):
         self.addCleanup(env.stop)
         await super().asyncSetUp()
 
-    async def submit(self, adapter, prompt="What design is active?", conversation=None, *, allow_activation=False, model=None):
+    async def submit(self, adapter, prompt="What design is active?", conversation=None, *,
+                     allow_activation=False, model=None, reasoning_effort=None):
         def send():
             payload = {"adapter_session_id": adapter, "prompt": prompt, "conversation_id": conversation}
             if model is not None:
                 payload["model"] = model
+            if reasoning_effort is not None:
+                payload["reasoning_effort"] = reasoning_effort
             body = json.dumps(payload).encode()
             headers = {"Content-Type": "application/json"}
             if allow_activation:
@@ -169,38 +172,47 @@ class RunTests(BackendServerCase):
 
     async def test_model_allowlist_pins_each_run_and_reports_the_provider_model(self):
         sol, astra = "gpt-6.2-sol", "gpt-6.2-astra"
+        controls = {"reasoning_efforts": ["low", "medium", "high", "xhigh", "max"],
+                    "default_reasoning_effort": "medium"}
         self.assertEqual(await self.get("/models"), {"default_model": sol, "models": [
-            {"id": sol, "label": "Sol"}, {"id": astra, "label": "Astra"},
+            {"id": sol, "label": "GPT-6.2 Sol", **controls}, {"id": astra, "label": "GPT-6.2 Astra", **controls},
         ]})
         ws, _, adapter = await self.connect_design()
         self.assertEqual(await self.submit(adapter, model="unlisted"),
                          (422, {"detail": "Choose an available model."}))
+        self.assertEqual(await self.submit(adapter, model=astra, reasoning_effort="none"),
+                         (422, {"detail": "Choose an available reasoning effort for this model."}))
         self.assertEqual(await self.get("/conversations"), [])
 
-        code, first = await self.submit(adapter, model=astra)
+        code, first = await self.submit(adapter, model=astra, reasoning_effort="xhigh")
         self.assertEqual(code, 202)
         async with asyncio.timeout(5):
             cmd = json.loads(await ws.recv())
         run = first["run_id"]
         self.assertEqual(first["requested_model"], astra)
+        self.assertEqual(first["requested_reasoning_effort"], "xhigh")
         running = await self.get("/runs/" + run)
         self.assertEqual(running["requested_model"], astra)
+        self.assertEqual(running["requested_reasoning_effort"], "xhigh")
         self.assertIsNone(running["response_model"])
-        self.assertEqual((await self.submit(adapter, model=sol))[0], 409)
+        self.assertEqual((await self.submit(adapter, model=sol, reasoning_effort="low"))[0], 409)
         await self.send(ws, "tool_result", run_id=run, tool_call_id=cmd["tool_call_id"], result={"name": "Gear"})
         await self.state(run, "completed")
         trace = await inspect_trace(Namespace(run_id=run, full=True))
         requests = [json.loads(attempt["request_body"]) for attempt in trace["provider_attempts"]]
         self.assertEqual([request["model"] for request in requests], [astra, astra])
+        self.assertEqual([request["reasoning"]["effort"] for request in requests], ["xhigh", "xhigh"])
 
         chat = first["conversation_id"]
         code, second = await self.submit(adapter, "trace retry", chat)
         self.assertEqual(code, 202)
         self.assertEqual(second["requested_model"], sol)
+        self.assertEqual(second["requested_reasoning_effort"], "medium")
         await self.state(second["run_id"], "completed")
         turns = await self.get("/conversations/" + chat)
         self.assertEqual([(turn["requested_model"], turn["response_model"]) for turn in turns],
                          [(astra, astra), (sol, sol + "-fixture-revision")])
+        self.assertEqual([turn["requested_reasoning_effort"] for turn in turns], ["xhigh", "medium"])
 
     async def test_provider_trace_records_each_retry_and_exact_unparsed_bodies(self):
         _, _, adapter = await self.connect_design()
