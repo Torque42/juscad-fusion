@@ -3,7 +3,13 @@ import {active, renderAnswer, renderTurn, unchangedFinishedTurn, type Turn} from
 import {createModelMenu, type ModelChoice} from "./model-menu";
 
 type Adapter = {adapter_session_id: string; label: string; active_run_id?: string; active_document_name?: string};
-type Recent = {conversation_id: string; title: string; custom_title?: string | null; last_run_id: string};
+type Recent = {conversation_id: string; title: string; custom_title?: string | null; last_run_id: string; updated_at?: string};
+type Sidebar = {
+  chats: Recent[];
+  current_archived: boolean | null;
+  current_last_run_id: string | null;
+  archive_revision: string;
+};
 type ModelCatalogue = {default_model: string; models: ModelChoice[]};
 type SubmittedPrompt = Pick<Turn, "run_id" | "prompt">;
 function el<T extends HTMLElement = HTMLElement>(id: string): T {
@@ -21,6 +27,12 @@ const copyChatLink = el<HTMLButtonElement>("copy-chat-link");
 const renameDialog = el<HTMLDialogElement>("rename-dialog"), renameForm = el<HTMLFormElement>("rename-form");
 const renameTitle = el<HTMLInputElement>("rename-title"), renameSave = el<HTMLButtonElement>("rename-save");
 const renameCancel = el<HTMLButtonElement>("rename-cancel"), renameError = el("rename-error");
+const archiveChat = el<HTMLButtonElement>("archive-chat"), restoreCurrent = el<HTMLButtonElement>("restore-current-chat");
+const layout = el("layout"), settingsPage = el("settings-page"), settingsButton = el("settings-button");
+const archivesNav = el<HTMLAnchorElement>("archives-nav"), archivesSearch = el<HTMLInputElement>("archives-search");
+const archivesList = el("archives-list"), archivesStatus = el("archives-status"), archivesEmpty = el("archives-empty");
+const retryArchives = el("retry-archives");
+const archiveDate = new Intl.DateTimeFormat(undefined, {dateStyle:"medium", timeStyle:"short"});
 const url = (id: string) => "/?chat=" + encodeURIComponent(id);
 let chat: string | null = null, latest: Turn | undefined;
 let modelCatalogue: ModelCatalogue | undefined;
@@ -36,6 +48,11 @@ let renameInFlight = false;
 let currentCustomTitle: string | null = null;
 let actionTarget: Recent | null = null, actionTrigger: HTMLButtonElement | null = null;
 let renameTarget: string | null = null;
+let currentArchived: boolean | undefined;
+let archiveVersion = 0, archiveChange = false;
+let lastArchiveRevision: string | undefined;
+let archivesRequest: AbortController | undefined;
+let feedScrollBeforeSettings: number | undefined;
 let adapters: Adapter[] = [], recents: Recent[] = [], online = false, loaded = false;
 let searchMatches: Recent[] | null = null;
 let searchRequest: AbortController | undefined, searchTimer: number | undefined;
@@ -59,7 +76,8 @@ window.addEventListener("unhandledrejection", e => {
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const method = init?.method ?? "GET";
-  const polling = path === "/adapters" || path === "/conversations";
+  const polling = method === "GET" && (path === "/adapters" || path === "/conversations/sidebar" ||
+    path.startsWith("/conversations/sidebar?"));
   const headers = new Headers(init?.headers);
   const request_id = Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, "0")).join("");
   headers.set("X-Request-ID", request_id);
@@ -131,7 +149,7 @@ function composerModel() {
 }
 function modelControls() {
   const {model, effort} = composerModel();
-  modelMenu.update(modelCatalogue?.models ?? [], model, effort, !sending && online && loaded);
+  modelMenu.update(modelCatalogue?.models ?? [], model, effort, !currentArchived && !sending && online && loaded);
 }
 
 function controls() {
@@ -139,15 +157,21 @@ function controls() {
   const current = active(latest);
   const busy = adapter?.active_run_id;
   const elsewhere = !!busy && busy !== latest?.run_id;
-  el("busy").hidden = !elsewhere;
+  el("busy").hidden = currentArchived || !elsewhere;
   renameChat.disabled = !online || renameInFlight;
+  archiveChat.disabled = !online || archiveChange;
+  restoreCurrent.disabled = !online || archiveChange;
   if (elsewhere) el<HTMLAnchorElement>("active").href = "/?run=" + encodeURIComponent(busy);
-  select.disabled = current || sending || !loaded;
+  select.disabled = !!currentArchived || current || sending || !loaded;
   prompt.readOnly = sending;
   stop.hidden = !current;
   stop.disabled = stopping || latest?.status === "canceling";
   send.hidden = current;
-  send.disabled = sending || current || !loaded || !online || !adapter || elsewhere || !prompt.value.trim();
+  send.disabled = !!currentArchived || sending || current || !loaded || !online || !adapter || elsewhere || !prompt.value.trim();
+  el("archived-chat").hidden = !currentArchived;
+  const revealingComposer = !currentArchived && form.hidden;
+  form.hidden = el("composer-context").hidden = !!currentArchived;
+  if (revealingComposer) fit();
   el("dot").classList.toggle("connected", online && !!adapter);
   const designName = online ? adapter?.active_document_name : undefined;
   const hasDesign = designName !== undefined;
@@ -159,6 +183,7 @@ function controls() {
   if (activeDesignName.textContent !== designStatus) activeDesignName.textContent = designStatus;
   modelControls();
   connection.textContent = loadingHistory && !loaded ? "Opening chat…" : !online ? discoveryError || "Connecting to the backend…" : streamOffline ? "Reconnecting to live updates…" :
+    currentArchived ? "" :
     select.value && !adapter ? "Fusion disconnected. Waiting for reconnection or another instance." :
     !adapters.length ? "Waiting for Fusion. Start the JusCAD adapter in Fusion to connect." :
     !adapter ? "Choose a Fusion instance above to send a message." : sending ? "Sending…" : "";
@@ -299,9 +324,9 @@ function focusChatRow(id: string, control: "a" | "button") {
 function renderChatList() {
   // Keep the open menu and its row mounted until the engineer finishes with it.
   if (actionTrigger) return;
-  const list = searchMatches ?? recents;
-  const current = chat && loaded && !list.some(item => item.conversation_id === chat)
-    ? {conversation_id: chat, title: el("title").textContent!, custom_title: currentCustomTitle, last_run_id: latest!.run_id}
+  const list = (searchMatches ?? recents).filter(item => !currentArchived || item.conversation_id !== chat);
+  const current = chat && loaded && latest && !currentArchived && !list.some(item => item.conversation_id === chat)
+    ? {conversation_id: chat, title: el("title").textContent!, custom_title: currentCustomTitle, last_run_id: latest.run_id}
     : null;
   const stamp = JSON.stringify([chat, current, list.map(c => [c.conversation_id, c.title, c.custom_title])]);
   if (stamp === lastList) return;
@@ -368,7 +393,7 @@ function chatTitle(prompt: string) {
 function title(text: string) {
   el("title").textContent = text;
   el("title").title = text;
-  document.title = text + " · JusCAD";
+  if (settingsPage.hidden) document.title = text + " · JusCAD";
 }
 
 function closeChatActions(restoreFocus = false) {
@@ -415,6 +440,204 @@ chatActions.addEventListener("keydown", event => {
 });
 chatList.addEventListener("scroll", () => closeChatActions(chatActions.contains(document.activeElement)));
 window.addEventListener("resize", () => closeChatActions(chatActions.contains(document.activeElement)));
+
+async function changeArchive(id: string, archived: boolean, status: HTMLElement) {
+  if (archiveChange) return;
+  const version = routeVersion;
+  archiveChange = true;
+  archivesList.querySelectorAll("button").forEach(button => button.disabled = true);
+  controls();
+  status.textContent = "";
+  const signal = AbortSignal.timeout(10000);
+  try {
+    await request("/conversations/" + encodeURIComponent(id) + "/archive", {
+      method: "PATCH", headers: {"Content-Type": "application/json"}, body: JSON.stringify({archived}), signal,
+    });
+    archiveVersion++;
+    if (archived) {
+      recents = recents.filter(item => item.conversation_id !== id);
+      if (searchMatches) searchMatches = searchMatches.filter(item => item.conversation_id !== id);
+      status.textContent = "Chat archived.";
+    }
+    if (chat === id) currentArchived = archived;
+    refreshChatSearch(true);
+    if (!settingsPage.hidden) void loadArchives();
+    void refresh();
+  } catch (failure) {
+    if (status !== error || version === routeVersion) {
+      status.textContent = signal.aborted || failure instanceof TypeError
+        ? "Couldn’t confirm the change. Check Archived chats in Settings before trying again."
+        : (failure as Error).message;
+    }
+  } finally {
+    archiveChange = false;
+    archivesList.querySelectorAll("button").forEach(button => button.disabled = false);
+    controls();
+  }
+}
+
+archiveChat.onclick = () => {
+  const id = actionTarget?.conversation_id;
+  if (!id) return;
+  closeChatActions(true);
+  void changeArchive(id, true, actionStatus);
+};
+restoreCurrent.onclick = async () => {
+  const id = chat;
+  if (!id) return;
+  await changeArchive(id, false, error);
+  if (id === chat && !currentArchived && settingsPage.hidden) prompt.focus();
+};
+
+function filterArchives() {
+  const query = archivesSearch.value.trim().toLocaleLowerCase().replace(/\s+/g, " ");
+  let matches = 0;
+  for (const row of archivesList.children as HTMLCollectionOf<HTMLElement>) {
+    row.hidden = !row.dataset.title?.includes(query);
+    if (!row.hidden) matches++;
+  }
+  archivesEmpty.hidden = matches > 0;
+  archivesEmpty.textContent = query && archivesList.children.length ? "No matching archived chats." : "No archived chats.";
+}
+
+async function loadArchives() {
+  archivesRequest?.abort();
+  archivesRequest = new AbortController();
+  const {signal} = archivesRequest;
+  retryArchives.hidden = true;
+  if (!archivesList.children.length && archivesEmpty.hidden) archivesStatus.textContent = "Loading archived chats…";
+  try {
+    const list = await request<Recent[]>("/conversations?archived=true", {
+      signal: AbortSignal.any([signal, AbortSignal.timeout(8000)]),
+    });
+    if (signal.aborted) return;
+    const focused = document.activeElement?.closest<HTMLElement>("li[data-chat-id]");
+    const restoreFocused = focused && document.activeElement instanceof HTMLButtonElement;
+    archivesList.replaceChildren(...list.map(item => {
+      const row = document.createElement("li");
+      const name = item.custom_title ?? item.title.trim().replace(/\s+/g, " ");
+      row.dataset.chatId = item.conversation_id;
+      row.dataset.title = name.toLocaleLowerCase();
+      const detail = document.createElement("div");
+      detail.className = "archive-detail";
+      const link = document.createElement("a");
+      link.href = url(item.conversation_id);
+      link.textContent = name;
+      link.setAttribute("aria-label", "Open " + name);
+      link.onclick = event => { navigateChat(event, link); };
+      detail.append(link);
+      if (item.updated_at) {
+        const date = new Date(item.updated_at);
+        if (Number.isFinite(date.getTime())) {
+          const time = document.createElement("time");
+          time.dateTime = date.toISOString();
+          time.textContent = archiveDate.format(date);
+          time.title = "Last chat activity";
+          detail.append(time);
+        }
+      }
+      const restore = document.createElement("button");
+      restore.type = "button";
+      restore.disabled = archiveChange;
+      restore.textContent = "Unarchive";
+      restore.setAttribute("aria-label", "Unarchive " + name);
+      restore.onclick = async () => {
+        await changeArchive(item.conversation_id, false, archivesStatus);
+        if (!settingsPage.hidden && document.activeElement === document.body) {
+          (restore.isConnected ? restore : archivesSearch).focus({preventScroll:true});
+        }
+      };
+      row.append(detail, restore);
+      return row;
+    }));
+    archivesStatus.textContent = "";
+    filterArchives();
+    if (focused) {
+      const row = archivesList.querySelector(`li[data-chat-id="${CSS.escape(focused.dataset.chatId!)}"]:not([hidden])`);
+      (row?.querySelector<HTMLElement>(restoreFocused ? "button:enabled" : "a") ?? archivesSearch).focus({preventScroll:true});
+    }
+  } catch (failure) {
+    if (!signal.aborted) {
+      archivesStatus.textContent = "Couldn’t load archived chats. " + (failure as Error).message;
+      retryArchives.hidden = false;
+    }
+  }
+}
+retryArchives.onclick = () => {
+  archivesSearch.focus({preventScroll:true});
+  void loadArchives();
+};
+archivesSearch.oninput = () => {
+  if (archivesList.children.length || !archivesEmpty.hidden) filterArchives();
+};
+
+function showSettings(open: boolean) {
+  if (open === !settingsPage.hidden) return;
+  if (open) {
+    closeChatActions();
+    modelMenu.dismiss();
+    renameDialogVersion++;
+    closeRenameDialog();
+    const atBottom = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 90;
+    feedScrollBeforeSettings = atBottom ? undefined : feed.scrollTop;
+  }
+  layout.hidden = open;
+  settingsPage.hidden = !open;
+  if (open) {
+    document.title = "Archived chats · JusCAD";
+    archivesNav.href = location.href;
+    archivesSearch.value = "";
+    archivesList.replaceChildren();
+    archivesEmpty.hidden = true;
+    el("settings-content").scrollTop = 0;
+    el("archives-heading").focus({preventScroll:true});
+    void loadArchives();
+  } else {
+    archivesRequest?.abort();
+    document.title = el("title").textContent + " · JusCAD";
+    fit();
+    feed.scrollTop = feedScrollBeforeSettings ?? feed.scrollHeight;
+  }
+}
+settingsButton.onclick = () => {
+  const target = new URL(location.href);
+  // The chat can acquire its ID while either history entry is current.
+  const settingsChatKey = "juscad.settings-chat." + crypto.randomUUID();
+  const state = {settingsChatKey};
+  history.replaceState(state, "");
+  target.searchParams.set("settings", "archived");
+  history.pushState(state, "", target);
+  showSettings(true);
+};
+archivesNav.onclick = event => {
+  if (!event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey) event.preventDefault();
+};
+function closeSettings() {
+  if (history.state?.settingsChatKey) {
+    history.back();
+    return;
+  }
+  const target = new URL(location.href);
+  target.searchParams.delete("settings");
+  history.replaceState(null, "", target);
+  showSettings(false);
+  focusSettingsButton();
+}
+el("close-settings").onclick = closeSettings;
+
+function focusSettingsButton() {
+  (settingsButton.getClientRects().length ? settingsButton : el("menu")).focus({preventScroll:true});
+}
+
+function replaceChatUrl(id: string) {
+  const target = new URL(location.href);
+  target.searchParams.delete("run");
+  target.searchParams.set("chat", id);
+  const key = history.state?.settingsChatKey;
+  if (key) sessionStorage.setItem(key, id);
+  history.replaceState(history.state, "", target);
+  if (!settingsPage.hidden) archivesNav.href = target.href;
+}
 
 function closeRenameDialog(restoreFocus = false) {
   const target = renameTarget;
@@ -534,6 +757,9 @@ async function loadChat(id: string) {
     submittedPrompts = history.map(({run_id, prompt}) => ({run_id, prompt}));
     latest = last;
     if (!loaded || active(last) || !select.value) restoreAdapter(last.adapter_session_id);
+    if (currentArchived === undefined) {
+      currentArchived = !!history[0].conversation_archived;
+    }
     loaded = true;
     if (titleAtStart === currentTitleVersion) {
       currentCustomTitle = history[0].conversation_title ?? null;
@@ -574,15 +800,28 @@ async function loadModels() {
 async function refresh() {
   // Capture the route before the fetch: a first submission can establish a chat meanwhile.
   const route = chat;
+  const version = routeVersion, archiveAtStart = archiveVersion;
   const titleAtStart = titleVersion;
   try {
-    const [instances, list] = await Promise.all([request<Adapter[]>("/adapters"), request<Recent[]>("/conversations")]);
+    const [instances, sidebar] = await Promise.all([
+      request<Adapter[]>("/adapters"),
+      request<Sidebar>("/conversations/sidebar" + (route ? "?current_id=" + encodeURIComponent(route) : "")),
+    ]);
+    const {chats: list, current_archived: archived, current_last_run_id: lastId, archive_revision: revision} = sidebar;
     adapters = instances;
     if (!online) diagnostic("backend.connected", {});
     online = true;
     showAdapters();
     const current = list.find(c => c.conversation_id === chat);
-    if (titleAtStart === titleVersion) {
+    const sameRoute = version === routeVersion && route === chat;
+    const archiveFresh = archiveAtStart === archiveVersion;
+    if (sameRoute && archiveFresh && archived !== null && currentArchived !== archived) {
+      const wasFocused = form.contains(document.activeElement) || document.activeElement === restoreCurrent;
+      currentArchived = archived;
+      controls();
+      if (wasFocused) (archived ? restoreCurrent : prompt).focus({preventScroll:true});
+    }
+    if (titleAtStart === titleVersion && archiveFresh) {
       recents = list;
       if (loaded && current?.custom_title && currentCustomTitle !== current.custom_title) {
         currentCustomTitle = current.custom_title;
@@ -590,9 +829,13 @@ async function refresh() {
       }
       renderChatList();
     }
-    const lastId = current?.last_run_id;
-    if (route && route === chat && !sending && !loadingHistory &&
-        (!loaded || (lastId && lastId !== latest?.run_id) || streamOffline)) {
+    if (archiveFresh && lastArchiveRevision !== revision) {
+      lastArchiveRevision = revision;
+      if (chatSearch.value.trim()) refreshChatSearch(true);
+      if (!settingsPage.hidden) void loadArchives();
+    }
+    if (route && sameRoute && !sending && !loadingHistory && archiveFresh &&
+        (!loaded || (lastId && lastId !== latest?.run_id) || (currentArchived && active(latest)) || streamOffline)) {
       await loadChat(route);
     }
   } catch (failure) {
@@ -637,7 +880,7 @@ form.onsubmit = async event => {
     if (selection.model?.id !== reply.requested_model) modelRefreshAt = 0;
     if (!chat) {
       chat = reply.conversation_id;
-      window.history.replaceState(null, "", url(chat));
+      replaceChatUrl(chat);
       title(chatTitle(text));
     }
     prompt.value = "";
@@ -721,7 +964,15 @@ function nav(toggle = false) {
 el("menu").onclick = () => nav(true);
 el("scrim").onclick = () => { nav(true); el("menu").focus(); };
 document.onkeydown = event => {
-  if (event.key !== "Escape" || renameDialog.open) return;
+  if (event.key !== "Escape" || renameDialog.open || event.defaultPrevented) return;
+  if (!settingsPage.hidden) {
+    event.preventDefault();
+    if (document.activeElement === archivesSearch && archivesSearch.value) {
+      archivesSearch.value = "";
+      archivesSearch.oninput?.(event);
+    } else closeSettings();
+    return;
+  }
   if (actionTrigger) {
     event.preventDefault();
     closeChatActions(true);
@@ -754,6 +1005,7 @@ function openChat(id: string | null) {
   submittedPrompts = [];
   recalledPrompt = undefined;
   currentCustomTitle = null;
+  currentArchived = undefined;
   closeChatActions();
   renameDialogVersion++;
   closeRenameDialog();
@@ -768,7 +1020,6 @@ function openChat(id: string | null) {
   error.textContent = "";
   select.value = "";
   prompt.value = sessionStorage.getItem(draftKey()) ?? "";
-  fit();
   renderChatList();
   if (id) {
     if (initial) {
@@ -783,38 +1034,60 @@ function openChat(id: string | null) {
     title("New chat");
   }
   controls();
+  fit();
 }
 
-el("sidebar").addEventListener("click", event => {
-  if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
-  const link = event.target instanceof Element ? event.target.closest<HTMLAnchorElement>("a[href]") : null;
-  if (!link) return;
+function navigateChat(event: MouseEvent, link: HTMLAnchorElement) {
+  if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return false;
   event.preventDefault();
+  const fromSettings = !settingsPage.hidden;
+  if (fromSettings) showSettings(false);
   if (mobile.matches && document.body.classList.contains("nav-open")) {
     nav(true);
     el("menu").focus();
   }
-  if (link.href === location.href) return;
-  window.history.pushState(null, "", link.href);
-  openChat(new URL(link.href).searchParams.get("chat"));
+  if (link.href !== location.href) {
+    const wasLegacy = new URLSearchParams(location.search).has("run");
+    window.history.pushState(null, "", link.href);
+    const id = new URL(link.href).searchParams.get("chat");
+    if (chat !== id || !routeVersion || wasLegacy) openChat(id);
+  }
+  if (fromSettings) el("title").focus({preventScroll:true});
+  return true;
+}
+el("sidebar").addEventListener("click", event => {
+  const link = event.target instanceof Element ? event.target.closest<HTMLAnchorElement>("a[href]") : null;
+  if (link) navigateChat(event, link);
 });
 
 async function readRoute() {
   const params = new URLSearchParams(location.search);
+  const key = history.state?.settingsChatKey;
+  const linkedChat = key ? sessionStorage.getItem(key) : null;
+  if (linkedChat && !params.has("chat")) {
+    replaceChatUrl(linkedChat);
+    params.delete("run");
+    params.set("chat", linkedChat);
+  }
+  const settingsOpen = params.get("settings") === "archived";
+  const returning = settingsPage.hidden === false && !settingsOpen;
+  showSettings(settingsOpen);
   const legacy = params.get("run");
   if (legacy && !params.has("chat")) {
     const version = ++routeVersion;
     try {
       const turn = await request<Turn>("/runs/" + encodeURIComponent(legacy));
-      if (version !== routeVersion) return;
-      window.history.replaceState(null, "", url(turn.conversation_id));
+      if (version !== routeVersion || new URLSearchParams(location.search).get("run") !== legacy) return;
+      replaceChatUrl(turn.conversation_id);
       openChat(turn.conversation_id);
     } catch (failure) {
       if (version === routeVersion) error.textContent = (failure as Error).message;
     }
   } else {
-    openChat(params.get("chat"));
+    const id = params.get("chat");
+    if (chat !== id || !routeVersion) openChat(id);
   }
+  if (returning) focusSettingsButton();
 }
 window.addEventListener("popstate", () => { void readRoute(); });
 void readRoute();

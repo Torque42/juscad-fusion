@@ -1932,6 +1932,65 @@ class RunTests(BackendServerCase):
         next_run = await store.reserve("two", None, "next", first)
         self.assertEqual((await store.get(next_run))["conversation_id"], first)
 
+    async def test_archive_chat_preserves_history_and_blocks_submission(self):
+        _, _, adapter = await self.connect_design()
+        store = self.app.state.store
+        chat = await store.reserve(adapter, "a", "Keeper bracket")
+        path = "/conversations/" + chat
+
+        async with httpx2.AsyncClient(base_url="http://" + self.address) as client:
+            async def archive(archived):
+                return await client.patch(path + "/archive", json={"archived": archived})
+
+            self.assertEqual((await archive(True)).status_code, 409)
+            await store.run_state(chat, "completed", answer="Original answer")
+            followup = await store.reserve(adapter, "a", "Confirm thickness", chat)
+            await store.run_state(followup, "completed", answer="Follow-up answer")
+            await store.rename_conversation(chat, "Bracket check")
+            original = await self.get(path)
+            sidebar_path = "/conversations/sidebar?current_id=" + chat
+            before_revision = (await self.get(sidebar_path))["archive_revision"]
+            self.assertEqual((await client.patch(path + "/archive", json={"archived": "true"})).status_code, 422)
+            self.assertEqual((await client.patch(f"/conversations/{followup}/archive",
+                                                 json={"archived": True})).status_code, 404)
+            self.assertEqual((await archive(True)).json(), {"archived": True})
+            self.assertEqual((await archive(True)).json(), {"archived": True})
+            self.assertEqual(await self.get("/conversations"), [])
+            archived = await self.get("/conversations?archived=true")
+            self.assertEqual([(row["conversation_id"], row["title"], row["last_run_id"]) for row in archived],
+                             [(chat, "Bracket check", followup)])
+            self.assertEqual((await client.post("/conversations/search", json={"query": "Bracket"})).json(), [])
+            sidebar = await self.get(sidebar_path)
+            archived_revision = sidebar.pop("archive_revision")
+            self.assertNotEqual(before_revision, archived_revision)
+            self.assertEqual(sidebar, {"chats": [], "current_archived": True, "current_last_run_id": followup})
+            self.assertEqual((await archive(True)).json(), {"archived": True})
+            self.assertEqual((await self.get(sidebar_path))["archive_revision"], archived_revision)
+            self.assertEqual(await self.get(path), [{**original[0], "conversation_archived": True}, original[1]])
+            self.assertEqual(await self.submit(adapter, "New question", chat),
+                             (409, {"detail": "Restore this chat before sending a message."}))
+            self.assertEqual((await archive(False)).json(), {"archived": False})
+            self.assertEqual((await archive(False)).json(), {"archived": False})
+            self.assertEqual(await self.get(path), original)
+            self.assertEqual(await self.get("/conversations?archived=true"), [])
+            sidebar = await self.get(sidebar_path)
+            self.assertNotEqual(sidebar.pop("archive_revision"), archived_revision)
+            self.assertEqual(sidebar, {"chats": archived, "current_archived": False, "current_last_run_id": followup})
+            self.assertEqual((await client.post("/conversations/search", json={"query": "Bracket"})).json(), archived)
+            self.assertEqual((await self.submit(adapter, "Next question", chat))[0], 202)
+
+    async def test_archive_and_followup_reservation_are_mutually_exclusive(self):
+        _, _, adapter = await self.connect_design()
+        store = self.app.state.store
+        chat = await store.reserve(adapter, "a", "Original")
+        await store.run_state(chat, "completed", answer="Ready")
+        async with httpx2.AsyncClient(base_url="http://" + self.address) as client:
+            archive, (code, _) = await asyncio.gather(
+                client.patch(f"/conversations/{chat}/archive", json={"archived": True}),
+                self.submit(adapter, conversation=chat),
+            )
+        self.assertIn((archive.status_code, code), {(200, 409), (409, 202)})
+
     async def test_rename_chat_updates_discovery_without_touching_the_transcript(self):
         store = self.app.state.store
         chat = await store.reserve("tester", None, "Original bracket question")

@@ -38,6 +38,7 @@ CREATE TABLE IF NOT EXISTS runs (
 );
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS conversation_id text;
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS diagnostics jsonb;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS archived_at timestamptz;
 CREATE TABLE IF NOT EXISTS model_steps (
     run_id text NOT NULL REFERENCES runs ON DELETE CASCADE,
     step integer NOT NULL,
@@ -119,6 +120,18 @@ def normalize_chat_title(text):
 class RunWatcher:
     changed: asyncio.Event = field(default_factory=asyncio.Event)
     state_changed: bool = True
+
+
+class ConversationNotFound(Exception):
+    pass
+
+
+class ConversationArchived(Exception):
+    pass
+
+
+class ConversationBusy(Exception):
+    pass
 
 
 class RunStore:
@@ -268,10 +281,38 @@ class RunStore:
 
     async def reserve(self, adapter_id, document_id, prompt, conversation_id=None, *, diagnostics=None):
         run = uuid4().hex
-        return await self.pool.fetchval("""
-            INSERT INTO runs(run_id, adapter_session_id, starting_document_id, prompt, conversation_id, status, diagnostics)
-            VALUES ($1,$2,$3,$4,$5,'running',$6) ON CONFLICT DO NOTHING RETURNING run_id
-        """, run, adapter_id, document_id, prompt, conversation_id or run, diagnostics)
+        async with self.pool.acquire() as conn, conn.transaction():
+            if conversation_id is not None and await self._lock_conversation(conn, conversation_id):
+                raise ConversationArchived
+            return await conn.fetchval("""
+                INSERT INTO runs(run_id, adapter_session_id, starting_document_id, prompt, conversation_id, status, diagnostics)
+                VALUES ($1,$2,$3,$4,$5,'running',$6) ON CONFLICT DO NOTHING RETURNING run_id
+            """, run, adapter_id, document_id, prompt, conversation_id or run, diagnostics)
+
+    @staticmethod
+    async def _lock_conversation(conn, conversation):
+        # Both archive and follow-up reservation serialize on the first run.
+        archived = await conn.fetchval("""
+            SELECT archived_at IS NOT NULL FROM runs WHERE run_id=$1 AND conversation_id=$1 FOR UPDATE
+        """, conversation)
+        if archived is None:
+            raise ConversationNotFound
+        return archived
+
+    async def set_conversation_archived(self, conversation, archived):
+        async with self.pool.acquire() as conn, conn.transaction():
+            previous = await self._lock_conversation(conn, conversation)
+            if previous == archived:
+                return False
+            if archived and await conn.fetchval("""
+                SELECT EXISTS (SELECT 1 FROM runs
+                               WHERE conversation_id=$1 AND status IN ('running','waiting_for_fusion'))
+            """, conversation):
+                raise ConversationBusy
+            await conn.execute("""
+                UPDATE runs SET archived_at=CASE WHEN $2 THEN clock_timestamp() END WHERE run_id=$1
+            """, conversation, archived)
+            return True
 
     async def cancel(self, run):
         async with self.pool.acquire() as conn, conn.transaction():
@@ -489,24 +530,46 @@ class RunStore:
         event("tool.state", run_id=run, tool_call_id=call, status=status)
         self.notify(run)
 
-    async def conversations(self, search=None):
+    async def conversations(self, search=None, *, archived=False):
+        return await self._conversation_list(self.pool, search, archived=archived)
+
+    async def sidebar(self, current_id):
+        if current_id is None:
+            return {"chats": [dict(row) for row in await self._conversation_list(self.pool)],
+                    "current_archived": None, "current_last_run_id": None}
+        async with self.pool.acquire() as conn, conn.transaction(isolation="repeatable_read", readonly=True):
+            chats = await self._conversation_list(conn)
+            current = await conn.fetchrow("""
+                SELECT archived_at IS NOT NULL AS archived,
+                    (SELECT run_id FROM runs WHERE conversation_id=$1 ORDER BY created_at DESC, run_id DESC LIMIT 1)
+                    AS last_run_id
+                FROM runs WHERE run_id=$1 AND conversation_id=$1
+            """, current_id)
+            return {"chats": [dict(row) for row in chats],
+                    "current_archived": current["archived"] if current else None,
+                    "current_last_run_id": current["last_run_id"] if current else None}
+
+    @staticmethod
+    async def _conversation_list(db, search=None, *, archived=False):
         if search is not None:
             search = normalize_chat_title(search) or None
-        return await self.pool.fetch("""
+        return await db.fetch("""
             WITH chats AS (
                 SELECT latest.conversation_id, COALESCE(saved.title, left(first_turn.prompt, 80)) AS title,
-                       saved.title AS custom_title, latest.run_id AS last_run_id, latest.updated_at
+                       saved.title AS custom_title, latest.run_id AS last_run_id, latest.updated_at, first_turn.archived_at
                 FROM (SELECT DISTINCT ON (conversation_id) conversation_id, run_id, updated_at
                       FROM runs ORDER BY conversation_id, created_at DESC, run_id DESC) latest
                 JOIN runs first_turn ON first_turn.run_id=latest.conversation_id
                 LEFT JOIN conversation_titles saved ON saved.conversation_id=latest.conversation_id
+                WHERE (first_turn.archived_at IS NOT NULL) = $3
             )
-            SELECT * FROM chats
+            SELECT conversation_id, title, custom_title, last_run_id, updated_at FROM chats
             WHERE $1::text IS NULL OR strpos(
                 lower(regexp_replace(title, $2, ' ', 'g')), lower($1)
             ) > 0
-            ORDER BY updated_at DESC, last_run_id DESC LIMIT 100
-        """, search, CHAT_TITLE_SPACES)
+            ORDER BY archived_at DESC, updated_at DESC, last_run_id DESC
+            LIMIT CASE WHEN NOT $3 THEN 100 END
+        """, search, CHAT_TITLE_SPACES, archived)
 
     async def rename_conversation(self, conversation, title):
         return await self.pool.fetchval("""
@@ -515,11 +578,6 @@ class RunStore:
             ON CONFLICT (conversation_id) DO UPDATE SET title=EXCLUDED.title
             RETURNING title
         """, conversation, title)
-
-    async def has_conversation(self, conversation):
-        return await self.pool.fetchval("""
-            SELECT EXISTS (SELECT FROM runs WHERE run_id=$1 AND conversation_id=$1)
-        """, conversation)
 
     async def _history_rows(self, run, *, turn=None):
         # Number turns within this chat only. Fetch call payloads only for the selected turns.
@@ -617,6 +675,7 @@ class RunStore:
         async with self.pool.acquire() as conn, conn.transaction(isolation="repeatable_read", readonly=True):
             rows = await conn.fetch(f"""
                 SELECT run_id, conversation_id, adapter_session_id, prompt,
+                    archived_at,
                     CASE WHEN cancel_requested AND status IN ('running','waiting_for_fusion')
                          THEN 'canceling' ELSE status END AS status,
                     answer, error, created_at, updated_at, diagnostics->>'model' AS requested_model,
@@ -630,6 +689,9 @@ class RunStore:
                 FROM runs WHERE {column}=$1 ORDER BY created_at, run_id
             """, key)
             turns = {row["run_id"]: {**row, "tool_calls": []} for row in rows}
+            for turn in turns.values():
+                if turn.pop("archived_at") is not None and whole_chat:
+                    turn["conversation_archived"] = True
             if whole_chat and rows:
                 custom_title = await conn.fetchval("SELECT title FROM conversation_titles WHERE conversation_id=$1", key)
                 if custom_title is not None:

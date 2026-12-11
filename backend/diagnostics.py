@@ -114,7 +114,7 @@ class HttpDiagnostics:
         finally:
             route = getattr(scope.get("route"), "path", None)
             # Ignore successful discovery polling. Use route templates to omit user-supplied paths.
-            if route not in ("/adapters", "/conversations") or status != 200 or not finished:
+            if route not in ("/adapters", "/conversations", "/conversations/sidebar") or status != 200 or not finished:
                 ids = {key: value for key, value in scope.get("path_params", {}).items()
                        if key in ("run_id", "call_id", "conversation_id", "session_id")
                        and isinstance(value, str) and re.fullmatch(r"[a-f0-9]{32}", value)}

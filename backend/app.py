@@ -24,7 +24,7 @@ from .diagnostics import BACKEND_BUILD, HttpDiagnostics, backend_log, event
 from .documents import DocumentInventory
 from .langfuse_trace import langfuse_exporter
 from .provider_trace import TracedModelClient
-from .store import RunStore, normalize_chat_title
+from .store import ConversationArchived, ConversationBusy, ConversationNotFound, RunStore, normalize_chat_title
 
 log = logging.getLogger("uvicorn.error.juscad")
 MODEL_LABELS = {"gpt-6.2-sol": "GPT-6.2 Sol", "gpt-6.2-astra": "GPT-6.2 Astra"}
@@ -108,6 +108,7 @@ def create_app():
             event("backend.starting", build=BACKEND_BUILD)
             url = os.getenv("DATABASE_URL")
             app.state.store = await resources.enter_async_context(RunStore.open(url)) if url else None
+            app.state.archive_revision = uuid4().hex
             app.state.langfuse = await resources.enter_async_context(langfuse_exporter(app.state.store))
             app.state.model = os.getenv("OPENAI_MODEL", "gpt-6.2-sol")
             configured = (name.strip() for name in os.getenv("OPENAI_SELECTABLE_MODELS", "").split(","))
@@ -183,19 +184,22 @@ def create_app():
         session = sessions.get(request.adapter_session_id)
         if session is None:
             raise HTTPException(404, "Unknown adapter session")
-        if request.conversation_id and not await app.state.store.has_conversation(request.conversation_id):
-            raise HTTPException(404, "Unknown conversation")
         if session.socket is None or session.snapshot is None:
             raise HTTPException(409, "Adapter disconnected")
         snapshot = session.snapshot
         document = snapshot.active_document
         starting = (document.id, document.name) if document is not None else None
-        run = await app.state.store.reserve(session.id, snapshot.active_document_id,
-                                            request.prompt, request.conversation_id,
-                                            diagnostics={"pilot_request_id": http.state.request_id,
-                                                         "backend_build": BACKEND_BUILD, "adapter_build": session.adapter_build,
-                                                         "fusion_version": session.fusion_version, "model": model,
-                                                         "reasoning_effort": effort})
+        try:
+            run = await app.state.store.reserve(session.id, snapshot.active_document_id,
+                                                request.prompt, request.conversation_id or None,
+                                                diagnostics={"pilot_request_id": http.state.request_id,
+                                                             "backend_build": BACKEND_BUILD, "adapter_build": session.adapter_build,
+                                                             "fusion_version": session.fusion_version, "model": model,
+                                                             "reasoning_effort": effort})
+        except ConversationNotFound as exc:
+            raise HTTPException(404, "Unknown conversation") from exc
+        except ConversationArchived as exc:
+            raise HTTPException(409, "Restore this chat before sending a message.") from exc
         if run is None:
             raise HTTPException(409, "Conversation or adapter busy" if request.conversation_id else "Adapter busy")
         event("run.accepted", request_id=http.state.request_id, run_id=run,
@@ -217,10 +221,18 @@ def create_app():
                 "requested_model": model, "requested_reasoning_effort": effort}
 
     @app.get("/conversations")
-    async def conversations():
+    async def conversations(archived: bool = False):
         if app.state.store is None:
             raise HTTPException(503, "Conversation history requires DATABASE_URL")
-        return [dict(row) for row in await app.state.store.conversations()]
+        return [dict(row) for row in await app.state.store.conversations(archived=archived)]
+
+    @app.get("/conversations/sidebar")
+    async def conversation_sidebar(current_id: str | None = None):
+        if app.state.store is None:
+            raise HTTPException(503, "Conversation history requires DATABASE_URL")
+        # Sample before reading the database so a concurrent mutation can only cause an extra refresh.
+        revision = app.state.archive_revision
+        return {**await app.state.store.sidebar(current_id), "archive_revision": revision}
 
     @app.post("/conversations/search")
     async def search_conversations(query: Annotated[str, Body(embed=True)]):
@@ -250,6 +262,21 @@ def create_app():
         if saved is None:
             raise HTTPException(404, "Unknown conversation")
         return {"title": saved}
+
+    @app.patch("/conversations/{conversation_id}/archive")
+    async def set_conversation_archived(conversation_id: str, archived: Annotated[bool, Body(embed=True, strict=True)]):
+        if app.state.store is None:
+            raise HTTPException(503, "Archiving chats requires DATABASE_URL")
+        try:
+            changed = await app.state.store.set_conversation_archived(conversation_id, archived)
+        except ConversationNotFound as exc:
+            raise HTTPException(404, "Unknown conversation") from exc
+        except ConversationBusy as exc:
+            raise HTTPException(409, "Wait for the active run to finish before archiving this chat.") from exc
+        if changed:
+            app.state.archive_revision = uuid4().hex
+            event("conversation.archive_state", conversation_id=conversation_id, archived=archived)
+        return {"archived": archived}
 
     def wake_run(run_id):
         for session in sessions.values():

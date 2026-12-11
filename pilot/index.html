@@ -14,6 +14,9 @@
   <symbol id="panel" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></symbol>
   <symbol id="design" viewBox="0 0 24 24"><path d="m12 3 8 4.5v9L12 21l-8-4.5v-9L12 3Zm0 18v-9m8-4.5L12 12 4 7.5"/></symbol>
   <symbol id="sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></symbol>
+  <symbol id="gear" viewBox="0 0 24 24"><path d="M10 3h4l.7 2.8 2 .9 2.5-.9 2 3.5-2 1.7v2l2 1.7-2 3.5-2.5-.9-2 .9L14 21h-4l-.7-2.8-2-.9-2.5.9-2-3.5 2-1.7v-2l-2-1.7 2-3.5 2.5.9 2-.9Z"/><circle cx="12" cy="12" r="3"/></symbol>
+  <symbol id="back" viewBox="0 0 24 24"><path d="m10 6-6 6 6 6m-6-6h16"/></symbol>
+  <symbol id="archive" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="5" rx="1"/><path d="M5 9v10a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9m-9 4h4"/></symbol>
 </svg>
 <div id="layout">
   <aside id="sidebar" aria-label="Conversations">
@@ -30,15 +33,16 @@
     <div id="chat-actions" popover="manual" role="group" aria-label="Chat actions">
       <button id="rename-chat" type="button">Rename chat</button>
       <button id="copy-chat-link" type="button">Copy chat link</button>
+      <button id="archive-chat" type="button">Archive chat</button>
     </div>
     <p id="chat-action-status" role="status"></p>
-    <div class="sidebar-footer">Fusion Pilot</div>
+    <button id="settings-button" class="settings-nav-item" type="button" aria-controls="settings-page"><svg aria-hidden="true"><use href="#gear"/></svg>Settings</button>
   </aside>
   <button id="scrim" aria-label="Close sidebar"></button>
   <main>
     <header>
       <button class="icon" id="menu" aria-label="Toggle sidebar" aria-controls="sidebar"><svg><use href="#panel"/></svg></button>
-      <h1 id="title">New chat</h1>
+      <h1 id="title" tabindex="-1">New chat</h1>
       <div class="instance"><span id="dot"></span><select id="adapter" aria-label="Fusion instance"><option value="">Select Fusion instance</option></select></div>
       <button class="icon" id="theme" aria-label="Change theme"><svg><use href="#sun"/></svg></button>
     </header>
@@ -50,6 +54,10 @@
     <footer>
       <div id="connection" role="status"></div>
       <div id="error" role="alert"></div>
+      <div id="archived-chat" hidden>
+        <span>This chat is archived.</span>
+        <button id="restore-current-chat" type="button">Restore chat</button>
+      </div>
       <form id="form">
         <textarea id="prompt" rows="1" maxlength="32000" aria-label="Message JusCAD" aria-describedby="active-design" placeholder="Message JusCAD…"></textarea>
         <button id="send" type="submit" aria-label="Send message" title="Send message" disabled><svg><use href="#up"/></svg></button>
@@ -89,6 +97,27 @@
         </div>
       </form>
     </dialog>
+  </main>
+</div>
+<div id="settings-page" hidden>
+  <aside id="settings-sidebar" aria-labelledby="settings-heading">
+    <button id="close-settings" class="settings-nav-item" type="button"><svg aria-hidden="true"><use href="#back"/></svg>Back to Pilot</button>
+    <h2 id="settings-heading">Settings</h2>
+    <nav aria-label="Settings">
+      <a id="archives-nav" class="settings-nav-item" href="?settings=archived" aria-current="page"><svg aria-hidden="true"><use href="#archive"/></svg>Archived chats</a>
+    </nav>
+  </aside>
+  <main id="settings-content" aria-labelledby="archives-heading">
+    <div class="settings-content-inner">
+      <div class="archives-header">
+        <h1 id="archives-heading" tabindex="-1">Archived chats</h1>
+        <input id="archives-search" type="search" aria-label="Search archived chats" placeholder="Search archived chats" maxlength="160" autocomplete="off">
+      </div>
+      <p id="archives-status" role="status"></p>
+      <button id="retry-archives" type="button" hidden>Retry</button>
+      <p id="archives-empty" role="status" hidden></p>
+      <ul id="archives-list"></ul>
+    </div>
   </main>
 </div>
 <script type="module" src="/src/main.ts"></script>

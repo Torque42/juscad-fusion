@@ -13,6 +13,7 @@ type ToolCall = {tool_call_id: string; name: string; status: string; arguments: 
 export type Turn = {
   run_id: string; conversation_id: string; adapter_session_id: string; prompt: string;
   conversation_title?: string;
+  conversation_archived?: boolean;
   requested_model?: string | null; requested_reasoning_effort?: string | null; response_model?: string | null;
   status: string; answer: string | null; error: string | null; updated_at?: string;
   answer_preview?: string;
