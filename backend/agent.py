@@ -11,6 +11,7 @@ from pydantic import ValidationError
 from starlette.websockets import WebSocketDisconnect
 
 from .diagnostics import event, model_evidence
+from .chat_images import ImagePart, MAX_IMAGES, prepare_image_inputs, text_part, user_content
 from .component_link_update import valid_link_update
 from .component_links import FILTERS as LINK_FILTERS, valid_link_page
 from .component_suppression import valid_suppression
@@ -229,7 +230,8 @@ TOOL_DESCRIPTIONS = {
                       "placement paths. It counts inactive and unreadable entries separately. Each check reports "
                       "its own coverage, findings and omissions.",
     "read_chat_turn": "Read a page of a previous turn in this chat, including tool evidence and outcome. "
-                      "Turn numbers start at 1. Start offset at 0 and follow next_offset.",
+                      "Turn numbers start at 1. Set image_number to null for text, start offset at 0, and follow next_offset. "
+                      "To see an earlier image, set its 1-based image_number and use offset 0.",
     "set_parameter": "Edit one numeric Fusion parameter. First read list_parameters on this turn. "
                      "Use its exact design ID, parameter name and current expression as expected_expression. "
                      "Supply the requested right-hand-side Fusion expression. A warning pauses for the engineer.",
@@ -351,7 +353,8 @@ PARAMETERS = {
     "check_assembly": {"target_document_id": {"type": "string"},
                        "checks": {"anyOf": [{"type": "null"}, {"type": "array", "minItems": 1,
                                                               "items": {"type": "string", "enum": list(CHECKS)}}]}},
-    "read_chat_turn": {"turn": {"type": "integer", "minimum": 1}, "offset": {"type": "integer", "minimum": 0}},
+    "read_chat_turn": {"turn": {"type": "integer", "minimum": 1}, "offset": {"type": "integer", "minimum": 0},
+                       "image_number": {"type": ["integer", "null"], "minimum": 1, "maximum": MAX_IMAGES}},
     "set_parameter": {key: {"type": "string", "minLength": 1}
                       for key in ("target_document_id", "name", "expected_expression", "expression")},
     "save_design": {"target_document_id": {"type": "string", "minLength": 1}},
@@ -603,6 +606,8 @@ def validate_call(name, args, documents, refs, parameters, joints=None, versions
         argument_shapes += (set(keys) - {"append"},)
     if name == "list_sketch_entities":
         argument_shapes += (set(keys) - {"include_relationships"},)
+    if name == "read_chat_turn":
+        argument_shapes += (set(keys) - {"image_number"},)
     if not isinstance(args, dict) or set(args) not in argument_shapes:
         reject(f"{name} requires exactly these arguments: {', '.join(keys) or '(none)'}.")
     if name in ("list_design_configurations", "open_saved_design"):
@@ -640,6 +645,10 @@ def validate_call(name, args, documents, refs, parameters, joints=None, versions
         if any(type(args[k]) is not int or not minimum <= args[k] <= 2**63-1
                for k, minimum in (("turn", 1), ("offset", 0))):
             reject("Use a positive turn number and a nonnegative character offset.")
+        image_number = args.get("image_number")
+        if image_number is not None and (type(image_number) is not int
+                                         or not 1 <= image_number <= MAX_IMAGES or args["offset"] != 0):
+            reject("Use a valid image number and offset 0 to view an image.")
     target = args.get("target_document_id")
     if "target_document_id" in keys and not (name in CATALOGUE and target is None) and (not isinstance(target, str) or target not in documents):
         reject("Unknown target document. Use list_open_documents for current IDs.")
@@ -801,8 +810,12 @@ async def execute(store, session, run, name, args, target_name=None, assistant_t
     if name in LOCAL_TOOLS:
         if not await store.dispatch(run, call):
             raise RunError("run_canceled")
-        result = ({"reference": EXPRESSION_REFERENCE} if name == "get_fusion_expression_reference"
-                  else await store.history_page(run, args["turn"], args["offset"]))
+        if name == "get_fusion_expression_reference":
+            result = {"reference": EXPRESSION_REFERENCE}
+        elif args.get("image_number") is not None:
+            result = await store.history_image(run, args["turn"], args["image_number"])
+        else:
+            result = await store.history_page(run, args["turn"], args["offset"])
         if "error" in result:
             await store.call_state(call, "failed", error=result["error"])
             raise ToolError(result["error"], "history_read_failed")
@@ -1196,7 +1209,7 @@ async def execute(store, session, run, name, args, target_name=None, assistant_t
 
 
 async def run_agent(store, client, model, session, run, prompt, starting_document=None, *,
-                    reasoning_effort=None, allow_activation=False):
+                    reasoning_effort=None, allow_activation=False, images=()):
     reasoning = {"reasoning": {"effort": reasoning_effort}} if reasoning_effort is not None else {}
     try:
         known_documents = {}
@@ -1218,17 +1231,19 @@ async def run_agent(store, client, model, session, run, prompt, starting_documen
             doc_id = None
         inputs = await store.history(run)
         inputs.append({"role": "user", "content": model_json({"starting_document_id": doc_id})})
-        inputs.append({"role": "user", "content": prompt})
+        inputs.append({"role": "user", "content": user_content(prompt, images)})
+        image_cache = {}
         failures = 0
         for step in range(13):
             answer_required = failures >= 3 or step == 12
-            await store.model_started(run, step, model_evidence(inputs))
+            model_inputs, image_refs = await prepare_image_inputs(inputs, store.image_payloads, image_cache)
+            await store.model_started(run, step, model_evidence(model_inputs))
             event("model.request", run_id=run, step=step, model=model)
             try:
-                with tracing_step(store, run, step):
+                with tracing_step(store, run, step, image_refs=image_refs):
                     response, request_id = await stream_response(
                         client, lambda text: store.set_answer_preview(run, text),
-                        model=model, instructions=INSTRUCTIONS, input=inputs, tools=TOOLS,
+                        model=model, instructions=INSTRUCTIONS, input=model_inputs, tools=TOOLS,
                         tool_choice="none" if answer_required else "auto", parallel_tool_calls=False,
                         store=False, include=["reasoning.encrypted_content"], **reasoning)
                 if response is None:
@@ -1378,8 +1393,11 @@ async def run_agent(store, client, model, session, run, prompt, starting_documen
             if await store.finish_cancellation(run):
                 return
             inputs.extend(response.output)
+            output = model_json(result)
+            if proposed.name == "read_chat_turn" and "image" in result:
+                output = [text_part(output), ImagePart(result["image"], result["turn"])]
             inputs.append({"type": "function_call_output", "call_id": proposed.call_id,
-                           "output": model_json(result)})
+                           "output": output})
         raise RunError("model_turn_limit")
     except RunError as exc:
         error = str(exc)

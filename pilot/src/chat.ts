@@ -1,5 +1,6 @@
 import "katex/dist/katex.min.css";
 import {answerMarkdown} from "./answer-markdown";
+import {transcriptImages, type ChatImage} from "./chat-images";
 
 type Reading = {expression: string; value: number; unit: string | null};
 type EditWarning = {
@@ -17,6 +18,7 @@ export type Turn = {
   requested_model?: string | null; requested_reasoning_effort?: string | null; response_model?: string | null;
   status: string; answer: string | null; error: string | null; updated_at?: string;
   answer_preview?: string;
+  images?: ChatImage[];
   tool_calls: ToolCall[];
 };
 export function active(turn?: Turn) {
@@ -236,7 +238,9 @@ export function renderTurn(turn: Turn, previous?: HTMLElement): HTMLElement {
   mark.setAttribute("aria-hidden", "true");
   mark.append(use);
   label.prepend(mark);
-  article.append(node("div", "question", turn.prompt), label);
+  const question = node("div", "question", turn.prompt);
+  if (turn.images?.length) question.append(transcriptImages(turn.run_id, turn.images));
+  article.append(question, label);
   const pending = turn.tool_calls.find(c => c.warning && inFlightToolStatuses.includes(c.status));
   const switching = active(turn) && turn.tool_calls.find(c => c.activation && inFlightToolStatuses.includes(c.status));
   const preview = turn.status === "running" ? turn.answer_preview : undefined;

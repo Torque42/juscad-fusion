@@ -81,11 +81,13 @@ async def respond(body: dict, request: Request):
     sketch = next(tool["parameters"] for tool in body["tools"] if tool["name"] == "list_sketch_entities")
     assert sketch["properties"]["include_relationships"] == {"type": "boolean"}
     inputs = body["input"]
-    prompt = next(item["content"] for item in reversed(inputs) if item.get("role") == "user")
+    content = next(item["content"] for item in reversed(inputs) if item.get("role") == "user")
+    prompt = content if isinstance(content, str) else content[0]["text"]
     last = inputs[-1]
     if last.get("type") == "function_call_output":
         assert last["call_id"] == inputs[-2]["call_id"]
-        result = json.loads(last["output"])
+        output_parts = last["output"]
+        result = json.loads(output_parts if isinstance(output_parts, str) else output_parts[0]["text"])
         if "execution" in result and "error" in result:
             if prompt == "repeated invalid call" and body["tool_choice"] != "none":
                 output = call("unknown_tool")
@@ -96,7 +98,12 @@ async def respond(body: dict, request: Request):
             else:
                 output = reply(result["execution"] + ": " + result["error"])
         elif inputs[-2]["name"] == "read_chat_turn":
-            output = reply(json.loads(result["text"])["prompt"])
+            if "image" in result:
+                assert any(part["type"] == "input_image" and part["image_url"].startswith("data:image/png;base64,")
+                           for part in output_parts)
+                output = reply("Earlier image loaded.")
+            else:
+                output = reply(json.loads(result["text"])["prompt"])
         elif inputs[-2]["name"] == "get_bounding_boxes":
             if result["scope"] == "visible_bodies":
                 output = call("get_bounding_boxes", target_document_id=result["document_id"],
@@ -510,6 +517,16 @@ async def respond(body: dict, request: Request):
                       checks=["suppressed_joints", "joint_health"] * 4000)
     elif prompt == "look up conditional expression syntax":
         output = call("get_fusion_expression_reference")
+    elif prompt == "describe the attached screenshot":
+        assert any(part["type"] == "input_image" and part["image_url"].startswith("data:image/png;base64,")
+                   for part in content)
+        output = reply("Screenshot received.")
+    elif prompt == "refer to the previous screenshot":
+        assert any(part["type"] == "input_image" for message in inputs if message.get("role") == "user"
+                   and isinstance(message.get("content"), list) for part in message["content"])
+        output = reply("Recent screenshot replayed.")
+    elif prompt == "recall the first image":
+        output = call("read_chat_turn", turn=1, offset=0, image_number=1)
     elif prompt == "recall first prompt":
         output = call("read_chat_turn", turn=1, offset=0)
     elif prompt == "what happened?":

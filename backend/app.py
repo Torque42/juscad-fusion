@@ -15,11 +15,12 @@ from fastapi import Body, FastAPI, HTTPException, Path, Request, WebSocket, WebS
 from fastapi.encoders import jsonable_encoder
 from fastapi.exception_handlers import http_exception_handler, request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from openai import AsyncOpenAI
 from pydantic import BaseModel, ConfigDict, Field
 
 from .agent import PendingCall, run_agent
+from .chat_images import ImageInput, MAX_IMAGES, RunBodyLimit, validate_images
 from .diagnostics import BACKEND_BUILD, HttpDiagnostics, backend_log, event
 from .documents import DocumentInventory
 from .langfuse_trace import langfuse_exporter
@@ -51,6 +52,7 @@ class Submission(BaseModel):
     prompt: str = Field(min_length=1, max_length=32000)
     model: str | None = Field(default=None, min_length=1, max_length=128)
     reasoning_effort: str | None = Field(default=None, min_length=1, max_length=16)
+    images: list[ImageInput] = Field(default_factory=list, max_length=MAX_IMAGES)
 
 
 @dataclass
@@ -127,6 +129,7 @@ def create_app():
                 await asyncio.gather(*tasks.values(), return_exceptions=True)
 
     app = FastAPI(title="JusCAD Fusion", lifespan=lifespan)
+    app.add_middleware(RunBodyLimit)
     app.add_middleware(HttpDiagnostics)
     # Handlers share one event loop. Ownership checks and mutations contain no awaits.
     sessions: dict[str, Session] = {}
@@ -142,6 +145,8 @@ def create_app():
     async def invalid(http: Request, exc: RequestValidationError):
         event("http.invalid_request", request_id=http.state.request_id,
               categories=sorted({issue["type"] for issue in exc.errors()}))
+        if http.url.path.endswith("/runs") and (not isinstance(exc.body, dict) or "images" in exc.body):
+            return JSONResponse(status_code=422, content={"detail": f"Check the message and attach up to {MAX_IMAGES} PNG or JPEG images."})
         return await request_validation_exception_handler(http, exc)
 
     @app.get("/adapters", response_model_exclude_none=True)
@@ -186,12 +191,18 @@ def create_app():
             raise HTTPException(404, "Unknown adapter session")
         if session.socket is None or session.snapshot is None:
             raise HTTPException(409, "Adapter disconnected")
+        try:
+            images = await asyncio.to_thread(validate_images, request.images) if request.images else []
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
         snapshot = session.snapshot
+        if session.socket is None or snapshot is None:
+            raise HTTPException(409, "Adapter disconnected")
         document = snapshot.active_document
         starting = (document.id, document.name) if document is not None else None
         try:
             run = await app.state.store.reserve(session.id, snapshot.active_document_id,
-                                                request.prompt, request.conversation_id or None,
+                                                request.prompt, request.conversation_id or None, images=images,
                                                 diagnostics={"pilot_request_id": http.state.request_id,
                                                              "backend_build": BACKEND_BUILD, "adapter_build": session.adapter_build,
                                                              "fusion_version": session.fusion_version, "model": model,
@@ -204,9 +215,10 @@ def create_app():
             raise HTTPException(409, "Conversation or adapter busy" if request.conversation_id else "Adapter busy")
         event("run.accepted", request_id=http.state.request_id, run_id=run,
               conversation_id=request.conversation_id or run, adapter_session_id=session.id,
-              model=model, reasoning_effort=effort)
+              model=model, reasoning_effort=effort, image_count=len(images))
+        image_metadata = [{key: value for key, value in image.items() if key != "data"} for image in images]
         task = asyncio.create_task(run_agent(app.state.store, app.state.provider, model,
-                                             session, run, request.prompt, starting, reasoning_effort=effort,
+                                             session, run, request.prompt, starting, reasoning_effort=effort, images=image_metadata,
                                              allow_activation=http.headers.get("X-JusCAD-Activation") == "1"))
         tasks[run] = task
 
@@ -217,8 +229,21 @@ def create_app():
                 app.state.langfuse.enqueue(run, tuple(item.credential for item in sessions.values()))
 
         task.add_done_callback(finished)
-        return {"run_id": run, "conversation_id": request.conversation_id or run,
-                "requested_model": model, "requested_reasoning_effort": effort}
+        receipt = {"run_id": run, "conversation_id": request.conversation_id or run,
+                   "requested_model": model, "requested_reasoning_effort": effort}
+        if image_metadata:
+            receipt["images"] = image_metadata
+        return receipt
+
+    @app.get("/runs/{run_id}/images/{image_id}")
+    async def run_image(run_id: str, image_id: str):
+        if app.state.store is None:
+            raise HTTPException(503, "Chat images require DATABASE_URL")
+        image = await app.state.store.get_run_image(run_id, image_id)
+        if image is None:
+            raise HTTPException(404, "Unknown chat image")
+        return Response(image["data"], media_type=image["media_type"],
+                        headers={"Cache-Control": "private, max-age=600", "X-Content-Type-Options": "nosniff"})
 
     @app.get("/conversations")
     async def conversations(archived: bool = False):

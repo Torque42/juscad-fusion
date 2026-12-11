@@ -16,12 +16,56 @@ _step = ContextVar("provider_step", default=None)
 
 
 @contextmanager
-def tracing_step(store, run, step):
-    token = _step.set((store, run, step))
+def tracing_step(store, run, step, *, image_refs=()):
+    token = _step.set((store, run, step, image_refs))
     try:
         yield
     finally:
         _step.reset(token)
+
+
+def image_parts(request):
+    return (part for item in request.get("input", ()) if isinstance(item, dict)
+            for field in ("content", "output") if isinstance(item.get(field), list) for part in item[field]
+            if isinstance(part, dict) and part.get("type") == "input_image")
+
+
+def image_request_evidence(body, references):
+    """Keep the exact image slot and metadata with each recorded request."""
+    if not references:
+        return body
+    payload = json.loads(body)
+    for part, (url, metadata) in zip(image_parts(payload), references, strict=True):
+        if part["image_url"] != url:
+            raise ValueError("Provider image request does not match the recorded attachments")
+        part["image_url"] = "juscad:attachment:" + metadata["image_id"]
+        part["image_attachment"] = metadata
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+def recorded_images(body):
+    if not body or b'"image_attachment"' not in body:
+        return None
+    try:
+        request = json.loads(body)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(request, dict) or not isinstance(request.get("input"), list):
+        return None
+    images = [part["image_attachment"] for part in image_parts(request) if "image_attachment" in part]
+    return images or None
+
+
+IMAGE_DATA_PATTERN = (
+    r"data:image/(?:png|jpeg);base64,[A-Za-z0-9+/=\\]+"
+    r"|(?<![A-Za-z0-9+/])(?:iVBORw0KGgo|/9j/)[A-Za-z0-9+/=\\]{32,}"
+)
+INLINE_IMAGE = re.compile(IMAGE_DATA_PATTERN.encode("ascii"))
+IMAGE_TEXT = re.compile(IMAGE_DATA_PATTERN)
+
+
+def omit_inline_image_text(value):
+    return IMAGE_TEXT.sub("[IMAGE_DATA_OMITTED]", value)
 
 
 def sse_data_frames(body, *, include_trailing=False):
@@ -39,8 +83,63 @@ def sse_data_frames(body, *, include_trailing=False):
         yield fields
 
 
-def redact_stream(body, credential):
-    if not credential:
+def image_error_evidence(error):
+    result = {"body_omitted": "The provider error may echo attached image bytes."}
+    if isinstance(error, dict):
+        for key in ("code", "type", "param"):
+            value = error.get(key)
+            if isinstance(value, str) and re.fullmatch(r"[a-z][a-z0-9_.\[\]-]{0,79}", value):
+                result[key] = value
+    return result
+
+
+def image_response_evidence(body, references, status, *, streamed):
+    if not references:
+        return body
+    if status is not None and status >= 400:
+        try:
+            payload = json.loads(body)
+        except (ValueError, RecursionError):
+            payload = None
+        error = payload.get("error") if isinstance(payload, dict) else None
+        return json.dumps({"error": image_error_evidence(error)}).encode()
+    if streamed:
+        # Streamed provider failures can quote raw base64 fragments just like HTTP errors.
+        edits = []
+        for fields in sse_data_frames(body, include_trailing=True):
+            data = b"\n".join(field[2] for field in fields)
+            if data == b"[DONE]":
+                continue
+            try:
+                payload = json.loads(data)
+            except (ValueError, RecursionError):
+                payload = None
+            if not isinstance(payload, dict):
+                payload = {"type": "error", "error": image_error_evidence(None)}
+            elif payload.get("type") == "error":
+                payload = {"type": "error", "error": image_error_evidence(payload)}
+            elif payload.get("type") in ("response.failed", "response.incomplete"):
+                response = payload.get("response")
+                if isinstance(response, dict) and response.get("error"):
+                    response["error"] = image_error_evidence(response["error"])
+                else:
+                    continue
+            else:
+                continue
+            start, end, _, newline = fields[0]
+            edits.append((start, end, b"data: " + json.dumps(payload).encode() + newline))
+            edits.extend((start, end, b"") for start, end, _, _ in fields[1:])
+        for start, end, replacement in reversed(edits):
+            body = body[:start] + replacement + body[end:]
+    if not any(marker in body for marker in (b"data:image/", b"iVBORw0KGgo", b"/9j/")):
+        return body
+    replacements = {url.encode("ascii"): ("juscad:attachment:" + meta["image_id"]).encode("ascii")
+                    for url, meta in references}
+    return INLINE_IMAGE.sub(lambda match: replacements.get(match[0].replace(b"\\/", b"/"), b"[IMAGE_DATA_OMITTED]"), body)
+
+
+def redact_stream(body, credential, *, redact_images=False):
+    if not credential and not redact_images:
         return body
     groups = {}
     for fields in sse_data_frames(body, include_trailing=True):
@@ -56,9 +155,12 @@ def redact_stream(body, credential):
             if all(value is None or isinstance(value, (str, int)) for value in key):
                 groups.setdefault(key, []).append((fields, item))
     edits = []
-    secret = re.escape(credential.decode())
+    patterns = [re.escape(credential.decode())] if credential else []
+    if redact_images:
+        patterns.append(IMAGE_DATA_PATTERN)
+    sensitive = re.compile("|".join(patterns))
     for parts in groups.values():
-        matches = iter(re.finditer(secret, "".join(item["delta"] for _, item in parts)))
+        matches = sensitive.finditer("".join(item["delta"] for _, item in parts))
         match = next(matches, None)
         offset = 0
         for fields, item in parts:
@@ -90,7 +192,7 @@ def redact_stream(body, credential):
             offset = end
         redacted.extend(body[offset:])
         body = bytes(redacted)
-    return body.replace(credential, b"[REDACTED]")
+    return body.replace(credential, b"[REDACTED]") if credential else body
 
 
 class RecordedBody(AsyncByteStream):
@@ -125,18 +227,19 @@ class TracedModelClient(DefaultAsyncHttpxClient):
         context = _step.get()
         if context is None:
             return await super().send(request, **kwargs)
-        store, run, step = context
+        store, run, step, image_refs = context
         # A provider can echo a rejected credential in an error body. Never persist it.
         credential = request.headers.get("authorization", "").removeprefix("Bearer ").encode()
 
-        def body(data):
+        def redact_credential(data):
             return data.replace(credential, b"[REDACTED]") if credential else data
 
         attempt = None
         try:
             destination = {"scheme": request.url.scheme, "host": request.url.host, "port": request.url.port,
                            "method": request.method}
-            attempt = await store.start_provider_attempt(run, step, destination, body(request.content))
+            sanitized = image_request_evidence(request.content, image_refs)
+            attempt = await store.start_provider_attempt(run, step, destination, redact_credential(sanitized))
         except Exception as exc:
             event("trace.write_failed", boundary="provider.request", run_id=run, step=step, error_type=type(exc).__name__)
 
@@ -146,7 +249,12 @@ class TracedModelClient(DefaultAsyncHttpxClient):
         async def write(response, data, failure, *, streamed):
             try:
                 if data is not None:
-                    data = redact_stream(data, credential) if streamed else body(data)
+                    # Scan joined deltas before the raw pass can replace only the first part of an echo.
+                    if streamed:
+                        data = redact_stream(data, credential, redact_images=bool(image_refs))
+                    data = image_response_evidence(data, image_refs, response.status_code, streamed=streamed)
+                    if not streamed:
+                        data = redact_credential(data)
                 await store.finish_provider_attempt(
                     attempt, response.status_code if response is not None else None,
                     response.headers.get("x-request-id") if response is not None else None, data, failure)

@@ -101,6 +101,9 @@ select{font-size:12px;min-width:0;background:var(--surface);border:none;max-widt
 #turns,footer{width:min(100%,820px);margin:0 auto;padding:22px clamp(16px,3vw,34px)}
 article{padding:9px 0 25px}
 .question{width:fit-content;max-width:88%;margin:0 0 22px auto;padding:11px 16px;background:var(--canvas);border:1px solid var(--border);border-radius:8px;white-space:pre-wrap;overflow-wrap:anywhere}
+.sent-images{display:flex;flex-wrap:wrap;gap:6px;margin-top:9px}
+.sent-images a{display:block;border:1px solid var(--border);border-radius:5px;overflow:hidden}
+.sent-images img{display:block;width:104px;height:72px;object-fit:contain;background:var(--surface)}
 .agent-label{display:flex;gap:8px;align-items:center;font-size:13px;font-weight:650}
 .agent-label svg{width:13px;height:17px}
 .response{overflow-wrap:anywhere;line-height:1.65}
@@ -167,6 +170,17 @@ footer{padding-top:8px;padding-bottom:max(20px,env(safe-area-inset-bottom))}
 #error{color:var(--ink)}
 #form{display:flex;align-items:flex-end;gap:10px;padding:10px;background:var(--canvas);border:1px solid var(--border);border-radius:8px}
 #form:focus-within{border-color:var(--accent)}
+#attach-image{width:34px;height:36px;flex:none;display:grid;place-items:center;border:0;border-radius:4px;background:transparent;color:var(--muted)}
+#attach-image:enabled:hover{background:var(--grid);color:var(--ink)}
+#attach-image:disabled,#draft-images button:disabled{opacity:.5}
+#draft-images{display:flex;flex-wrap:wrap;gap:6px;list-style:none;margin:0 0 6px;padding:0;max-height:min(180px,25dvh);overflow-y:auto}
+#draft-images li{display:grid;grid-template-columns:36px minmax(0,1fr) 26px;align-items:center;gap:6px;max-width:160px;min-width:0;padding:4px;background:var(--canvas);border:1px solid var(--border);border-radius:5px;font-size:12px}
+#draft-images img{width:36px;height:32px;object-fit:cover;border-radius:3px}
+#draft-images span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#draft-images button{height:26px;padding:0;border:0;border-radius:3px;background:transparent;line-height:1;font-size:18px}
+#draft-images button:enabled:hover{background:var(--grid)}
+#image-status{margin:0 0 6px;color:var(--muted);font-size:13px}
+#image-status:empty{display:none}
 textarea{resize:none;min-width:0;flex:1;line-height:24px;max-height:160px;padding:6px;border:0;outline:0!important;background:transparent}
 textarea::placeholder{color:var(--muted)}
 #send,#stop{width:36px;height:36px;display:grid;place-items:center;flex:none;background:var(--ink);color:var(--surface);border:0;border-radius:4px}

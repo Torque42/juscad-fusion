@@ -1,10 +1,12 @@
 import asyncio
+import base64
 import hashlib
 import json
 import os
 import socket
 import unittest
 from argparse import Namespace
+from io import BytesIO
 from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
@@ -15,6 +17,7 @@ import asyncpg
 import httpx2
 import uvicorn
 from openai import DefaultAsyncHttpxClient
+from PIL import Image
 
 from backend.langfuse_trace import MAX_BATCH_BYTES, MAX_FIELD_BYTES, langfuse_exporter, trace_batches, valid_base
 from backend.store import RunStore
@@ -1931,6 +1934,72 @@ class RunTests(BackendServerCase):
         await store.run_state(first, "completed", answer="first answer")
         next_run = await store.reserve("two", None, "next", first)
         self.assertEqual((await store.get(next_run))["conversation_id"], first)
+
+    async def test_image_attachment_is_stored_replayed_and_retrievable(self):
+        _, _, adapter = await self.connect_design()
+        store = self.app.state.store
+        with BytesIO() as buffer:
+            Image.new("RGB", (8, 5), "blue").save(buffer, format="PNG")
+            screenshot = buffer.getvalue()
+        encoded = base64.b64encode(screenshot).decode("ascii")
+        image = {"name": "carriage.png", "media_type": "image/png", "data": encoded}
+        async with httpx2.AsyncClient(base_url="http://" + self.address) as client:
+            message = {"adapter_session_id": adapter, "prompt": "describe the attached screenshot"}
+            invalid = await client.post("/runs", json={**message, "images": [{**image, "media_type": "image/jpeg"}]})
+            self.assertEqual(invalid.status_code, 422)
+            self.assertNotIn(encoded, invalid.text)
+            mistyped = await client.post("/runs", content=json.dumps({**message, "images": [image]}),
+                                        headers={"Content-Type": "text/plain"})
+            self.assertEqual(mistyped.status_code, 422)
+            self.assertNotIn(encoded, mistyped.text)
+            incomplete = base64.b64encode(screenshot[:-12]).decode("ascii")
+            truncated = await client.post("/runs", json={**message, "images": [{**image, "data": incomplete}]})
+            self.assertEqual(truncated.status_code, 422)
+            self.assertEqual(await self.get("/conversations"), [])
+            submitted = await client.post("/runs", json={**message, "images": [image]})
+            self.assertEqual(submitted.status_code, 202, submitted.text)
+            receipt = submitted.json()
+            chat = receipt["conversation_id"]
+            metadata = receipt["images"][0]
+            image_id = metadata["image_id"]
+            self.assertEqual((metadata["width"], metadata["height"]), (8, 5))
+            self.assertEqual(metadata["sha256"], hashlib.sha256(screenshot).hexdigest())
+            self.assertEqual((await self.state(chat, "completed"))["answer"], "Screenshot received.")
+            self.assertEqual((await self.get(f"/conversations/{chat}"))[0]["images"], [metadata])
+            download = await client.get(f"/runs/{chat}/images/{image_id}")
+            self.assertEqual(download.headers["content-type"], "image/png")
+            self.assertEqual(download.content, screenshot)
+            self.assertEqual((await client.get(f"/runs/another/images/{image_id}")).status_code, 404)
+
+            trace, = await store.pool.fetch("SELECT request_body FROM provider_attempts WHERE run_id=$1", chat)
+            self.assertNotIn(encoded.encode(), trace["request_body"])
+            self.assertIn(image_id.encode(), trace["request_body"])
+            self.assertIn(metadata["sha256"].encode(), trace["request_body"])
+            record, steps, attempts, calls, frames = await store.trace_snapshot(chat)
+            record = {**record, "answer": "Provider echo: data:image/png;base64," + encoded}
+            batches = b"".join(trace_batches((record, steps, attempts, calls, frames), ()))
+            self.assertIn(b"langfuse.observation.metadata.image_attachments", batches)
+            self.assertIn(metadata["sha256"].encode(), batches)
+            self.assertIn(b"[IMAGE_DATA_OMITTED]", batches)
+            self.assertNotIn(encoded.encode(), batches)
+
+            code, recent = await self.submit(adapter, "refer to the previous screenshot", chat)
+            self.assertEqual(code, 202)
+            self.assertEqual((await self.state(recent["run_id"], "completed"))["answer"], "Recent screenshot replayed.")
+
+            for position in range(34):
+                later = await store.reserve(adapter, "a", f"Intervening prompt {position}", chat)
+                await store.run_state(later, "completed", answer="Fine")
+            code, follow_up = await self.submit(adapter, "recall the first image", chat)
+            self.assertEqual(code, 202)
+            run = follow_up["run_id"]
+            outcome = await self.state(run, "completed")
+            self.assertEqual(outcome["answer"], "Earlier image loaded.")
+            self.assertEqual(outcome["tool_calls"][0]["result"], {"turn": 1, "image": metadata})
+            traces = await store.pool.fetch("SELECT request_body FROM provider_attempts WHERE run_id=$1 ORDER BY step", run)
+            self.assertNotIn(image_id.encode(), traces[0]["request_body"])
+            self.assertIn(image_id.encode(), traces[-1]["request_body"])
+            self.assertNotIn(encoded.encode(), traces[-1]["request_body"])
 
     async def test_archive_chat_preserves_history_and_blocks_submission(self):
         _, _, adapter = await self.connect_design()

@@ -1,6 +1,7 @@
 import "./style.css";
 import {active, renderAnswer, renderTurn, unchangedFinishedTurn, type Turn} from "./chat";
 import {createModelMenu, type ModelChoice} from "./model-menu";
+import {createImageComposer, encodeImages, type ChatImage} from "./chat-images";
 
 type Adapter = {adapter_session_id: string; label: string; active_run_id?: string; active_document_name?: string};
 type Recent = {conversation_id: string; title: string; custom_title?: string | null; last_run_id: string; updated_at?: string};
@@ -17,6 +18,7 @@ function el<T extends HTMLElement = HTMLElement>(id: string): T {
 }
 const select = el<HTMLSelectElement>("adapter"), prompt = el<HTMLTextAreaElement>("prompt");
 const form = el<HTMLFormElement>("form"), send = el<HTMLButtonElement>("send"), stop = el<HTMLButtonElement>("stop");
+const composer = el("composer"), imageComposer = createImageComposer(composer, prompt);
 const feed = el("feed"), turns = el("turns"), error = el("error"), connection = el("connection");
 const jumpToLatest = el<HTMLButtonElement>("jump-to-latest");
 const activeDesign = el("active-design"), activeDesignLabel = el("active-design-label");
@@ -58,6 +60,7 @@ let adapters: Adapter[] = [], recents: Recent[] = [], online = false, loaded = f
 let searchMatches: Recent[] | null = null;
 let searchRequest: AbortController | undefined, searchTimer: number | undefined;
 let sending = false, stopping = false, stream: EventSource | null = null, watching = "";
+const pendingSubmissions = new Set<string>();
 let previewFrame = 0;
 let discoveryError = "";
 let streamOffline = false, lastList = "", lastOptions = "", loadingHistory = false;
@@ -170,8 +173,9 @@ function controls() {
   send.hidden = current;
   send.disabled = !!currentArchived || sending || current || !loaded || !online || !adapter || elsewhere || !prompt.value.trim();
   el("archived-chat").hidden = !currentArchived;
-  const revealingComposer = !currentArchived && form.hidden;
-  form.hidden = el("composer-context").hidden = !!currentArchived;
+  const revealingComposer = !currentArchived && composer.hidden;
+  composer.hidden = el("composer-context").hidden = !!currentArchived;
+  imageComposer.setEnabled(!currentArchived && !sending && loaded);
   if (revealingComposer) fit();
   el("dot").classList.toggle("connected", online && !!adapter);
   const designName = online ? adapter?.active_document_name : undefined;
@@ -840,7 +844,7 @@ async function refresh() {
     const sameRoute = version === routeVersion && route === chat;
     const archiveFresh = archiveAtStart === archiveVersion;
     if (sameRoute && archiveFresh && archived !== null && currentArchived !== archived) {
-      const wasFocused = form.contains(document.activeElement) || document.activeElement === restoreCurrent;
+      const wasFocused = composer.contains(document.activeElement) || document.activeElement === restoreCurrent;
       currentArchived = archived;
       controls();
       if (wasFocused) (archived ? restoreCurrent : prompt).focus({preventScroll:true});
@@ -881,51 +885,69 @@ form.onsubmit = async event => {
   if (send.disabled || sending) return;
   const version = routeVersion;
   const text = prompt.value, adapter = select.value, key = draftKey();
+  const conversation = chat, images = imageComposer.current();
   const selection = composerModel();
   const preferred = nextModel ?? (nextEffort && selection.effort ? selection.model?.id : latest?.requested_model ?? undefined);
   // The backend supplies its current default when there is no available saved or explicit choice.
   const model = !modelCatalogue || selection.model?.id === preferred ? preferred : undefined;
   const reasoning_effort = model ? (modelCatalogue ? selection.effort : latest?.requested_reasoning_effort ?? undefined) : undefined;
   sending = true;
+  pendingSubmissions.add(key);
   controls();
   error.textContent = "";
+  let acceptedHere = false;
+  let reloadTranscript = false;
   try {
+    const uploads = images.length ? await encodeImages(images) : undefined;
     const reply = await request<{
       run_id: string; conversation_id: string; requested_model: string; requested_reasoning_effort?: string | null;
+      images?: ChatImage[];
     }>("/runs", {
       method: "POST", headers: {"Content-Type": "application/json", "X-JusCAD-Activation": "1"},
-      body: JSON.stringify({adapter_session_id: adapter, prompt: text, conversation_id: chat, model, reasoning_effort}),
+      body: JSON.stringify({adapter_session_id: adapter, prompt: text, conversation_id: conversation,
+        model, reasoning_effort, images: uploads}),
     });
     diagnostic("run.accepted", {run_id: reply.run_id, conversation_id: reply.conversation_id, adapter_session_id: adapter});
     if (sessionStorage.getItem(key) === text) sessionStorage.removeItem(key);
-    if (version !== routeVersion) return;
+    imageComposer.accept(key, images);
+    if (draftKey() !== key) return;
+    acceptedHere = true;
     nextModel = undefined;
     nextEffort = undefined;
     if (selection.model?.id !== reply.requested_model) modelRefreshAt = 0;
     if (!chat) {
       chat = reply.conversation_id;
+      imageComposer.select(draftKey());
       replaceChatUrl(chat);
       title(chatTitle(text));
     }
     prompt.value = "";
     recalledPrompt = undefined;
     fit();
+    // This chat may have been reopened while the original draft was sending.
+    // Load its full transcript instead of appending to the previously painted chat.
+    if (version !== routeVersion) {
+      reloadTranscript = true;
+      return;
+    }
     applyTurn({run_id: reply.run_id, conversation_id: chat, adapter_session_id: adapter, prompt: text,
       requested_model: reply.requested_model, requested_reasoning_effort: reply.requested_reasoning_effort,
-      status:"running", answer:null, error:null, tool_calls:[]}, true);
+      status:"running", answer:null, error:null, tool_calls:[], images:reply.images}, true);
     recents = [{conversation_id: chat, title: el("title").textContent!, custom_title: currentCustomTitle, last_run_id:reply.run_id},
       ...recents.filter(c => c.conversation_id !== chat)];
     renderChatList();
     watch();
   } catch (failure) {
-    if (version !== routeVersion) return;
+    if (draftKey() !== key) return;
     if (model && !(failure instanceof TypeError)) modelRefreshAt = 0;
     error.textContent = failure instanceof TypeError ? "Couldn’t confirm delivery. Check recent chats before sending again. Your draft is saved." : (failure as Error).message;
   } finally {
-    if (version === routeVersion) {
-      sending = false;
+    pendingSubmissions.delete(key);
+    if (acceptedHere || draftKey() === key) {
+      sending = pendingSubmissions.has(draftKey());
       controls();
-      prompt.focus();
+      if (chat && (reloadTranscript || !loaded)) void loadChat(chat);
+      if (settingsPage.hidden) prompt.focus();
     }
   }
 };
@@ -1037,13 +1059,14 @@ function openChat(id: string | null) {
   actionStatus.textContent = "";
   latest = undefined;
   watch();
-  sending = false;
+  sending = pendingSubmissions.has(draftKey());
   stopping = false;
   loadingHistory = false;
   loaded = !id;
   error.textContent = "";
   select.value = "";
   prompt.value = sessionStorage.getItem(draftKey()) ?? "";
+  imageComposer.select(draftKey());
   renderChatList();
   if (id) {
     if (initial) {

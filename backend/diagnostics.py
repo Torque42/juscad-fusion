@@ -64,7 +64,8 @@ def model_evidence(inputs):
     for item in reversed(inputs):
         if not isinstance(item, dict) or item.get("type") != "function_call_output":
             break
-        data = item["output"].encode("utf-8")
+        output = item["output"]
+        data = (output if isinstance(output, str) else json.dumps(output, separators=(",", ":"))).encode("utf-8")
         records.append({"call_id": item["call_id"], "bytes": len(data),
                         "sha256": hashlib.sha256(data).hexdigest()})
     return records[::-1]

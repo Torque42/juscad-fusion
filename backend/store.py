@@ -9,6 +9,7 @@ from uuid import uuid4
 
 import asyncpg
 
+from .chat_images import user_content
 from .diagnostics import event
 from .documents import DOCUMENT_STATUS_FIELDS
 from .assembly_checks import pilot_check_result
@@ -39,6 +40,19 @@ CREATE TABLE IF NOT EXISTS runs (
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS conversation_id text;
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS diagnostics jsonb;
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS archived_at timestamptz;
+CREATE TABLE IF NOT EXISTS run_images (
+    image_id text PRIMARY KEY,
+    run_id text NOT NULL REFERENCES runs ON DELETE CASCADE,
+    position smallint NOT NULL,
+    name text NOT NULL,
+    media_type text NOT NULL,
+    width integer NOT NULL,
+    height integer NOT NULL,
+    byte_count integer NOT NULL,
+    sha256 text NOT NULL,
+    data bytea NOT NULL,
+    UNIQUE (run_id, position)
+);
 CREATE TABLE IF NOT EXISTS model_steps (
     run_id text NOT NULL REFERENCES runs ON DELETE CASCADE,
     step integer NOT NULL,
@@ -279,15 +293,47 @@ class RunStore:
             event("database.ready", interrupted_runs=int(runs.split()[-1]), uncertain_calls=int(calls.split()[-1]))
             yield cls(pool)
 
-    async def reserve(self, adapter_id, document_id, prompt, conversation_id=None, *, diagnostics=None):
+    async def reserve(self, adapter_id, document_id, prompt, conversation_id=None, *, diagnostics=None, images=()):
         run = uuid4().hex
         async with self.pool.acquire() as conn, conn.transaction():
             if conversation_id is not None and await self._lock_conversation(conn, conversation_id):
                 raise ConversationArchived
-            return await conn.fetchval("""
+            accepted = await conn.fetchval("""
                 INSERT INTO runs(run_id, adapter_session_id, starting_document_id, prompt, conversation_id, status, diagnostics)
                 VALUES ($1,$2,$3,$4,$5,'running',$6) ON CONFLICT DO NOTHING RETURNING run_id
             """, run, adapter_id, document_id, prompt, conversation_id or run, diagnostics)
+            if accepted and images:
+                await conn.executemany("""
+                    INSERT INTO run_images(image_id, run_id, position, name, media_type, width, height, byte_count, sha256, data)
+                    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+                """, [(image["image_id"], run, *(image[key] for key in (
+                    "position", "name", "media_type", "width", "height", "byte_count", "sha256", "data"))) for image in images])
+            return accepted
+
+    @staticmethod
+    async def _image_metadata(db, runs):
+        grouped = {}
+        if runs:
+            rows = await db.fetch("""
+                SELECT run_id, image_id, position, name, media_type, width, height, byte_count, sha256
+                FROM run_images WHERE run_id=ANY($1::text[]) ORDER BY run_id, position
+            """, runs)
+            for row in rows:
+                image = dict(row)
+                grouped.setdefault(image.pop("run_id"), []).append(image)
+        return grouped
+
+    async def run_images(self, run):
+        return (await self._image_metadata(self.pool, [run])).get(run, [])
+
+    async def image_payloads(self, ids):
+        rows = await self.pool.fetch("SELECT image_id, data FROM run_images WHERE image_id=ANY($1::text[])", ids)
+        return {row["image_id"]: row["data"] for row in rows}
+
+    async def get_run_image(self, run, image):
+        return await self.pool.fetchrow("""
+            SELECT media_type, data FROM run_images WHERE run_id=$1 AND image_id=$2
+        """, run, image)
 
     @staticmethod
     async def _lock_conversation(conn, conversation):
@@ -589,7 +635,7 @@ class RunStore:
             ), selected AS (
                 SELECT * FROM numbered WHERE $2::bigint IS NULL OR turn=$2 ORDER BY turn DESC LIMIT 32
             )
-            SELECT turn,prompt,answer,status,error,starting_document_id,
+            SELECT run_id,turn,prompt,answer,status,error,starting_document_id,
                 COALESCE((SELECT jsonb_agg(jsonb_build_object(
                     'assistant_text',assistant_text,'document_name',document_name,'name',name,'arguments',arguments,'status',status,'result',result,
                     'error',error,'warning',warning,'decision',decision,'events',events
@@ -601,21 +647,42 @@ class RunStore:
         rows = await self._history_rows(run, turn=turn)
         if not rows:
             return {"error": "No such earlier turn in this chat."}
-        record = model_json(dict(rows[0]))
+        row = dict(rows[0])
+        images = await self.run_images(row.pop("run_id"))
+        if images:
+            row = {"images": images, **row}
+        record = model_json(row)
         if offset >= len(record):
             return {"error": "Offset is beyond the end of this turn."}
         end = offset + 8000
         return {"turn": turn, "offset": offset, "text": record[offset:end],
                 "next_offset": end if end < len(record) else None}
 
+    async def history_image(self, run, turn, image_number):
+        row = await self.pool.fetchrow("""
+            SELECT image_id, position, name, media_type, width, height, byte_count, sha256
+            FROM run_images
+            WHERE run_id=(
+                SELECT earlier.run_id FROM runs earlier
+                JOIN runs current ON current.conversation_id=earlier.conversation_id
+                WHERE current.run_id=$1 AND (earlier.created_at,earlier.run_id)<(current.created_at,current.run_id)
+                ORDER BY earlier.created_at,earlier.run_id OFFSET $2 LIMIT 1
+            ) AND position=$3
+        """, run, turn - 1, image_number)
+        return {"turn": turn, "image": dict(row)} if row else {"error": "No such image on an earlier turn in this chat."}
+
     async def history(self, run):
         rows = await self._history_rows(run)
+        images_by_run = await self._image_metadata(self.pool, [row["run_id"] for row in rows])
         recent = []
         compacted = 0
         remaining = 64000
         for row in rows:
             details = {"turn": row["turn"], "status": row["status"], "error": row["error"],
                        "starting_document_id": row["starting_document_id"], "calls": row["calls"]}
+            images = images_by_run.get(row["run_id"], ())
+            if images:
+                details["images"] = [image["position"] for image in images]
             prompt, answer = row["prompt"], row["answer"]
             trace = model_json(details)
             if len(trace) + len(prompt) + len(answer or "") > min(remaining, 24000):
@@ -650,6 +717,7 @@ class RunStore:
             if size > remaining:
                 break
             remaining -= size
+            messages[0]["content"] = user_content(prompt, images, row["turn"])
             recent.append(messages)
             compacted += int(details.get("compacted", False))
         messages = []
@@ -689,6 +757,8 @@ class RunStore:
                 FROM runs WHERE {column}=$1 ORDER BY created_at, run_id
             """, key)
             turns = {row["run_id"]: {**row, "tool_calls": []} for row in rows}
+            for run_id, images in (await self._image_metadata(conn, list(turns))).items():
+                turns[run_id]["images"] = images
             for turn in turns.values():
                 if turn.pop("archived_at") is not None and whole_chat:
                     turn["conversation_archived"] = True

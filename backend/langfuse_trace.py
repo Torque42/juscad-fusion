@@ -12,7 +12,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from httpx2 import AsyncClient, TransportError
 
 from .diagnostics import event
-from .provider_trace import sse_data_frames
+from .provider_trace import omit_inline_image_text, recorded_images, sse_data_frames
 
 
 DEFAULT_BASE = "https://cloud.langfuse.com"
@@ -73,8 +73,12 @@ def trace_spans(snapshot, redact):
         status = "interrupted"
         finished = datetime.now(timezone.utc)
     diagnostics = record["diagnostics"] or {}
+    attached_images = {attempt["attempt_id"]: images for attempt in attempts
+                       if (images := recorded_images(attempt["request_body"]))}
 
     def scrub(value):
+        if attached_images:
+            value = omit_inline_image_text(value)
         for secret in redact:
             value = value.replace(secret, "[REDACTED]")
         return value
@@ -166,6 +170,7 @@ def trace_spans(snapshot, redact):
                           parent=root_id, incoming=last["request_body"] if last else None,
                           outgoing=provider_output(last["response_body"]) if last else None,
                           metadata={"outcome": outcome, "evidence": step["evidence"], "provider_attempts": len(try_list),
+                                    "image_attachments": attached_images.get(last["attempt_id"]) if last else None,
                                     "reasoning_effort": diagnostics.get("reasoning_effort")},
                           model=outcome.get("model") or diagnostics.get("model"), usage=usage,
                           failed=outcome.get("status") != "completed")
