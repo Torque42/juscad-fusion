@@ -3,6 +3,7 @@ import {active, renderTurn, unchangedFinishedTurn, type Turn} from "./chat";
 
 type Adapter = {adapter_session_id: string; label: string; active_run_id?: string; active_document_name?: string};
 type Recent = {conversation_id: string; title: string; custom_title?: string | null; last_run_id: string};
+type SubmittedPrompt = Pick<Turn, "run_id" | "prompt">;
 function el<T extends HTMLElement = HTMLElement>(id: string): T {
   return document.getElementById(id) as T;
 }
@@ -20,6 +21,8 @@ const renameTitle = el<HTMLInputElement>("rename-title"), renameSave = el<HTMLBu
 const renameCancel = el<HTMLButtonElement>("rename-cancel"), renameError = el("rename-error");
 const url = (id: string) => "/?chat=" + encodeURIComponent(id);
 let chat: string | null = null, latest: Turn | undefined;
+let submittedPrompts: SubmittedPrompt[] = [];
+let recalledPrompt: {runId: string; value: string} | undefined;
 let routeVersion = 0;
 let titleVersion = 0, currentTitleVersion = 0, renameDialogVersion = 0, copyNoticeTimer: number | undefined;
 let copyVersion = 0;
@@ -100,6 +103,11 @@ function fit() {
   prompt.style.height = "auto";
   prompt.style.height = Math.min(prompt.scrollHeight, 160) + "px";
 }
+function saveDraft() {
+  sessionStorage.setItem(draftKey(), prompt.value);
+  fit();
+  controls();
+}
 function controls() {
   const adapter = adapters.find(a => a.adapter_session_id === select.value);
   const current = active(latest);
@@ -149,7 +157,10 @@ function applyTurn(turn: Turn, forceScroll = false) {
   const replacing = previous && previous.dataset.run === turn.run_id;
   const next = renderTurn(turn, replacing ? previous : undefined);
   if (replacing) updateTurns(() => previous.replaceWith(next));
-  else turns.append(next);
+  else {
+    turns.append(next);
+    submittedPrompts.push({run_id: turn.run_id, prompt: turn.prompt});
+  }
   latest = turn;
   el("empty").hidden = true;
   if (forceScroll || atBottom) feed.scrollTop = feed.scrollHeight;
@@ -452,6 +463,7 @@ async function loadChat(id: string) {
       for (const article of existing.slice(keep)) article.remove();
       turns.append(...replacements);
     });
+    submittedPrompts = history.map(({run_id, prompt}) => ({run_id, prompt}));
     latest = last;
     if (!loaded || active(last) || !select.value) restoreAdapter(last.adapter_session_id);
     loaded = true;
@@ -538,6 +550,7 @@ form.onsubmit = async event => {
       title(chatTitle(text));
     }
     prompt.value = "";
+    recalledPrompt = undefined;
     fit();
     applyTurn({run_id: reply.run_id, conversation_id: chat, adapter_session_id: adapter, prompt: text,
       status:"running", answer:null, error:null, tool_calls:[]}, true);
@@ -569,11 +582,40 @@ select.onchange = () => {
   diagnostic("adapter.selected", {adapter_session_id: select.value, conversation_id: chat});
   controls();
 };
-prompt.oninput = () => { sessionStorage.setItem(draftKey(), prompt.value); fit(); controls(); };
+function recallPrompt(event: KeyboardEvent) {
+  const up = event.key === "ArrowUp";
+  if ((!up && event.key !== "ArrowDown") || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey) return;
+  if (!chat || !loaded || sending || prompt.selectionStart !== prompt.selectionEnd) return;
+
+  const {value, selectionStart} = prompt;
+  if (!value && !up) return;
+  if (value && (value !== recalledPrompt?.value || (selectionStart !== 0 && selectionStart !== value.length))) return;
+
+  // Anchor recall to a run so the same position survives another Pilot adding prompts to this chat.
+  const entries = submittedPrompts.filter((entry, index, all) => entry.prompt !== all[index - 1]?.prompt);
+  const current = value ? entries.findIndex(entry => entry.run_id === recalledPrompt?.runId) : entries.length;
+  if (!entries.length || current < 0) return;
+  event.preventDefault();
+  const index = current + (up ? -1 : 1);
+  if (index < 0) return;
+  const next = entries[index];
+  prompt.value = next?.prompt ?? "";
+  recalledPrompt = next && {runId: next.run_id, value: prompt.value};
+  prompt.setSelectionRange(prompt.value.length, prompt.value.length);
+  saveDraft();
+}
+
+prompt.oninput = () => {
+  recalledPrompt = undefined;
+  saveDraft();
+};
 prompt.onkeydown = event => {
-  if (event.key === "Enter" && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {
+  if (event.isComposing || event.keyCode === 229) return;
+  if (event.key === "Enter" && !event.shiftKey) {
     event.preventDefault();
     if (!event.repeat && !send.disabled) form.requestSubmit();
+  } else {
+    recallPrompt(event);
   }
 };
 
@@ -613,6 +655,8 @@ function openChat(id: string | null) {
   const initial = routeVersion === 0;
   routeVersion++;
   chat = id;
+  submittedPrompts = [];
+  recalledPrompt = undefined;
   currentCustomTitle = null;
   closeChatActions();
   renameDialogVersion++;
