@@ -1241,7 +1241,9 @@ async def run_agent(store, client, model, session, run, prompt, starting_documen
                        "calls": [{"call_id": item.call_id, "name": item.name}
                                  for item in response.output if item.type == "function_call"],
                        "input_tokens": usage.input_tokens if usage else None,
-                       "output_tokens": usage.output_tokens if usage else None}
+                       "output_tokens": usage.output_tokens if usage else None,
+                       "cached_tokens": getattr(usage.input_tokens_details, "cached_tokens", None) if usage else None,
+                       "reasoning_tokens": getattr(usage.output_tokens_details, "reasoning_tokens", None) if usage else None}
             await store.model_finished(run, step, outcome)
             event("model.response", run_id=run, step=step, **outcome)
             if response.status != "completed":

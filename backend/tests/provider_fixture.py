@@ -483,7 +483,9 @@ async def respond(body: dict, request: Request):
                             headers={"x-request-id": "req-first", "retry-after-ms": "10"})
         received = hashlib.sha256(await request.body()).hexdigest()
         obj = {"id": "resp_retry", "object": "response", "created_at": 1, "model": body["model"] + "-fixture-revision",
-               "status": "completed", "output": reply("Recovered."), "fixture_received_sha256": received}
+               "status": "completed", "output": reply("Recovered."), "fixture_received_sha256": received,
+               "usage": {"input_tokens": 12, "input_tokens_details": {"cached_tokens": 4}, "output_tokens": 5,
+                         "output_tokens_details": {"reasoning_tokens": 2}, "total_tokens": 17}}
         return Response(json.dumps(obj, indent=3) + "\n", media_type="application/json",
                         headers={"x-request-id": "req-second"})
     elif prompt == "measure the first visible body":

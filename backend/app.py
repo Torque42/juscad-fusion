@@ -22,6 +22,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from .agent import PendingCall, run_agent
 from .diagnostics import BACKEND_BUILD, HttpDiagnostics, backend_log, event
 from .documents import DocumentInventory
+from .langfuse_trace import langfuse_exporter
 from .provider_trace import TracedModelClient
 from .store import RunStore, normalize_chat_title
 
@@ -107,6 +108,7 @@ def create_app():
             event("backend.starting", build=BACKEND_BUILD)
             url = os.getenv("DATABASE_URL")
             app.state.store = await resources.enter_async_context(RunStore.open(url)) if url else None
+            app.state.langfuse = await resources.enter_async_context(langfuse_exporter(app.state.store))
             app.state.model = os.getenv("OPENAI_MODEL", "gpt-6.2-sol")
             configured = (name.strip() for name in os.getenv("OPENAI_SELECTABLE_MODELS", "").split(","))
             app.state.selectable_models = dict.fromkeys([app.state.model, *MODEL_LABELS, *filter(None, configured)])
@@ -203,7 +205,13 @@ def create_app():
                                              session, run, request.prompt, starting, reasoning_effort=effort,
                                              allow_activation=http.headers.get("X-JusCAD-Activation") == "1"))
         tasks[run] = task
-        task.add_done_callback(lambda _: tasks.pop(run, None))
+
+        def finished(_):
+            tasks.pop(run, None)
+            if app.state.langfuse is not None:
+                app.state.langfuse.enqueue(run, tuple(item.credential for item in sessions.values()))
+
+        task.add_done_callback(finished)
         return {"run_id": run, "conversation_id": request.conversation_id or run,
                 "requested_model": model, "requested_reasoning_effort": effort}
 

@@ -156,6 +156,22 @@ class RunStore:
                 provider_request_id=$3, response_body=$4, transport_error=$5 WHERE attempt_id=$1
         """, attempt, status, request_id, body, error)
 
+    async def trace_snapshot(self, run):
+        async with self.pool.acquire() as conn, conn.transaction(isolation="repeatable_read", readonly=True):
+            record = await conn.fetchrow("SELECT * FROM runs WHERE run_id=$1", run)
+            if record is None:
+                return None
+            steps = await conn.fetch("SELECT * FROM model_steps WHERE run_id=$1 ORDER BY step", run)
+            attempts = await conn.fetch("""
+                SELECT * FROM provider_attempts WHERE run_id=$1 ORDER BY step, attempt_id
+            """, run)
+            calls = await conn.fetch("SELECT * FROM tool_calls WHERE run_id=$1 ORDER BY created_at, tool_call_id", run)
+            messages = await conn.fetch("""
+                SELECT m.* FROM adapter_messages m JOIN tool_calls c USING (tool_call_id)
+                WHERE c.run_id=$1 ORDER BY m.message_id
+            """, run)
+            return record, steps, attempts, calls, messages
+
     async def adapter_message(self, direction, message):
         # Called only for tool commands and matching replies. Handshakes carry credentials.
         call = message["tool_call_id"]

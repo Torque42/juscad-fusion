@@ -6,6 +6,8 @@
 
 **Model provider · Implemented.** The backend reads `OPENAI_API_KEY` and calls the OpenAI Responses API. The Pilot’s combined model and effort menu offers GPT-6.2 Sol and GPT-6.2 Astra. New chats default to Sol unless the deployment sets `OPENAI_MODEL`. Both models default to Medium effort. The backend advertises and validates available models and effort levels. Each chat remembers its last accepted model and effort. Each run uses its accepted settings throughout, and picker changes during a run apply to the next submission. Model-written answers show the model reported by the provider. The backend validates tool calls, routes Fusion calls to the selected adapter, persists outcomes, and returns those outcomes to the model for its next turn.
 
+**Langfuse tracing · Implemented.** When configured, the backend exports model requests and responses, usage, retries, and Fusion tool activity after each run. The Langfuse trace ID matches the JusCAD run ID. PostgreSQL retains the exact wire payloads.
+
 **Deployment and access.** Each account represents one engineer. In the implemented shared test environment, any connected Pilot can access the backend’s adapters and conversations. AWS deployment is pending and will use the same agent loop and adapter protocol as local development. Production access requires individual engineer accounts and adapter access controls, with free and paid plans. The planned hosted Pilot connects to the backend over HTTPS and the adapter uses a configurable secure WebSocket endpoint. An engineer can open multiple Pilot sessions.
 
 ## Conversations and runs · Implemented

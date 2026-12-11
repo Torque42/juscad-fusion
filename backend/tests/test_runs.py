@@ -16,6 +16,7 @@ import httpx2
 import uvicorn
 from openai import DefaultAsyncHttpxClient
 
+from backend.langfuse_trace import MAX_BATCH_BYTES, MAX_FIELD_BYTES, langfuse_exporter, trace_batches, valid_base
 from backend.store import RunStore
 from backend.tests.provider_fixture import app as fixture
 from backend.tests.test_connections import BackendServerCase
@@ -47,7 +48,7 @@ class RunTests(BackendServerCase):
         base = "http://127.0.0.1:%d/v1" % listener.getsockname()[1]
         env = patch.dict(os.environ, DATABASE_URL=self.url, OPENAI_BASE_URL=base,
                          OPENAI_API_KEY="local-test-fixture", OPENAI_MODEL="gpt-6.2-sol",
-                         OPENAI_SELECTABLE_MODELS="")
+                         OPENAI_SELECTABLE_MODELS="", LANGFUSE_PUBLIC_KEY="", LANGFUSE_SECRET_KEY="")
         env.start()
         self.addCleanup(env.stop)
         await super().asyncSetUp()
@@ -213,6 +214,82 @@ class RunTests(BackendServerCase):
         self.assertEqual([(turn["requested_model"], turn["response_model"]) for turn in turns],
                          [(astra, astra), (sol, sol + "-fixture-revision")])
         self.assertEqual([turn["requested_reasoning_effort"] for turn in turns], ["xhigh", "medium"])
+
+    async def test_langfuse_exports_persisted_run_history_without_blocking_the_run(self):
+        requests = []
+        delivery = asyncio.Event()
+        env = {"LANGFUSE_PUBLIC_KEY": "test-project", "LANGFUSE_SECRET_KEY": 'juscad-test-quoted-marker-"key\\secret',
+               "LANGFUSE_BASE_URL": "https://trace.example"}
+
+        async def receive(request):
+            self.assertEqual(str(request.url), "https://trace.example/api/public/otel/v1/traces")
+            self.assertEqual(request.headers["authorization"], "Bearer " + env["LANGFUSE_SECRET_KEY"])
+            self.assertEqual(request.headers["langfuse-project-id"], env["LANGFUSE_PUBLIC_KEY"])
+            self.assertEqual(request.headers["x-langfuse-ingestion-version"], "4")
+            self.assertNotIn("local-test-fixture", request.content.decode())
+            self.assertNotIn(identity["resume_credential"], request.content.decode())
+            self.assertNotIn("juscad-test-quoted-marker", request.content.decode())
+            await delivery.wait()
+            requests.append(json.loads(request.content))
+            return httpx2.Response(200, json={})
+
+        ws, identity, adapter = await self.connect_design()
+        client = httpx2.AsyncClient
+        with patch.dict(os.environ, env), patch(
+            "backend.langfuse_trace.AsyncClient",
+            side_effect=lambda **kwargs: client(transport=httpx2.MockTransport(receive), **kwargs),
+        ):
+            async with langfuse_exporter(self.app.state.store) as exporter:
+                self.app.state.langfuse = exporter
+                self.addCleanup(setattr, self.app.state, "langfuse", None)
+                _, first = await self.submit(adapter)
+                command = json.loads(await asyncio.wait_for(ws.recv(), 3))
+                ids = {"run_id": first["run_id"], "tool_call_id": command["tool_call_id"]}
+                await self.send(ws, "tool_received", **ids)
+                await self.send(ws, "tool_result", **ids, result={"name": "Gear local-test-fixture"},
+                                debug={"resume": identity["resume_credential"], "key": env["LANGFUSE_SECRET_KEY"]})
+                await self.state(first["run_id"], "completed")
+                delivery.set()
+                _, second = await self.submit(adapter, "trace retry", first["conversation_id"])
+                await self.state(second["run_id"], "completed")
+                await self.wait_for(lambda: len(requests) == 2)
+
+        def spans(index):
+            return requests[index]["resourceSpans"][0]["scopeSpans"][0]["spans"]
+
+        def field(observation, name):
+            return next(item["value"]["stringValue"] for item in observation["attributes"]
+                        if item["key"] == "langfuse.observation." + name)
+
+        root, *children = spans(0)
+        self.assertEqual(root["traceId"], first["run_id"])
+        self.assertEqual(json.loads(field(root, "input")), "What design is active?")
+        self.assertIn("Gear [REDACTED]", field(root, "output"))
+        self.assertTrue(all(child["traceId"] == first["run_id"] for child in children))
+        tool = next(child for child in children if field(child, "type") == "tool")
+        self.assertEqual(json.loads(field(tool, "output"))["result"], {"name": "Gear [REDACTED]"})
+        self.assertTrue(any(child.get("parentSpanId") == tool["spanId"] for child in children))
+        retry_trace = spans(1)
+        generation = next(child for child in retry_trace if field(child, "type") == "generation")
+        attempts = [child for child in retry_trace if child.get("parentSpanId") == generation["spanId"]]
+        self.assertEqual(len(attempts), 2)
+        self.assertIn("temporary upstream outage", field(attempts[0], "output"))
+        self.assertEqual(json.loads(field(generation, "usage_details")), {
+            "prompt_tokens": 12, "completion_tokens": 5, "prompt_tokens_details": {"cached_tokens": 4},
+            "completion_tokens_details": {"reasoning_tokens": 2},
+        })
+        record, steps, proof, calls, frames = await self.app.state.store.trace_snapshot(second["run_id"])
+        raw = json.dumps({"value": "\\" * MAX_FIELD_BYTES}).encode()
+        proof = [{**proof[-1], "request_body": raw, "response_body": raw}]
+        batches = list(trace_batches((record, steps, proof, calls, frames), ()))
+        self.assertTrue(all(len(batch) <= MAX_BATCH_BYTES for batch in batches))
+        observations = [span for batch in batches for span in json.loads(batch)["resourceSpans"][0]["scopeSpans"][0]["spans"]]
+        generation = next(item for item in observations if field(item, "type") == "generation")
+        for kind in ("input", "output"):
+            self.assertLessEqual(len(field(generation, kind).encode()), MAX_FIELD_BYTES)
+            self.assertTrue(json.loads(field(generation, kind))["truncated"])
+        for base in ("https://cloud.example:garbage", "https://cloud.example:99999", "https://@cloud.example"):
+            self.assertFalse(valid_base(base))
 
     async def test_provider_trace_records_each_retry_and_exact_unparsed_bodies(self):
         _, _, adapter = await self.connect_design()
