@@ -3,6 +3,7 @@ import {active, renderTurn, unchangedFinishedTurn, type Turn} from "./chat";
 
 type Adapter = {adapter_session_id: string; label: string; active_run_id?: string; active_document_name?: string};
 type Recent = {conversation_id: string; title: string; custom_title?: string | null; last_run_id: string};
+type ModelCatalogue = {default_model: string; models: {id: string; label: string}[]};
 type SubmittedPrompt = Pick<Turn, "run_id" | "prompt">;
 function el<T extends HTMLElement = HTMLElement>(id: string): T {
   return document.getElementById(id) as T;
@@ -12,6 +13,7 @@ const form = el<HTMLFormElement>("form"), send = el<HTMLButtonElement>("send"), 
 const feed = el("feed"), turns = el("turns"), error = el("error"), connection = el("connection");
 const activeDesign = el("active-design"), activeDesignLabel = el("active-design-label");
 const activeDesignName = el("active-design-name");
+const modelPicker = el<HTMLSelectElement>("model-picker");
 const chatSearch = el<HTMLInputElement>("chat-search"), searchStatus = el("chat-search-status");
 const chatList = el("chats"), chatActions = el("chat-actions");
 const actionStatus = el("chat-action-status"), renameChat = el<HTMLButtonElement>("rename-chat");
@@ -21,6 +23,9 @@ const renameTitle = el<HTMLInputElement>("rename-title"), renameSave = el<HTMLBu
 const renameCancel = el<HTMLButtonElement>("rename-cancel"), renameError = el("rename-error");
 const url = (id: string) => "/?chat=" + encodeURIComponent(id);
 let chat: string | null = null, latest: Turn | undefined;
+let modelCatalogue: ModelCatalogue | undefined;
+let nextModel: string | undefined;
+let modelRefreshAt = 0;
 let submittedPrompts: SubmittedPrompt[] = [];
 let recalledPrompt: {runId: string; value: string} | undefined;
 let routeVersion = 0;
@@ -131,6 +136,12 @@ function controls() {
     activeDesign.title = hasDesign ? "Current Fusion design" : "";
   }
   if (activeDesignName.textContent !== designStatus) activeDesignName.textContent = designStatus;
+  if (modelCatalogue) {
+    const preferred = nextModel ?? latest?.requested_model;
+    const model = modelCatalogue.models.find(choice => choice.id === preferred)?.id ?? modelCatalogue.default_model;
+    if (modelPicker.value !== model) modelPicker.value = model;
+  }
+  modelPicker.disabled = sending || !online || !loaded;
   connection.textContent = loadingHistory && !loaded ? "Opening chat…" : !online ? discoveryError || "Connecting to the backend…" : streamOffline ? "Reconnecting to live updates…" :
     select.value && !adapter ? "Fusion disconnected. Waiting for reconnection or another instance." :
     !adapters.length ? "Waiting for Fusion. Start the JusCAD adapter in Fusion to connect." :
@@ -492,6 +503,19 @@ async function loadChat(id: string) {
     }
   }
 }
+async function loadModels() {
+  modelRefreshAt = Date.now() + 10000;
+  try {
+    modelCatalogue = await request<ModelCatalogue>("/models", {signal: AbortSignal.timeout(5000)});
+    modelPicker.replaceChildren(...modelCatalogue.models.map(model => new Option(model.label, model.id)));
+    if (nextModel && !modelCatalogue.models.some(choice => choice.id === nextModel)) nextModel = undefined;
+    modelPicker.hidden = false;
+    modelRefreshAt = Infinity;
+    controls();
+  } catch {
+    // Model discovery is independent of chat history and adapter discovery.
+  }
+}
 async function refresh() {
   // Capture the route before the fetch: a first submission can establish a chat meanwhile.
   const route = chat;
@@ -519,6 +543,7 @@ async function refresh() {
   } catch (failure) {
     if (online || !discoveryError) diagnostic("backend.unavailable", {});
     online = false;
+    modelRefreshAt = 0;
     discoveryError = failure instanceof TypeError ? "Backend disconnected. Reconnecting…" :
       "Chat service unavailable. " + (failure as Error).message;
   }
@@ -526,6 +551,7 @@ async function refresh() {
 }
 async function poll() {
   await refresh();
+  if (online && Date.now() >= modelRefreshAt) await loadModels();
   window.setTimeout(poll, 2000);
 }
 form.onsubmit = async event => {
@@ -533,17 +559,22 @@ form.onsubmit = async event => {
   if (send.disabled || sending) return;
   const version = routeVersion;
   const text = prompt.value, adapter = select.value, key = draftKey();
+  const preferred = nextModel ?? latest?.requested_model ?? undefined;
+  // The backend supplies its current default when there is no available saved or explicit choice.
+  const model = !modelCatalogue || modelPicker.value === preferred ? preferred : undefined;
   sending = true;
   controls();
   error.textContent = "";
   try {
-    const reply = await request<{run_id: string; conversation_id: string}>("/runs", {
+    const reply = await request<{run_id: string; conversation_id: string; requested_model: string}>("/runs", {
       method: "POST", headers: {"Content-Type": "application/json", "X-JusCAD-Activation": "1"},
-      body: JSON.stringify({adapter_session_id: adapter, prompt: text, conversation_id: chat}),
+      body: JSON.stringify({adapter_session_id: adapter, prompt: text, conversation_id: chat, model}),
     });
     diagnostic("run.accepted", {run_id: reply.run_id, conversation_id: reply.conversation_id, adapter_session_id: adapter});
     if (sessionStorage.getItem(key) === text) sessionStorage.removeItem(key);
     if (version !== routeVersion) return;
+    nextModel = undefined;
+    if (modelPicker.value !== reply.requested_model) modelRefreshAt = 0;
     if (!chat) {
       chat = reply.conversation_id;
       window.history.replaceState(null, "", url(chat));
@@ -553,13 +584,14 @@ form.onsubmit = async event => {
     recalledPrompt = undefined;
     fit();
     applyTurn({run_id: reply.run_id, conversation_id: chat, adapter_session_id: adapter, prompt: text,
-      status:"running", answer:null, error:null, tool_calls:[]}, true);
+      requested_model: reply.requested_model, status:"running", answer:null, error:null, tool_calls:[]}, true);
     recents = [{conversation_id: chat, title: el("title").textContent!, custom_title: currentCustomTitle, last_run_id:reply.run_id},
       ...recents.filter(c => c.conversation_id !== chat)];
     renderChatList();
     watch();
   } catch (failure) {
     if (version !== routeVersion) return;
+    if (model && !(failure instanceof TypeError)) modelRefreshAt = 0;
     error.textContent = failure instanceof TypeError ? "Couldn’t confirm delivery. Check recent chats before sending again. Your draft is saved." : (failure as Error).message;
   } finally {
     if (version === routeVersion) {
@@ -582,6 +614,7 @@ select.onchange = () => {
   diagnostic("adapter.selected", {adapter_session_id: select.value, conversation_id: chat});
   controls();
 };
+modelPicker.onchange = () => { nextModel = modelPicker.value; };
 function recallPrompt(event: KeyboardEvent) {
   const up = event.key === "ArrowUp";
   if ((!up && event.key !== "ArrowDown") || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey) return;
@@ -655,6 +688,7 @@ function openChat(id: string | null) {
   const initial = routeVersion === 0;
   routeVersion++;
   chat = id;
+  nextModel = undefined;
   submittedPrompts = [];
   recalledPrompt = undefined;
   currentCustomTitle = null;

@@ -86,6 +86,7 @@ code,pre{font: .9em/1.5 AdwaitaMono,monospace}
 .response-actions button{background:transparent;border:1px solid var(--border);border-radius:4px;padding:4px 8px}
 .response-actions button:not([aria-disabled=true]):hover{background:var(--grid);color:var(--ink)}
 .response-actions button[aria-disabled=true]{cursor:default}
+.response-model{overflow-wrap:anywhere}
 details,.phase,#connection,#error{font-size:13px;color:var(--muted)}
 details{margin:8px 0}
 details summary{cursor:pointer;width:fit-content}
@@ -95,11 +96,14 @@ details summary{cursor:pointer;width:fit-content}
 footer{padding-top:8px;padding-bottom:max(20px,env(safe-area-inset-bottom))}
 #connection:not(:empty),#error:not(:empty){margin-bottom:8px}
 #composer-context{display:flex;align-items:flex-start;gap:7px;padding:0 6px;color:var(--muted);font-size:13px;line-height:20px}
-#composer-context:has(#active-design-name:not(:empty)){margin-top:8px}
+#composer-context:has(#active-design-name:not(:empty),#model-picker:not([hidden])){margin-top:8px}
 #composer-context:has(#active-design-name:empty) svg{display:none}
 #composer-context svg{width:17px;height:17px;flex:none;margin-top:1px}
 #active-design{min-width:0;overflow-wrap:anywhere}
 #active-design-label{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+#model-picker{flex:none;max-width:45%;min-height:24px;margin-left:auto;padding:0 2px;border:0;border-radius:4px;background:transparent}
+#model-picker:enabled:hover{color:var(--ink);background:var(--grid)}
+#model-picker:disabled{cursor:default}
 #error{color:var(--ink)}
 #form{display:flex;align-items:flex-end;gap:10px;padding:10px;background:var(--canvas);border:1px solid var(--border);border-radius:8px}
 #form:focus-within{border-color:var(--accent)}

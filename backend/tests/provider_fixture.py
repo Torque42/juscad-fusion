@@ -482,7 +482,7 @@ async def respond(body: dict, request: Request):
             return Response(b"temporary upstream outage\n", status_code=503,
                             headers={"x-request-id": "req-first", "retry-after-ms": "10"})
         received = hashlib.sha256(await request.body()).hexdigest()
-        obj = {"id": "resp_retry", "object": "response", "created_at": 1, "model": body["model"],
+        obj = {"id": "resp_retry", "object": "response", "created_at": 1, "model": body["model"] + "-fixture-revision",
                "status": "completed", "output": reply("Recovered."), "fixture_received_sha256": received}
         return Response(json.dumps(obj, indent=3) + "\n", media_type="application/json",
                         headers={"x-request-id": "req-second"})

@@ -26,6 +26,7 @@ from .provider_trace import TracedModelClient
 from .store import RunStore, normalize_chat_title
 
 log = logging.getLogger("uvicorn.error.juscad")
+MODEL_LABELS = {"gpt-6.2-sol": "Sol", "gpt-6.2-astra": "Astra"}
 
 
 class ProtocolError(ValueError):
@@ -45,6 +46,7 @@ class Submission(BaseModel):
     adapter_session_id: str = Field(min_length=1, max_length=128)
     conversation_id: str | None = Field(default=None, min_length=1, max_length=128)
     prompt: str = Field(min_length=1, max_length=32000)
+    model: str | None = Field(default=None, min_length=1, max_length=128)
 
 
 @dataclass
@@ -103,6 +105,8 @@ def create_app():
             url = os.getenv("DATABASE_URL")
             app.state.store = await resources.enter_async_context(RunStore.open(url)) if url else None
             app.state.model = os.getenv("OPENAI_MODEL", "gpt-6.2-sol")
+            configured = (name.strip() for name in os.getenv("OPENAI_SELECTABLE_MODELS", "").split(","))
+            app.state.selectable_models = dict.fromkeys([app.state.model, *MODEL_LABELS, *filter(None, configured)])
             app.state.provider = None
             if os.getenv("OPENAI_API_KEY"):
                 app.state.provider = await resources.enter_async_context(
@@ -139,6 +143,12 @@ def create_app():
         active = await app.state.store.reservations() if app.state.store else {}
         return [s.info(active.get(s.id)) for s in sessions.values() if s.socket and s.snapshot is not None]
 
+    @app.get("/models")
+    async def list_models():
+        return {"default_model": app.state.model, "models": [
+            {"id": model, "label": MODEL_LABELS.get(model, model)} for model in app.state.selectable_models
+        ]}
+
     @app.get("/adapters/{session_id}", response_model_exclude_none=True)
     async def get_adapter(session_id: str) -> AdapterInfo:
         session = sessions.get(session_id)
@@ -151,6 +161,9 @@ def create_app():
     async def submit(request: Submission, http: Request):
         if not request.prompt.strip():
             raise HTTPException(422, "Prompt is blank")
+        model = request.model if request.model is not None else app.state.model
+        if model not in app.state.selectable_models:
+            raise HTTPException(422, "Choose an available model.")
         if app.state.store is None or app.state.provider is None:
             raise HTTPException(503, "Run submission requires DATABASE_URL and OPENAI_API_KEY")
         session = sessions.get(request.adapter_session_id)
@@ -167,17 +180,17 @@ def create_app():
                                             request.prompt, request.conversation_id,
                                             diagnostics={"pilot_request_id": http.state.request_id,
                                                          "backend_build": BACKEND_BUILD, "adapter_build": session.adapter_build,
-                                                         "fusion_version": session.fusion_version, "model": app.state.model})
+                                                         "fusion_version": session.fusion_version, "model": model})
         if run is None:
             raise HTTPException(409, "Conversation or adapter busy" if request.conversation_id else "Adapter busy")
         event("run.accepted", request_id=http.state.request_id, run_id=run,
-              conversation_id=request.conversation_id or run, adapter_session_id=session.id)
-        task = asyncio.create_task(run_agent(app.state.store, app.state.provider, app.state.model,
+              conversation_id=request.conversation_id or run, adapter_session_id=session.id, model=model)
+        task = asyncio.create_task(run_agent(app.state.store, app.state.provider, model,
                                              session, run, request.prompt, starting,
                                              allow_activation=http.headers.get("X-JusCAD-Activation") == "1"))
         tasks[run] = task
         task.add_done_callback(lambda _: tasks.pop(run, None))
-        return {"run_id": run, "conversation_id": request.conversation_id or run}
+        return {"run_id": run, "conversation_id": request.conversation_id or run, "requested_model": model}
 
     @app.get("/conversations")
     async def conversations():

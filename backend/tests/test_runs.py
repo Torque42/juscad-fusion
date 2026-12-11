@@ -46,14 +46,18 @@ class RunTests(BackendServerCase):
         await self.wait_for(lambda: provider.started)
         base = "http://127.0.0.1:%d/v1" % listener.getsockname()[1]
         env = patch.dict(os.environ, DATABASE_URL=self.url, OPENAI_BASE_URL=base,
-                         OPENAI_API_KEY="local-test-fixture")
+                         OPENAI_API_KEY="local-test-fixture", OPENAI_MODEL="gpt-6.2-sol",
+                         OPENAI_SELECTABLE_MODELS="")
         env.start()
         self.addCleanup(env.stop)
         await super().asyncSetUp()
 
-    async def submit(self, adapter, prompt="What design is active?", conversation=None, *, allow_activation=False):
+    async def submit(self, adapter, prompt="What design is active?", conversation=None, *, allow_activation=False, model=None):
         def send():
-            body = json.dumps({"adapter_session_id": adapter, "prompt": prompt, "conversation_id": conversation}).encode()
+            payload = {"adapter_session_id": adapter, "prompt": prompt, "conversation_id": conversation}
+            if model is not None:
+                payload["model"] = model
+            body = json.dumps(payload).encode()
             headers = {"Content-Type": "application/json"}
             if allow_activation:
                 headers["X-JusCAD-Activation"] = "1"
@@ -162,6 +166,41 @@ class RunTests(BackendServerCase):
         self.assertTrue(all("payload" not in f for f in trace["adapter_messages"]))
         self.assertTrue(all("request_body" not in a and "response_body" not in a for a in trace["provider_attempts"]))
         self.assertNotIn("provider_attempts", record)
+
+    async def test_model_allowlist_pins_each_run_and_reports_the_provider_model(self):
+        sol, astra = "gpt-6.2-sol", "gpt-6.2-astra"
+        self.assertEqual(await self.get("/models"), {"default_model": sol, "models": [
+            {"id": sol, "label": "Sol"}, {"id": astra, "label": "Astra"},
+        ]})
+        ws, _, adapter = await self.connect_design()
+        self.assertEqual(await self.submit(adapter, model="unlisted"),
+                         (422, {"detail": "Choose an available model."}))
+        self.assertEqual(await self.get("/conversations"), [])
+
+        code, first = await self.submit(adapter, model=astra)
+        self.assertEqual(code, 202)
+        async with asyncio.timeout(5):
+            cmd = json.loads(await ws.recv())
+        run = first["run_id"]
+        self.assertEqual(first["requested_model"], astra)
+        running = await self.get("/runs/" + run)
+        self.assertEqual(running["requested_model"], astra)
+        self.assertIsNone(running["response_model"])
+        self.assertEqual((await self.submit(adapter, model=sol))[0], 409)
+        await self.send(ws, "tool_result", run_id=run, tool_call_id=cmd["tool_call_id"], result={"name": "Gear"})
+        await self.state(run, "completed")
+        trace = await inspect_trace(Namespace(run_id=run, full=True))
+        requests = [json.loads(attempt["request_body"]) for attempt in trace["provider_attempts"]]
+        self.assertEqual([request["model"] for request in requests], [astra, astra])
+
+        chat = first["conversation_id"]
+        code, second = await self.submit(adapter, "trace retry", chat)
+        self.assertEqual(code, 202)
+        self.assertEqual(second["requested_model"], sol)
+        await self.state(second["run_id"], "completed")
+        turns = await self.get("/conversations/" + chat)
+        self.assertEqual([(turn["requested_model"], turn["response_model"]) for turn in turns],
+                         [(astra, astra), (sol, sol + "-fixture-revision")])
 
     async def test_provider_trace_records_each_retry_and_exact_unparsed_bodies(self):
         _, _, adapter = await self.connect_design()
@@ -1867,6 +1906,7 @@ class RunTests(BackendServerCase):
                                 result={**warning, "status": "restored", "current": warning["before"], "decision": decision})
                 final = await self.state(run, "canceled" if decision == "cancel" else "completed")
                 self.assertIn("Restored", final["answer"])
+                self.assertIsNone(final["response_model"])
 
     async def test_unknown_write_after_reconnect_is_never_redispatched(self):
         ws, identity, adapter = await self.connect_design()

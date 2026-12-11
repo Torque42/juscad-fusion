@@ -12,6 +12,7 @@ type ToolCall = {tool_call_id: string; name: string; status: string; arguments: 
 export type Turn = {
   run_id: string; conversation_id: string; adapter_session_id: string; prompt: string;
   conversation_title?: string;
+  requested_model?: string | null; response_model?: string | null;
   status: string; answer: string | null; error: string | null; updated_at?: string;
   tool_calls: ToolCall[];
 };
@@ -19,7 +20,7 @@ export function active(turn?: Turn) {
   return !!turn && ["running", "waiting_for_fusion", "canceling"].includes(turn.status);
 }
 function turnRevision(turn: Turn) {
-  return JSON.stringify([turn.status, turn.updated_at,
+  return JSON.stringify([turn.status, turn.updated_at, turn.response_model,
     turn.tool_calls.map(call => [call.tool_call_id, call.status, call.updated_at])]);
 }
 export function unchangedFinishedTurn(article: HTMLElement | undefined, turn: Turn) {
@@ -99,7 +100,7 @@ function activationCard(turn: Turn, call: ToolCall, activation: Activation) {
   return card;
 }
 
-function copyResponse(markdownSource: string) {
+function responseActions(markdownSource: string, responseModel?: string | null) {
   const actions = node("div", "response-actions", "");
   const copy = document.createElement("button");
   copy.type = "button";
@@ -119,7 +120,9 @@ function copyResponse(markdownSource: string) {
       copy.removeAttribute("aria-disabled");
     }
   });
-  actions.append(copy, status);
+  actions.append(copy);
+  if (responseModel) actions.append(node("span", "response-model", responseModel));
+  actions.append(status);
   return actions;
 }
 
@@ -187,7 +190,7 @@ export function renderTurn(turn: Turn, previous?: HTMLElement): HTMLElement {
       link.target = "_blank";
       link.rel = "noopener noreferrer";
     }
-    article.append(answer, copyResponse(turn.answer));
+    article.append(answer, responseActions(turn.answer, turn.response_model));
   }
   if (turn.status !== "completed" && !((pending || switching) && turn.status === "running")) {
     const lastCall = turn.tool_calls.at(-1);

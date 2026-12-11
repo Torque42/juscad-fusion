@@ -584,7 +584,13 @@ class RunStore:
                 SELECT run_id, conversation_id, adapter_session_id, prompt,
                     CASE WHEN cancel_requested AND status IN ('running','waiting_for_fusion')
                          THEN 'canceling' ELSE status END AS status,
-                    answer, error, created_at, updated_at
+                    answer, error, created_at, updated_at, diagnostics->>'model' AS requested_model,
+                    CASE WHEN answer IS NOT NULL THEN (
+                        SELECT CASE WHEN outcome->>'status' = 'completed' AND outcome->'calls' = '[]'::jsonb
+                                    THEN outcome->>'model' END
+                        FROM model_steps WHERE model_steps.run_id = runs.run_id
+                        ORDER BY step DESC LIMIT 1
+                    ) END AS response_model
                 FROM runs WHERE {column}=$1 ORDER BY created_at, run_id
             """, key)
             turns = {row["run_id"]: {**row, "tool_calls": []} for row in rows}
