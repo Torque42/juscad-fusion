@@ -35,6 +35,7 @@ from .materials import MaterialRef, valid_material_assignment, valid_material_se
 from .documents import DocumentInventory
 from .inspection import returned_refs, valid_inspection
 from .parameters import EditResult, ParameterPage, edit_message
+from .model_stream import final_answer, stream_response
 from .provider_trace import tracing_step
 from .physical_properties import PhysicalPropertiesResult
 from .selection import valid_selection
@@ -1225,10 +1226,13 @@ async def run_agent(store, client, model, session, run, prompt, starting_documen
             event("model.request", run_id=run, step=step, model=model)
             try:
                 with tracing_step(store, run, step):
-                    response = await client.responses.create(
+                    response, request_id = await stream_response(
+                        client, lambda text: store.set_answer_preview(run, text),
                         model=model, instructions=INSTRUCTIONS, input=inputs, tools=TOOLS,
                         tool_choice="none" if answer_required else "auto", parallel_tool_calls=False,
                         store=False, include=["reasoning.encrypted_content"], **reasoning)
+                if response is None:
+                    raise RunError("incomplete_model_response")
             except (Exception, asyncio.CancelledError) as exc:
                 outcome = {"error_type": type(exc).__name__, "http_status": getattr(exc, "status_code", None),
                            "request_id": getattr(exc, "request_id", None)}
@@ -1236,7 +1240,7 @@ async def run_agent(store, client, model, session, run, prompt, starting_documen
                 await store.model_finished(run, step, outcome)
                 raise
             usage = response.usage
-            outcome = {"response_id": response.id, "request_id": getattr(response, "_request_id", None),
+            outcome = {"response_id": response.id, "request_id": request_id,
                        "model": response.model, "status": response.status,
                        "calls": [{"call_id": item.call_id, "name": item.name}
                                  for item in response.output if item.type == "function_call"],
@@ -1250,11 +1254,7 @@ async def run_agent(store, client, model, session, run, prompt, starting_documen
                 raise RunError("incomplete_model_response")
             calls = [item for item in response.output if item.type == "function_call"]
             if not calls:
-                answer = response.output_text.strip()
-                if not answer:
-                    refusals = [part.refusal for item in response.output if item.type == "message"
-                                for part in item.content if part.type == "refusal"]
-                    answer = "\n".join(refusals).strip()
+                answer = final_answer(response)
                 if not answer:
                     raise RunError("empty_model_answer")
                 await store.run_state(run, "completed", answer=answer)

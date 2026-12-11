@@ -23,6 +23,7 @@
 - Below the composer, the Pilot shows a cube icon and the design currently active in the selected Fusion instance. It uses the existing adapter refresh, shows **No active design** when appropriate, and clears the design indicator on disconnect.
 - Multiple Pilots can select the same adapter. PostgreSQL enforces one active run per adapter and one per conversation. Conflicting submissions receive HTTP 409 immediately. Separate conversations on separate adapters can run concurrently. A fresh Pilot can open the selected adapter’s active run in another tab.
 - The Pilot polls the adapter and recent-chat lists every two seconds after each refresh completes. It submits and cancels runs over HTTP. Each tab viewing an active run receives its persisted state and subsequent updates through Server-Sent Events keyed by `run_id`. Closing a browser tab leaves the run and its reservation alive. If the Pilot loses the submission acknowledgment, it retains the draft. The engineer can check recent chats and explicitly resend.
+- The Pilot streams model text tagged as a final answer. An untagged final answer appears when the run completes. Reconnecting restores the preview, completion replaces it with the saved answer, and stopping or failing clears it. The Pilot shows the current tool action, **Thinking…** between calls, and any required Fusion decisions inline. Once the answer starts, tool activity appears as an expandable summary of outcomes.
 
 ## Adapter sessions, documents, and tool calls
 

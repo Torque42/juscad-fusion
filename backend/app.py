@@ -208,6 +208,7 @@ def create_app():
 
         def finished(_):
             tasks.pop(run, None)
+            app.state.store.set_answer_preview(run, "")
             if app.state.langfuse is not None:
                 app.state.langfuse.enqueue(run, tuple(item.credential for item in sessions.values()))
 
@@ -306,16 +307,28 @@ def create_app():
         store = app.state.store
 
         async def snapshots():
-            with store.watch(run_id) as changed:
+            sent_preview = ""
+            with store.watch(run_id) as watcher:
                 while True:
-                    changed.clear()
-                    state = await store.get(run_id)
-                    yield "data: " + json.dumps(jsonable_encoder(state)) + "\n\n"
-                    if state["status"] in {"completed", "failed", "interrupted", "canceled"}:
-                        return
-                    while not changed.is_set():
+                    watcher.changed.clear()
+                    if watcher.state_changed:
+                        watcher.state_changed = False
+                        state = await store.get(run_id)
+                        sent_preview = store.answer_previews.get(run_id, "") if state["status"] == "running" else ""
+                        if sent_preview:
+                            state["answer_preview"] = sent_preview
+                        yield "data: " + json.dumps(jsonable_encoder(state)) + "\n\n"
+                        if state["status"] in {"completed", "failed", "interrupted", "canceled"}:
+                            return
+                    if not watcher.state_changed and state["status"] == "running":
+                        preview = store.answer_previews.get(run_id, "")
+                        if preview != sent_preview:
+                            update = {"append": preview[len(sent_preview):]} if preview.startswith(sent_preview) else {"text": preview}
+                            sent_preview = preview
+                            yield "event: answer_preview\ndata: " + json.dumps(update) + "\n\n"
+                    while not watcher.changed.is_set():
                         try:
-                            await asyncio.wait_for(changed.wait(), 15)
+                            await asyncio.wait_for(watcher.changed.wait(), 15)
                         except TimeoutError:
                             yield ": keepalive\n\n"
 

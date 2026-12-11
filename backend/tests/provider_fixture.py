@@ -1,12 +1,15 @@
 """Local Responses API fixture used only by integration tests."""
 
+import asyncio
 import hashlib
 import json
 from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.responses import StreamingResponse
 
 app = FastAPI()
+stream_gates: dict[str, asyncio.Event] = {}
 
 
 def call(tool, **args):
@@ -15,9 +18,51 @@ def call(tool, **args):
              "name": tool, "arguments": json.dumps(args), "status": "completed"}]
 
 
-def reply(answer):
-    return [{"type": "message", "id": "msg_test", "role": "assistant", "status": "completed",
-             "content": [{"type": "output_text", "text": answer, "annotations": []}]}]
+def reply(answer, phase="final_answer"):
+    item = {"type": "message", "id": "msg_" + uuid4().hex, "role": "assistant", "status": "completed",
+            "content": [{"type": "output_text", "text": answer, "annotations": []}]}
+    if phase is not None:
+        item["phase"] = phase
+    return [item]
+
+
+def response_events(response, prompt, headers=None):
+    async def frames():
+        sequence = 0
+
+        def frame(kind, **fields):
+            nonlocal sequence
+            sequence += 1
+            return f"event: {kind}\ndata: " + json.dumps({"type": kind, "sequence_number": sequence, **fields}) + "\n\n"
+
+        for index, item in enumerate(response["output"]):
+            added = {**item, "status": "in_progress"}
+            if item["type"] == "message":
+                added["content"] = []
+            elif item["type"] == "function_call":
+                added["arguments"] = ""
+            yield frame("response.output_item.added", output_index=index, item=added)
+            if item["type"] == "message":
+                text = item["content"][0]["text"]
+                first, space, rest = text.partition(" ")
+                if prompt == "stream credential fixture" and item.get("phase") == "commentary":
+                    middle = len("trace-prefix ") + 8
+                    first, space, rest = text[:middle], "", text[middle:]
+                yield frame("response.output_text.delta", output_index=index, content_index=0,
+                            item_id=item["id"], delta=first, logprobs=[])
+                if (item.get("phase") == "final_answer" and prompt != "stream terminal fixture"
+                        and (gate := stream_gates.get(prompt))):
+                    await gate.wait()
+                if rest:
+                    yield frame("response.output_text.delta", output_index=index, content_index=0,
+                                item_id=item["id"], delta=space + rest, logprobs=[])
+            yield frame("response.output_item.done", output_index=index, item=item)
+        if prompt != "stream truncated fixture":
+            yield frame("response." + response["status"], response=response)
+        if prompt == "stream terminal fixture":
+            await stream_gates[prompt].wait()
+
+    return StreamingResponse(frames(), media_type="text/event-stream", headers=headers)
 
 
 @app.post("/v1/responses")
@@ -477,6 +522,13 @@ async def respond(body: dict, request: Request):
     elif prompt == "repeat previous response":
         prior = [item for item in inputs if item.get("role") == "assistant"]
         output = reply(prior[-1]["content"] if prior else "No previous answer.")
+    elif prompt in stream_gates:
+        output = reply("Planning only", "commentary") + reply("Untagged only", None) + reply("Actual streamed answer.")
+    elif prompt == "stream credential fixture":
+        credential = request.headers["authorization"].removeprefix("Bearer ")
+        output = reply(f"trace-prefix {credential} trace-suffix", "commentary") + reply("Actual streamed answer.")
+    elif prompt == "untagged stream fixture":
+        output = reply("Untagged answer.", None)
     elif prompt == "trace retry":
         if request.headers.get("x-stainless-retry-count") == "0":
             return Response(b"temporary upstream outage\n", status_code=503,
@@ -486,8 +538,7 @@ async def respond(body: dict, request: Request):
                "status": "completed", "output": reply("Recovered."), "fixture_received_sha256": received,
                "usage": {"input_tokens": 12, "input_tokens_details": {"cached_tokens": 4}, "output_tokens": 5,
                          "output_tokens_details": {"reasoning_tokens": 2}, "total_tokens": 17}}
-        return Response(json.dumps(obj, indent=3) + "\n", media_type="application/json",
-                        headers={"x-request-id": "req-second"})
+        return response_events(obj, prompt, {"x-request-id": "req-second"})
     elif prompt == "measure the first visible body":
         start = json.loads(inputs[-2]["content"])
         output = call("get_bounding_boxes", target_document_id=start["starting_document_id"], refs=None, offset=0)
@@ -506,5 +557,5 @@ async def respond(body: dict, request: Request):
                      "inspect its owning body": "get_selection", "measure my selected pair": "get_selection"}
         tool = "list_open_documents" if prompt.startswith(("summarize design ", "save design ")) else requested.get(prompt, "get_active_document_name")
         output = call(tool)
-    return {"id": "resp_" + uuid4().hex, "object": "response", "created_at": 1,
-            "model": body["model"], "status": "completed", "output": output}
+    return response_events({"id": "resp_" + uuid4().hex, "object": "response", "created_at": 1,
+                            "model": body["model"], "status": "completed", "output": output}, prompt)

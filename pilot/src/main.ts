@@ -1,5 +1,5 @@
 import "./style.css";
-import {active, renderTurn, unchangedFinishedTurn, type Turn} from "./chat";
+import {active, renderAnswer, renderTurn, unchangedFinishedTurn, type Turn} from "./chat";
 import {createModelMenu, type ModelChoice} from "./model-menu";
 
 type Adapter = {adapter_session_id: string; label: string; active_run_id?: string; active_document_name?: string};
@@ -40,6 +40,7 @@ let adapters: Adapter[] = [], recents: Recent[] = [], online = false, loaded = f
 let searchMatches: Recent[] | null = null;
 let searchRequest: AbortController | undefined, searchTimer: number | undefined;
 let sending = false, stopping = false, stream: EventSource | null = null, watching = "";
+let previewFrame = 0;
 let discoveryError = "";
 let streamOffline = false, lastList = "", lastOptions = "", loadingHistory = false;
 
@@ -178,6 +179,8 @@ function updateTurns(update: () => void) {
 }
 
 function applyTurn(turn: Turn, forceScroll = false) {
+  cancelAnimationFrame(previewFrame);
+  previewFrame = 0;
   const atBottom = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 90;
   const previous = turns.lastElementChild as HTMLElement | null;
   const replacing = previous && previous.dataset.run === turn.run_id;
@@ -194,6 +197,8 @@ function applyTurn(turn: Turn, forceScroll = false) {
 function watch() {
   const id = active(latest) ? latest!.run_id : "";
   if (id === watching && (!stream || stream.readyState !== EventSource.CLOSED)) return;
+  cancelAnimationFrame(previewFrame);
+  previewFrame = 0;
   stream?.close();
   stream = null;
   watching = id;
@@ -221,6 +226,32 @@ function watch() {
     watch();
     controls();
   };
+  source.addEventListener("answer_preview", event => {
+    if (stream !== source || latest?.run_id !== id || latest.status !== "running") return;
+    try {
+      const update: {append?: unknown; text?: unknown} = JSON.parse(event.data);
+      const preview = typeof update.text === "string" ? update.text :
+        typeof update.append === "string" ? (latest.answer_preview ?? "") + update.append : undefined;
+      if (preview === undefined) return;
+      latest = {...latest, answer_preview: preview};
+    } catch {
+      diagnostic("stream.invalid_preview", {run_id: id});
+      return;
+    }
+    if (previewFrame) return;
+    previewFrame = requestAnimationFrame(() => {
+      previewFrame = 0;
+      if (stream !== source || latest?.run_id !== id || latest.status !== "running") return;
+      const answer = turns.lastElementChild?.querySelector<HTMLElement>(".response-preview");
+      if (!answer || !latest.answer_preview) {
+        applyTurn(latest);
+        return;
+      }
+      const atBottom = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 90;
+      renderAnswer(answer, latest.answer_preview, true);
+      if (atBottom) feed.scrollTop = feed.scrollHeight;
+    });
+  });
   source.onerror = () => {
     if (stream === source && !streamOffline) {
       diagnostic("stream.disconnected", {run_id: id});
@@ -479,6 +510,7 @@ async function loadChat(id: string) {
     if (version !== routeVersion || sending || latest !== old) return;
     const atBottom = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 90;
     const last = history.at(-1)!;
+    if (old?.run_id === last.run_id && last.status === "running") last.answer_preview = old.answer_preview;
     const existing = Array.from(turns.children) as HTMLElement[];
     const previousTurns = new Map(existing.map(article => [article.dataset.run, article]));
     // Keep finished turns mounted during background refreshes so their controls retain focus and feedback.

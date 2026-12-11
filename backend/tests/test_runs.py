@@ -18,9 +18,14 @@ from openai import DefaultAsyncHttpxClient
 
 from backend.langfuse_trace import MAX_BATCH_BYTES, MAX_FIELD_BYTES, langfuse_exporter, trace_batches, valid_base
 from backend.store import RunStore
-from backend.tests.provider_fixture import app as fixture
+from backend.tests.provider_fixture import app as fixture, stream_gates
 from backend.tests.test_connections import BackendServerCase
 from tools.run_trace import inspect as inspect_trace
+
+
+def fixture_response(stream):
+    completed = [json.loads(line[6:]) for line in stream.splitlines() if line.startswith("data: ")]
+    return next(event["response"] for event in completed if event["type"] == "response.completed")
 
 
 @unittest.skipUnless(os.getenv("TEST_DATABASE_URL"), "TEST_DATABASE_URL required for PostgreSQL integration")
@@ -90,6 +95,137 @@ class RunTests(BackendServerCase):
                     self.fail(record)
                 await asyncio.sleep(0.02)
 
+    async def test_answer_stream_filters_text_and_recovers_the_preview_on_reconnect(self):
+        _, _, adapter = await self.connect_design()
+        prompt = "stream final fixture"
+        gate = stream_gates[prompt] = asyncio.Event()
+        try:
+            _, body = await self.submit(adapter, prompt)
+            run = body["run_id"]
+            url = f"http://{self.address}/runs/{run}/events"
+            async with httpx2.AsyncClient(timeout=5) as client:
+                async with client.stream("GET", url) as first:
+                    async for line in first.aiter_lines():
+                        if line.startswith("data: "):
+                            payload = json.loads(line[6:])
+                            if text := payload.get("answer_preview") or payload.get("append"):
+                                self.assertEqual(text, "Actual")
+                                break
+                    else:
+                        self.fail("No preview while the provider was still streaming")
+                async with client.stream("GET", url) as reconnect:
+                    lines = reconnect.aiter_lines()
+                    snapshot = json.loads((await anext(lines)).removeprefix("data: "))
+                    self.assertEqual(snapshot["answer_preview"], "Actual")
+                    self.assertIsNone(snapshot["answer"])
+                    gate.set()
+                    async for line in lines:
+                        if line.startswith("data: "):
+                            payload = json.loads(line[6:])
+                            if payload.get("status") == "completed":
+                                self.assertEqual(payload["answer"], "Actual streamed answer.")
+                                self.assertNotIn("answer_preview", payload)
+                                break
+                    else:
+                        self.fail("No completed snapshot after reconnect")
+            self.assertNotIn(run, self.app.state.store.answer_previews)
+        finally:
+            gate.set()
+            stream_gates.pop(prompt, None)
+
+    async def test_interrupted_answer_retains_partial_provider_events_but_no_pilot_answer(self):
+        _, _, adapter = await self.connect_design()
+        async with httpx2.AsyncClient(timeout=5) as client:
+            for stop in (False, True):
+                prompt = "stream cancel fixture" if stop else "stream truncated fixture"
+                gate = stream_gates[prompt] = asyncio.Event()
+                try:
+                    _, body = await self.submit(adapter, prompt)
+                    run = body["run_id"]
+                    await self.wait_for(lambda: self.app.state.store.answer_previews.get(run) == "Actual")
+                    if stop:
+                        canceled = await client.post(f"http://{self.address}/runs/{run}/cancel")
+                        self.assertEqual(canceled.json()["status"], "canceled")
+                    else:
+                        gate.set()
+                    terminal = await self.state(run, "canceled" if stop else "failed")
+                    self.assertIsNone(terminal["answer"])
+                    self.assertNotIn("answer_preview", terminal)
+                    await self.wait_for(lambda: run not in self.app.state.store.answer_previews)
+                    trace = await inspect_trace(Namespace(run_id=run, full=True))
+                    attempt, = trace["provider_attempts"]
+                    self.assertIn('"delta": "Actual"', attempt["response_body"])
+                    self.assertNotIn("event: response.completed", attempt["response_body"])
+                    if stop:
+                        self.assertNotIn("streamed answer.", attempt["response_body"])
+                    else:
+                        self.assertEqual(terminal["error"], "incomplete_model_response")
+                finally:
+                    gate.set()
+                    stream_gates.pop(prompt, None)
+
+    async def test_terminal_provider_event_completes_before_the_body_closes(self):
+        _, _, adapter = await self.connect_design()
+        prompt = "stream terminal fixture"
+        gate = stream_gates[prompt] = asyncio.Event()
+        try:
+            _, body = await self.submit(adapter, prompt)
+            finished = await self.state(body["run_id"], "completed")
+            self.assertFalse(gate.is_set())
+            self.assertEqual(finished["answer"], "Actual streamed answer.")
+        finally:
+            gate.set()
+            stream_gates.pop(prompt, None)
+
+    async def test_stop_during_provider_journal_retains_received_bytes(self):
+        _, _, adapter = await self.connect_design()
+        store = self.app.state.store
+        write = store.finish_provider_attempt
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def blocked_write(*args):
+            started.set()
+            await release.wait()
+            await write(*args)
+
+        with patch.object(store, "finish_provider_attempt", side_effect=blocked_write):
+            _, body = await self.submit(adapter, "untagged stream fixture")
+            run = body["run_id"]
+            try:
+                async with asyncio.timeout(5):
+                    await started.wait()
+                async with httpx2.AsyncClient(timeout=5) as client:
+                    reply = await client.post(f"http://{self.address}/runs/{run}/cancel")
+                self.assertEqual(reply.json()["status"], "canceled")
+            finally:
+                release.set()
+        async with asyncio.timeout(5):
+            while True:
+                trace = await inspect_trace(Namespace(run_id=run, full=True))
+                attempt, = trace["provider_attempts"]
+                if attempt["finished_at"] is not None:
+                    break
+                await asyncio.sleep(.01)
+        self.assertEqual(fixture_response(attempt["response_body"])["output"][0]["content"][0]["text"],
+                         "Untagged answer.")
+        self.assertIsNone((await self.state(run, "canceled"))["answer"])
+
+    async def test_provider_trace_redacts_credentials_divided_across_events(self):
+        _, _, adapter = await self.connect_design()
+        _, body = await self.submit(adapter, "stream credential fixture")
+        run = body["run_id"]
+        self.assertEqual((await self.state(run, "completed"))["answer"], "Actual streamed answer.")
+        trace = await inspect_trace(Namespace(run_id=run, full=True))
+        attempt, = trace["provider_attempts"]
+        captured = attempt["response_body"]
+        self.assertNotIn("local-te", captured)
+        self.assertNotIn("st-fixture", captured)
+        events = [json.loads(line[6:]) for line in captured.splitlines() if line.startswith("data: ")]
+        deltas = [event["delta"] for event in events if event["type"] == "response.output_text.delta"]
+        self.assertEqual(deltas, ["trace-prefix [REDACTED]", " trace-suffix", "Actual", " streamed answer."])
+        self.assertEqual(fixture_response(captured)["output"][0]["content"][0]["text"],
+                         "trace-prefix [REDACTED] trace-suffix")
+
     async def test_reservation_disconnect_and_result_replay(self):
         ws, identity, adapter = await self.connect_design()
         replies = await asyncio.gather(self.submit(adapter), self.submit(adapter))
@@ -157,12 +293,12 @@ class RunTests(BackendServerCase):
         self.assertEqual(request["input"][-1]["content"], "What design is active?")
         self.assertTrue(request["instructions"])
         self.assertTrue(any(t["name"] == cmd["tool"] and t["parameters"] for t in request["tools"]))
-        proposal = json.loads(first["response_body"])["output"][0]
+        proposal = fixture_response(first["response_body"])["output"][0]
         self.assertEqual(proposal["call_id"], call["model_call_id"])
         supplied = json.loads(second["request_body"])["input"][-1]
         self.assertEqual(supplied["call_id"], proposal["call_id"])
         self.assertEqual(json.loads(supplied["output"]), {"name": "Gear"})
-        self.assertEqual(json.loads(second["response_body"])["output"][0]["content"][0]["text"], record["answer"])
+        self.assertEqual(fixture_response(second["response_body"])["output"][0]["content"][0]["text"], record["answer"])
         frames = full["adapter_messages"]
         self.assertEqual([f["kind"] for f in frames], ["execute_tool", "tool_received", "get_tool_status", "tool_result"])
         self.assertEqual(frames[0]["payload"], cmd)
@@ -306,9 +442,10 @@ class RunTests(BackendServerCase):
         self.assertEqual(retry["http_status"], 200)
         self.assertEqual(retry["provider_request_id"], "req-second")
         self.assertEqual(first["request_body"], retry["request_body"])
-        output = json.loads(retry["response_body"])
+        output = fixture_response(retry["response_body"])
         self.assertEqual(output["fixture_received_sha256"], hashlib.sha256(retry["request_body"].encode()).hexdigest())
-        self.assertEqual(retry["response_body"], json.dumps(output, indent=3) + "\n")
+        self.assertTrue(retry["response_body"].startswith("event: response.output_item.added\n"))
+        self.assertTrue(retry["response_body"].endswith("\n\n"))
         self.assertNotIn("local-test-fixture", json.dumps(trace, default=str))
 
     async def test_connection_failure_preserves_every_attempt_without_inventing_a_response(self):

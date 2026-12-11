@@ -4,6 +4,7 @@ import asyncio
 import json
 import re
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
+from dataclasses import dataclass, field
 from uuid import uuid4
 
 import asyncpg
@@ -114,26 +115,44 @@ def normalize_chat_title(text):
     return re.sub(CHAT_TITLE_SPACES, " ", text).strip(" ")
 
 
+@dataclass(eq=False)
+class RunWatcher:
+    changed: asyncio.Event = field(default_factory=asyncio.Event)
+    state_changed: bool = True
+
+
 class RunStore:
     def __init__(self, pool):
         self.pool = pool
-        self.listeners: dict[str, set[asyncio.Event]] = {}
+        self.listeners: dict[str, set[RunWatcher]] = {}
+        self.answer_previews: dict[str, str] = {}
 
     @contextmanager
     def watch(self, run):
-        changed = asyncio.Event()
+        watcher = RunWatcher()
         group = self.listeners.setdefault(run, set())
-        group.add(changed)
+        group.add(watcher)
         try:
-            yield changed
+            yield watcher
         finally:
-            group.remove(changed)
+            group.remove(watcher)
             if not group:
                 del self.listeners[run]
 
     def notify(self, run):
-        for changed in self.listeners.get(run, ()):
-            changed.set()
+        for watcher in self.listeners.get(run, ()):
+            watcher.state_changed = True
+            watcher.changed.set()
+
+    def set_answer_preview(self, run, text):
+        if self.answer_previews.get(run, "") == text:
+            return
+        if text:
+            self.answer_previews[run] = text
+        else:
+            self.answer_previews.pop(run, None)
+        for watcher in self.listeners.get(run, ()):
+            watcher.changed.set()
 
     async def model_started(self, run, step, evidence):
         await self.pool.execute("INSERT INTO model_steps(run_id, step, evidence) VALUES ($1, $2, $3)", run, step, evidence)

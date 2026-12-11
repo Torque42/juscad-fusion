@@ -12,6 +12,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from httpx2 import AsyncClient, TransportError
 
 from .diagnostics import event
+from .provider_trace import sse_data_frames
 
 
 DEFAULT_BASE = "https://cloud.langfuse.com"
@@ -43,6 +44,22 @@ def secret_patterns(values):
             patterns.add(escaped)
             patterns.add(json.dumps(escaped, ensure_ascii=ascii_only)[1:-1])
     return sorted(patterns, key=len, reverse=True)
+
+
+def provider_output(body):
+    """Give Langfuse the provider's final object when the full event was received."""
+    if not isinstance(body, bytes):
+        return body
+    for frame in reversed(list(sse_data_frames(body))):
+        fields = b"\n".join(field[2] for field in frame)
+        try:
+            event_body = json.loads(fields)
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(event_body, dict) and event_body.get("type") in (
+                "response.completed", "response.incomplete", "response.failed"):
+            return event_body.get("response", body)
+    return body
 
 
 def trace_spans(snapshot, redact):
@@ -147,7 +164,7 @@ def trace_spans(snapshot, redact):
             usage["completion_tokens_details"] = {"reasoning_tokens": outcome["reasoning_tokens"]}
         generation = span(f'Model step {step["step"] + 1}', "generation", step["started_at"], step["finished_at"],
                           parent=root_id, incoming=last["request_body"] if last else None,
-                          outgoing=last["response_body"] if last else None,
+                          outgoing=provider_output(last["response_body"]) if last else None,
                           metadata={"outcome": outcome, "evidence": step["evidence"], "provider_attempts": len(try_list),
                                     "reasoning_effort": diagnostics.get("reasoning_effort")},
                           model=outcome.get("model") or diagnostics.get("model"), usage=usage,
@@ -157,10 +174,10 @@ def trace_spans(snapshot, redact):
             http = attempt["http_status"]
             yield span(f"Provider attempt {index}", "span", attempt["started_at"], attempt["finished_at"],
                        parent=generation["spanId"], incoming=attempt["request_body"] if attempt is not last else None,
-                       outgoing=attempt["response_body"] if attempt is not last else None,
+                       outgoing=provider_output(attempt["response_body"]) if attempt is not last else None,
                        metadata={key: attempt[key] for key in ("attempt_id", "http_status", "transport_error",
                                                                 "provider_request_id", "destination")},
-                       failed=http is None or not 200 <= http < 300)
+                       failed=http is None or not 200 <= http < 300 or bool(attempt["transport_error"]))
     tool_spans = {}
     for call in calls:
         observation = span(call["name"], "tool", call["created_at"], call["updated_at"], parent=root_id,

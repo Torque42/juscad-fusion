@@ -14,6 +14,7 @@ export type Turn = {
   conversation_title?: string;
   requested_model?: string | null; requested_reasoning_effort?: string | null; response_model?: string | null;
   status: string; answer: string | null; error: string | null; updated_at?: string;
+  answer_preview?: string;
   tool_calls: ToolCall[];
 };
 export function active(turn?: Turn) {
@@ -28,7 +29,7 @@ export function unchangedFinishedTurn(article: HTMLElement | undefined, turn: Tu
 }
 const markdown = new MarkdownIt({html: false}).disable("image");
 const phases: Record<string, string> = {
-  running: "Working…", waiting_for_fusion: "Waiting for Fusion to reconnect…",
+  running: "Thinking…", waiting_for_fusion: "Waiting for Fusion to reconnect…",
   canceling: "Stopping after the current tool call…", canceled: "Stopped",
   failed: "Request failed", interrupted: "Interrupted by a backend restart",
 };
@@ -37,6 +38,28 @@ const toolStatuses: Record<string, string> = {
   unknown: "Outcome unknown", completed: "Completed", failed: "Failed",
 };
 const inFlightToolStatuses = ["dispatched", "received", "unknown"];
+
+function toolAction(call: ToolCall) {
+  const specific: Record<string, string> = {
+    get_active_document_name: "Checking the active design", get_design_summary: "Inspecting the design",
+    get_selection: "Reading the Fusion selection", get_physical_properties: "Calculating physical properties",
+    get_fusion_expression_reference: "Looking up Fusion expression syntax", read_chat_turn: "Looking up an earlier chat turn",
+    check_motion: "Checking joint motion", check_assembly: "Checking the assembly",
+    check_target_interference: "Checking for interference", check_duplicate_placements: "Checking for duplicate placements",
+    replace_component: "Replacing a component", insert_linked_component: "Inserting a linked component",
+    open_saved_design: "Opening a saved design", save_design: "Saving the design",
+    set_component_suppression: "Changing component suppression", set_component_visibility: "Changing component visibility",
+    set_component_isolation: "Changing component isolation",
+    set_parameter: call.arguments.name ? `Changing ${call.arguments.name}` : "Changing a design parameter",
+    update_component_link: call.arguments.apply ? "Updating a component link" : "Checking a component link update",
+    set_body_material: call.arguments.apply ? "Assigning a body material" : "Checking a body material assignment",
+  };
+  if (specific[call.name]) return specific[call.name];
+  const [verb, ...object] = call.name.split("_");
+  const verbs: Record<string, string> = {list: "Listing", inspect: "Inspecting", measure: "Measuring", get: "Reading",
+    select: "Selecting", set: "Changing", switch: "Switching", search: "Searching for", check: "Checking"};
+  return verbs[verb] ? `${verbs[verb]} ${object.join(" ")}` : `Running ${call.name.replaceAll("_", " ")}`;
+}
 
 function node(tag: string, cls: string, text: string) {
   const el = document.createElement(tag);
@@ -126,7 +149,7 @@ function responseActions(markdownSource: string, responseModel?: string | null) 
   return actions;
 }
 
-function toolActivity(turn: Turn, previous?: HTMLElement) {
+function toolActivity(turn: Turn, liveMessage: string | undefined, previous?: HTMLElement) {
   const activity = document.createElement("details");
   activity.className = "tool-activity";
   const previousActivity = previous?.querySelector<HTMLDetailsElement>("details.tool-activity");
@@ -136,7 +159,19 @@ function toolActivity(turn: Turn, previous?: HTMLElement) {
     row => row.dataset.call,
   ));
   const count = turn.tool_calls.length;
-  activity.append(node("summary", "", count === 1 ? "1 tool call" : count + " tool calls"));
+  const summary = node("summary", "tool-summary", "");
+  const failed = turn.tool_calls.filter(call => call.status === "failed").length;
+  const unknown = turn.tool_calls.filter(call => call.status === "unknown").length;
+  if (liveMessage) {
+    const status = node("span", "tool-live", liveMessage);
+    status.setAttribute("role", "status");
+    summary.append(status);
+  }
+  const counts = [`${count} tool ${count === 1 ? "call" : "calls"}`];
+  if (failed) counts.push(`${failed} failed`);
+  if (unknown) counts.push(`${unknown} unconfirmed`);
+  summary.append(node("span", "tool-count", counts.join(" · ")));
+  activity.append(summary);
 
   for (const tool of turn.tool_calls) {
     const row = document.createElement("details");
@@ -157,12 +192,29 @@ function toolActivity(turn: Turn, previous?: HTMLElement) {
 
     const showResult = tool.result !== null &&
       (!tool.error || ["select_entities", "update_component_link"].includes(tool.name));
-    const data = [tool.name + " · " + tool.status, tool.error,
+    const data = [tool.error,
                   showResult ? JSON.stringify(tool.result, null, 2) : null].filter(Boolean).join("\n");
-    row.append(summary, node("pre", "", data));
-    activity.append(row);
+    if (data) {
+      row.append(summary, node("pre", "", data));
+      activity.append(row);
+    } else {
+      const line = node("div", "tool-call tool-call-without-details", "");
+      line.append(labels);
+      activity.append(line);
+    }
   }
   return activity;
+}
+
+export function renderAnswer(answer: HTMLElement, source: string, preview = false) {
+  answer.innerHTML = markdown.render(source);
+  for (const link of answer.querySelectorAll("a")) {
+    if (preview) link.replaceWith(...link.childNodes);
+    else {
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+    }
+  }
 }
 
 export function renderTurn(turn: Turn, previous?: HTMLElement): HTMLElement {
@@ -177,30 +229,31 @@ export function renderTurn(turn: Turn, previous?: HTMLElement): HTMLElement {
   mark.append(use);
   label.prepend(mark);
   article.append(node("div", "question", turn.prompt), label);
-  if (turn.tool_calls.length) article.append(toolActivity(turn, previous));
   const pending = turn.tool_calls.find(c => c.warning && inFlightToolStatuses.includes(c.status));
-  if (pending?.warning && active(turn)) article.append(warningCard(turn, pending, pending.warning));
   const switching = active(turn) && turn.tool_calls.find(c => c.activation && inFlightToolStatuses.includes(c.status));
-  if (switching && switching.activation) article.append(activationCard(turn, switching, switching.activation));
-  if (turn.answer) {
-    const answer = node("div", "response", "");
-    answer.innerHTML = markdown.render(turn.answer);
-    // Keep the open conversation available when following a reference.
-    for (const link of answer.querySelectorAll("a")) {
-      link.target = "_blank";
-      link.rel = "noopener noreferrer";
-    }
-    article.append(answer, responseActions(turn.answer, turn.response_model));
+  const preview = turn.status === "running" ? turn.answer_preview : undefined;
+  const current = turn.tool_calls.find(c => ["pending", "dispatched", "received"].includes(c.status) ||
+    (c.status === "unknown" && c.error === null && c.result === null));
+  const toolProgress = current?.status === "unknown" ? "Checking Fusion for the tool result…" :
+    current ? toolAction(current) + "…" : undefined;
+  const liveMessage = !active(turn) || preview || (turn.status === "running" && (pending || switching)) ? undefined :
+    turn.status === "running" && toolProgress ? toolProgress : phases[turn.status];
+  if (turn.tool_calls.length) article.append(toolActivity(turn, liveMessage, previous));
+  else if (liveMessage) {
+    const status = node("p", "phase tool-live", liveMessage);
+    status.setAttribute("role", "status");
+    article.append(status);
   }
-  if (turn.status !== "completed" && !((pending || switching) && turn.status === "running")) {
-    const lastCall = turn.tool_calls.at(-1);
-    const tool = lastCall?.name ?? "";
-    const applyingPreview = ["update_component_link", "set_body_material"].includes(tool) && lastCall?.arguments.apply;
-    const fusionPhase = tool === "open_saved_design" ? "Opening in Fusion…" :
-      (applyingPreview || ["set_parameter", "set_joint_limits", "replace_component", "insert_linked_component", "switch_component_configuration", "set_component_suppression", "set_component_visibility", "set_component_isolation", "check_motion", "save_design"].includes(tool)
-        ? "Updating Fusion…" : "Reading from Fusion…");
-    const phase = turn.status === "running" && turn.tool_calls.some(c => ["dispatched","received"].includes(c.status))
-      ? fusionPhase : phases[turn.status] ?? turn.status;
+  if (pending?.warning && active(turn)) article.append(warningCard(turn, pending, pending.warning));
+  if (switching && switching.activation) article.append(activationCard(turn, switching, switching.activation));
+  if (turn.answer || preview) {
+    const answer = node("div", preview ? "response response-preview" : "response", "");
+    renderAnswer(answer, turn.answer ?? preview ?? "", !!preview);
+    article.append(answer);
+    if (turn.answer) article.append(responseActions(turn.answer, turn.response_model));
+  }
+  if (!active(turn) && turn.status !== "completed") {
+    const phase = phases[turn.status] ?? turn.status;
     const toolErrors: Record<string, string> = {
       measurement_different_documents: "Select two entities in the same Fusion design.",
       measurement_placement_required: "Select the specific component placement in the assembly and retry.",
