@@ -89,12 +89,15 @@ header h1{font-size:15px;letter-spacing:-.015em;font-weight:580;margin:0 auto 0 
 #dot.connected{background:var(--accent)}
 select{font-size:12px;min-width:0;background:var(--surface);border:none;max-width:100%}
 .banner{background:var(--soft);padding:8px 18px;font-size:13px;text-align:center}
-#feed{flex:1;min-height:0;overflow:auto;overscroll-behavior:contain;scrollbar-gutter:stable both-edges}
+.conversation-pane{flex:1;min-height:0;display:flex;flex-direction:column;position:relative}
+#feed{position:relative;flex:1;min-height:0;overflow:auto;overscroll-behavior:contain;scrollbar-gutter:stable both-edges}
+#jump-to-latest{position:absolute;bottom:8px;left:50%;translate:-50% 0;display:grid;place-items:center;width:40px;height:40px;padding:0;border:1px solid var(--border);border-radius:50%;background:var(--surface);box-shadow:0 2px 8px #0002}
+#jump-to-latest:hover{background:var(--canvas)}
 #feed:has(#empty:not([hidden])){display:grid;place-items:center;background-image:linear-gradient(var(--grid) 1px,transparent 1px),linear-gradient(90deg,var(--grid) 1px,transparent 1px);background-size:32px 32px;background-position:center}
 #empty{text-align:center;max-width:550px;padding:28px;background:var(--surface);border:1px solid var(--border);border-radius:8px}
 .hero-mark{width:28px;height:36px;color:var(--accent)}
 #empty h2{font-size:clamp(24px,3vw,34px);font-weight:530;letter-spacing:-.035em;margin:12px 0 0;line-height:1.2}
-#turns:empty{display:none}
+#turns:empty,#turns:empty+#transcript-end{display:none}
 #turns,footer{width:min(100%,820px);margin:0 auto;padding:22px clamp(16px,3vw,34px)}
 article{padding:9px 0 25px}
 .question{width:fit-content;max-width:88%;margin:0 0 22px auto;padding:11px 16px;background:var(--canvas);border:1px solid var(--border);border-radius:8px;white-space:pre-wrap;overflow-wrap:anywhere}
@@ -139,7 +142,7 @@ footer{padding-top:8px;padding-bottom:max(20px,env(safe-area-inset-bottom))}
 #composer-context:has(#active-design-name:empty) svg{display:none}
 #composer-context svg{width:17px;height:17px;flex:none;margin-top:1px}
 #active-design{min-width:0;overflow-wrap:anywhere}
-#active-design-label{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+#active-design-label,#transcript-end{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
 #run-settings-button{display:flex;align-items:center;gap:7px;flex:none;max-width:73%;min-height:26px;margin-left:auto;padding:2px 7px;border:1px solid var(--border);border-radius:5px;background:transparent;color:var(--ink);white-space:nowrap}
 #run-settings-button:enabled:hover,#run-settings-button[aria-expanded=true]{background:var(--grid)}
 #run-settings-button:disabled{opacity:.6}

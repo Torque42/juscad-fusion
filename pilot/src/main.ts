@@ -18,6 +18,7 @@ function el<T extends HTMLElement = HTMLElement>(id: string): T {
 const select = el<HTMLSelectElement>("adapter"), prompt = el<HTMLTextAreaElement>("prompt");
 const form = el<HTMLFormElement>("form"), send = el<HTMLButtonElement>("send"), stop = el<HTMLButtonElement>("stop");
 const feed = el("feed"), turns = el("turns"), error = el("error"), connection = el("connection");
+const jumpToLatest = el<HTMLButtonElement>("jump-to-latest");
 const activeDesign = el("active-design"), activeDesignLabel = el("active-design-label");
 const activeDesignName = el("active-design-name");
 const chatSearch = el<HTMLInputElement>("chat-search"), searchStatus = el("chat-search-status");
@@ -213,10 +214,33 @@ function updateTurns(update: () => void) {
   replacement?.querySelector<HTMLElement>(":scope > summary")?.focus({preventScroll:true});
 }
 
+function atLatest() {
+  return feed.scrollHeight - feed.scrollTop - feed.clientHeight < 90;
+}
+
+function updateJumpToLatest() {
+  const hidden = !loaded || !turns.childElementCount || atLatest();
+  if (hidden && document.activeElement === jumpToLatest) {
+    el(loaded && turns.childElementCount ? "transcript-end" : "title").focus({preventScroll:true});
+  }
+  jumpToLatest.hidden = hidden;
+}
+
+function scrollToLatest() {
+  feed.scrollTop = feed.scrollHeight;
+  updateJumpToLatest();
+}
+
+feed.addEventListener("scroll", updateJumpToLatest, {passive:true});
+const transcriptResize = new ResizeObserver(updateJumpToLatest);
+transcriptResize.observe(feed);
+transcriptResize.observe(turns);
+jumpToLatest.onclick = scrollToLatest;
+
 function applyTurn(turn: Turn, forceScroll = false) {
   cancelAnimationFrame(previewFrame);
   previewFrame = 0;
-  const atBottom = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 90;
+  const following = atLatest();
   const previous = turns.lastElementChild as HTMLElement | null;
   const replacing = previous && previous.dataset.run === turn.run_id;
   const next = renderTurn(turn, replacing ? previous : undefined);
@@ -227,7 +251,7 @@ function applyTurn(turn: Turn, forceScroll = false) {
   }
   latest = turn;
   el("empty").hidden = true;
-  if (forceScroll || atBottom) feed.scrollTop = feed.scrollHeight;
+  if (forceScroll || following) scrollToLatest();
 }
 function watch() {
   const id = active(latest) ? latest!.run_id : "";
@@ -282,9 +306,9 @@ function watch() {
         applyTurn(latest);
         return;
       }
-      const atBottom = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 90;
+      const following = atLatest();
       renderAnswer(answer, latest.answer_preview, true);
-      if (atBottom) feed.scrollTop = feed.scrollHeight;
+      if (following) scrollToLatest();
     });
   });
   source.onerror = () => {
@@ -578,8 +602,7 @@ function showSettings(open: boolean) {
     modelMenu.dismiss();
     renameDialogVersion++;
     closeRenameDialog();
-    const atBottom = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 90;
-    feedScrollBeforeSettings = atBottom ? undefined : feed.scrollTop;
+    feedScrollBeforeSettings = atLatest() ? undefined : feed.scrollTop;
   }
   layout.hidden = open;
   settingsPage.hidden = !open;
@@ -597,6 +620,7 @@ function showSettings(open: boolean) {
     document.title = el("title").textContent + " · JusCAD";
     fit();
     feed.scrollTop = feedScrollBeforeSettings ?? feed.scrollHeight;
+    updateJumpToLatest();
   }
 }
 settingsButton.onclick = () => {
@@ -741,7 +765,7 @@ async function loadChat(id: string) {
   try {
     const history = await request<Turn[]>("/conversations/" + encodeURIComponent(id));
     if (version !== routeVersion || sending || latest !== old) return;
-    const atBottom = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 90;
+    const following = atLatest();
     const last = history.at(-1)!;
     if (old?.run_id === last.run_id && last.status === "running") last.answer_preview = old.answer_preview;
     const existing = Array.from(turns.children) as HTMLElement[];
@@ -767,7 +791,7 @@ async function loadChat(id: string) {
     }
     renderChatList();
     el("empty").hidden = true;
-    if (!old || atBottom) feed.scrollTop = feed.scrollHeight;
+    if (!old || following) scrollToLatest();
     watch();
     error.textContent = "";
   } catch (failure) {
@@ -1035,6 +1059,7 @@ function openChat(id: string | null) {
   }
   controls();
   fit();
+  updateJumpToLatest();
 }
 
 function navigateChat(event: MouseEvent, link: HTMLAnchorElement) {

@@ -47,10 +47,14 @@
       <button class="icon" id="theme" aria-label="Change theme"><svg><use href="#sun"/></svg></button>
     </header>
     <div id="busy" class="banner" hidden>This Fusion instance is working in another chat. <a id="active" target="_blank" rel="noopener">Open active run ↗</a></div>
-    <section id="feed" aria-label="Conversation">
-      <div id="empty"><svg class="hero-mark" aria-hidden="true"><use href="#mark"/></svg><h2>What would you like to ask Fusion?</h2></div>
-      <div id="turns"></div>
-    </section>
+    <div class="conversation-pane">
+      <section id="feed" aria-label="Conversation">
+        <div id="empty"><svg class="hero-mark" aria-hidden="true"><use href="#mark"/></svg><h2>What would you like to ask Fusion?</h2></div>
+        <div id="turns"></div>
+        <div id="transcript-end" role="group" aria-label="End of conversation" tabindex="-1"></div>
+      </section>
+      <button id="jump-to-latest" type="button" aria-label="Jump to latest" title="Jump to latest" aria-controls="feed" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14m-6-6 6 6 6-6"/></svg></button>
+    </div>
     <footer>
       <div id="connection" role="status"></div>
       <div id="error" role="alert"></div>
