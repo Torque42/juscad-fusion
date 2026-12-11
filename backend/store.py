@@ -635,7 +635,8 @@ class RunStore:
                 if custom_title is not None:
                     turns[rows[0]["run_id"]]["conversation_title"] = custom_title
             calls = await conn.fetch("""
-                SELECT run_id,tool_call_id,name,arguments,status,result,error,warning,decision,activation,created_at,updated_at
+                SELECT run_id,tool_call_id,name,arguments,status,result,error,warning,decision,activation,
+                       document_name,created_at,updated_at
                 FROM tool_calls WHERE run_id=ANY($1::text[]) ORDER BY created_at,tool_call_id
             """, list(turns))
             for call in calls:

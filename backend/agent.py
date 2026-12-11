@@ -1364,7 +1364,7 @@ async def run_agent(store, client, model, session, run, prompt, starting_documen
             elif proposed.name in ("get_selection", "open_saved_design") and result["document_id"] is not None:
                 known_documents[result["document_id"]] = result["document_name"]
             elif target is not None:
-                name = result.get("document_name") or result.get("name")
+                name = result["name"] if proposed.name in ("get_design_summary", "list_design_configurations") else result.get("document_name")
                 if name:
                     target_names[target] = name
             for ref in returned_refs(proposed.name, result):

@@ -880,7 +880,7 @@ class RunTests(BackendServerCase):
         self.assertEqual((command["tool"], command["target_document_id"], command["arguments"]),
                          ("inspect_feature", "a", {"entity_token": "fillet-token"}))
         await self.send(ws, "tool_result", run_id=run, tool_call_id=command["tool_call_id"], result={
-            "document_id": "a", "document_name": "Housing_A", "type": "FilletFeature", "name": "Edge Round",
+            "document_id": "a", "document_name": None, "type": "FilletFeature", "name": "Edge Round",
             "component_name": "Housing", "parametric": True, "health": "healthy", "message": None,
             "fillet_kind": "regular", "rolling_ball_corner": True, "inputs_at_feature_start": False,
             "edge_sets": {"total": 1, "items": [
@@ -889,9 +889,18 @@ class RunTests(BackendServerCase):
             "generated_faces": {"total": 1, "items": [dict(index=0, type="BRepFace", name=None,
                                                           ref=ref | {"entity_token": "face"})]},
         })
+        command = json.loads(await asyncio.wait_for(ws.recv(), 4))
+        self.assertEqual((command["tool"], command["target_document_id"]), ("get_design_summary", "a"))
+        pending = await self.get("/runs/" + run)
+        self.assertEqual(pending["tool_calls"][-1]["document_name"], "Housing_A")
+        await self.send(ws, "tool_result", run_id=run, tool_call_id=command["tool_call_id"], result={
+            "name": "Housing_A", "length_unit": "mm", "groups": [], "bodies": [],
+            "omitted_groups": 0, "omitted_placements": 0, "omitted_bodies": 0,
+        })
         record = await self.state(run, "completed")
-        self.assertEqual(record["answer"], "Edge Round uses a 2 mm radius.")
+        self.assertEqual(record["answer"], "Housing_A: 0 groups, 0 bodies, mm.")
         detail = record["tool_calls"][1]["result"]
+        self.assertEqual(detail["edge_sets"]["items"][0]["radius"]["value"], 2)
         self.assertNotIn("ref", detail["generated_faces"]["items"][0])
 
     async def test_web_timeline_ref_routes_and_redacts_original_and_associated_geometry(self):
@@ -2752,12 +2761,17 @@ class RunTests(BackendServerCase):
         call = json.loads(await asyncio.wait_for(ws.recv(), 4))
         self.assertEqual((call["tool"], call["target_document_id"]), ("measure_distance", "a"))
         self.assertEqual(call["arguments"], {"first_token": "left-face", "second_token": "right-face"})
+        running = await self.get("/runs/" + run)
+        self.assertIsNone(running["tool_calls"][0]["document_name"])
+        self.assertEqual(running["tool_calls"][1]["document_name"], "Rack")
         result = {"document_name": "Rack", "distance": 2, "unit": "mm", "coordinate_frame": "design_root",
                   "point_one": [0, 0, 0], "point_two": [2, 0, 0]}
         await self.send(ws, "tool_result", run_id=run, tool_call_id=call["tool_call_id"], result=result)
         record = await self.state(run, "completed")
         self.assertEqual(record["answer"], "Minimum distance: 2 mm.")
         self.assertEqual(record["tool_calls"][1]["result"], result)
+        history = await self.get("/conversations/" + turn["conversation_id"])
+        self.assertEqual(history[0]["tool_calls"][1]["document_name"], "Rack")
         self.assertNotIn("entity_token", json.dumps(record))
         stored = await self.app.state.store.pool.fetchval(
             "SELECT arguments FROM tool_calls WHERE tool_call_id=$1", call["tool_call_id"])

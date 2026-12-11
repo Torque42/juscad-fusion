@@ -283,8 +283,11 @@ async def respond(body: dict, request: Request):
             if result["type"] == "HoleFeature":
                 output = reply(f"{result['name']} stops at {result['extent']['target']['name']}.")
             elif result["type"] == "FilletFeature":
-                radius = result["edge_sets"]["items"][0]["radius"]["value"]
-                output = reply(f"{result['name']} uses a {radius:g} mm radius.")
+                if result["document_name"] is None:
+                    output = call("get_design_summary", target_document_id=result["document_id"], file_id=None)
+                else:
+                    radius = result["edge_sets"]["items"][0]["radius"]["value"]
+                    output = reply(f"{result['name']} uses a {radius:g} mm radius.")
             elif result["type"] == "ChamferFeature":
                 edge_set = result["edge_sets"]["items"][0]
                 output = reply(f"{result['name']} uses {edge_set['distance']['value']:g} mm at {edge_set['angle']['value']:g} degrees.")

@@ -7,7 +7,7 @@ type EditWarning = {
 };
 type Activation = {attempt: number; document_name: string; reason: string; resuming: boolean};
 type ToolCall = {tool_call_id: string; name: string; status: string; arguments: {name?: string; apply?: boolean};
-  result: unknown; error: string | null; warning?: EditWarning | null; decision?: string | null;
+  result: unknown; error: string | null; document_name?: string | null; warning?: EditWarning | null; decision?: string | null;
   activation?: Activation | null; updated_at?: string};
 export type Turn = {
   run_id: string; conversation_id: string; adapter_session_id: string; prompt: string;
@@ -22,7 +22,7 @@ export function active(turn?: Turn) {
 }
 function turnRevision(turn: Turn) {
   return JSON.stringify([turn.status, turn.updated_at, turn.response_model,
-    turn.tool_calls.map(call => [call.tool_call_id, call.status, call.updated_at])]);
+    turn.tool_calls.map(call => [call.tool_call_id, call.status, call.document_name, call.updated_at])]);
 }
 export function unchangedFinishedTurn(article: HTMLElement | undefined, turn: Turn) {
   return !active(turn) && article?.dataset.run === turn.run_id && article.dataset.revision === turnRevision(turn);
@@ -42,6 +42,7 @@ const inFlightToolStatuses = ["dispatched", "received", "unknown"];
 function toolAction(call: ToolCall) {
   const specific: Record<string, string> = {
     get_active_document_name: "Checking the active design", get_design_summary: "Inspecting the design",
+    get_bounding_boxes: "Measuring bounds",
     get_selection: "Reading the Fusion selection", get_physical_properties: "Calculating physical properties",
     get_fusion_expression_reference: "Looking up Fusion expression syntax", read_chat_turn: "Looking up an earlier chat turn",
     check_motion: "Checking joint motion", check_assembly: "Checking the assembly",
@@ -149,24 +150,24 @@ function responseActions(markdownSource: string, responseModel?: string | null) 
   return actions;
 }
 
-function toolActivity(turn: Turn, liveMessage: string | undefined, previous?: HTMLElement) {
+function toolActivity(turn: Turn, live: boolean, current: ToolCall | undefined, previous?: HTMLElement) {
   const activity = document.createElement("details");
   activity.className = "tool-activity";
+  activity.classList.toggle("tool-activity-live", live);
   const previousActivity = previous?.querySelector<HTMLDetailsElement>("details.tool-activity");
-  activity.open = previousActivity?.open ?? false;
   const expandedCalls = new Set(Array.from(
     previousActivity?.querySelectorAll<HTMLDetailsElement>(".tool-call[open]") ?? [],
     row => row.dataset.call,
   ));
+  const keepOpen = previousActivity?.classList.contains("tool-activity-live")
+    ? expandedCalls.size > 0 || previousActivity.contains(document.activeElement)
+    : previousActivity?.open ?? false;
+  activity.open = live || keepOpen;
   const count = turn.tool_calls.length;
   const summary = node("summary", "tool-summary", "");
+  summary.hidden = live;
   const failed = turn.tool_calls.filter(call => call.status === "failed").length;
   const unknown = turn.tool_calls.filter(call => call.status === "unknown").length;
-  if (liveMessage) {
-    const status = node("span", "tool-live", liveMessage);
-    status.setAttribute("role", "status");
-    summary.append(status);
-  }
   const counts = [`${count} tool ${count === 1 ? "call" : "calls"}`];
   if (failed) counts.push(`${failed} failed`);
   if (unknown) counts.push(`${unknown} unconfirmed`);
@@ -178,6 +179,7 @@ function toolActivity(turn: Turn, liveMessage: string | undefined, previous?: HT
     row.className = "tool-call";
     row.dataset.call = tool.tool_call_id;
     row.open = expandedCalls.has(tool.tool_call_id);
+    const working = live && turn.status === "running" && tool === current;
     const name = tool.name.replaceAll("_", " ").trim();
     let status = toolStatuses[tool.status] ?? tool.status;
     if (active(turn) && inFlightToolStatuses.includes(tool.status)) {
@@ -186,8 +188,13 @@ function toolActivity(turn: Turn, liveMessage: string | undefined, previous?: HT
     }
     const summary = node("summary", "", "");
     const labels = node("span", "tool-call-labels", "");
-    labels.append(node("span", "tool-call-name", name.charAt(0).toUpperCase() + name.slice(1)),
-                  node("span", "", status));
+    const action = working
+      ? (tool.status === "unknown" ? "Checking Fusion for the tool result…" : toolAction(tool) + "…")
+      : name.charAt(0).toUpperCase() + name.slice(1);
+    labels.append(node("span", "tool-call-name", action));
+    if (tool.document_name) labels.append(node("span", "tool-call-design", tool.document_name));
+    labels.append(node("span", "", status));
+    if (working) labels.setAttribute("role", "status");
     summary.append(labels);
 
     const showResult = tool.result !== null &&
@@ -232,15 +239,12 @@ export function renderTurn(turn: Turn, previous?: HTMLElement): HTMLElement {
   const pending = turn.tool_calls.find(c => c.warning && inFlightToolStatuses.includes(c.status));
   const switching = active(turn) && turn.tool_calls.find(c => c.activation && inFlightToolStatuses.includes(c.status));
   const preview = turn.status === "running" ? turn.answer_preview : undefined;
+  const live = active(turn) && !preview;
   const current = turn.tool_calls.find(c => ["pending", "dispatched", "received"].includes(c.status) ||
     (c.status === "unknown" && c.error === null && c.result === null));
-  const toolProgress = current?.status === "unknown" ? "Checking Fusion for the tool result…" :
-    current ? toolAction(current) + "…" : undefined;
-  const liveMessage = !active(turn) || preview || (turn.status === "running" && (pending || switching)) ? undefined :
-    turn.status === "running" && toolProgress ? toolProgress : phases[turn.status];
-  if (turn.tool_calls.length) article.append(toolActivity(turn, liveMessage, previous));
-  else if (liveMessage) {
-    const status = node("p", "phase tool-live", liveMessage);
+  if (turn.tool_calls.length) article.append(toolActivity(turn, live, current, previous));
+  if (live && (turn.status !== "running" || !(current || pending || switching))) {
+    const status = node("p", "phase tool-live", phases[turn.status]);
     status.setAttribute("role", "status");
     article.append(status);
   }

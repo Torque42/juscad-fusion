@@ -166,16 +166,26 @@ function controls() {
 
 function updateTurns(update: () => void) {
   const focused = document.activeElement;
-  const details = focused?.matches(".tool-activity summary") && turns.contains(focused)
+  const details = focused?.matches(".tool-activity summary, .tool-activity .tool-call > pre") && turns.contains(focused)
     ? focused.parentElement : null;
   const runId = details?.closest<HTMLElement>("article")?.dataset.run;
   const callId = details?.dataset.call;
+  const resultScroll = details && focused instanceof HTMLPreElement ? [focused.scrollLeft, focused.scrollTop] : null;
   update();
   if (!runId || focused?.isConnected) return;
   const article = turns.querySelector(`article[data-run="${CSS.escape(runId)}"]`);
-  const summary = callId === undefined ? "details.tool-activity > summary" :
-    `details.tool-call[data-call="${CSS.escape(callId)}"] > summary`;
-  article?.querySelector<HTMLElement>(summary)?.focus({preventScroll:true});
+  const selector = callId === undefined ? "details.tool-activity" : `details.tool-call[data-call="${CSS.escape(callId)}"]`;
+  const replacement = article?.querySelector(selector);
+  if (resultScroll) {
+    const result = replacement?.querySelector<HTMLPreElement>(":scope > pre");
+    if (result) {
+      result.scrollLeft = resultScroll[0];
+      result.scrollTop = resultScroll[1];
+      result.focus({preventScroll:true});
+      if (document.activeElement === result) return;
+    }
+  }
+  replacement?.querySelector<HTMLElement>(":scope > summary")?.focus({preventScroll:true});
 }
 
 function applyTurn(turn: Turn, forceScroll = false) {
