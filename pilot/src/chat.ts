@@ -11,11 +11,13 @@ type Activation = {attempt: number; document_name: string; reason: string; resum
 type ToolCall = {tool_call_id: string; name: string; status: string; arguments: {name?: string; apply?: boolean};
   result: unknown; error: string | null; document_name?: string | null; warning?: EditWarning | null; decision?: string | null;
   activation?: Activation | null; updated_at?: string};
+export type RunMode = "default" | "plan";
 export type Turn = {
   run_id: string; conversation_id: string; adapter_session_id: string; prompt: string;
   conversation_title?: string;
   conversation_archived?: boolean;
   requested_model?: string | null; requested_reasoning_effort?: string | null; response_model?: string | null;
+  requested_mode?: RunMode;
   status: string; answer: string | null; error: string | null; updated_at?: string;
   answer_preview?: string;
   images?: ChatImage[];
@@ -25,7 +27,7 @@ export function active(turn?: Turn) {
   return !!turn && ["running", "waiting_for_fusion", "canceling"].includes(turn.status);
 }
 function turnRevision(turn: Turn) {
-  return JSON.stringify([turn.status, turn.updated_at, turn.response_model,
+  return JSON.stringify([turn.status, turn.updated_at, turn.response_model, turn.requested_mode,
     turn.tool_calls.map(call => [call.tool_call_id, call.status, call.document_name, call.updated_at])]);
 }
 export function unchangedFinishedTurn(article: HTMLElement | undefined, turn: Turn) {
@@ -238,6 +240,7 @@ export function renderTurn(turn: Turn, previous?: HTMLElement): HTMLElement {
   mark.setAttribute("aria-hidden", "true");
   mark.append(use);
   label.prepend(mark);
+  if (turn.requested_mode === "plan") label.append(node("span", "plan-label", "Plan"));
   const question = node("div", "question", turn.prompt);
   if (turn.images?.length) question.append(transcriptImages(turn.run_id, turn.images));
   article.append(question, label);

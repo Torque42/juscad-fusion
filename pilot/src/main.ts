@@ -1,6 +1,6 @@
 import "./style.css";
-import {active, renderAnswer, renderTurn, unchangedFinishedTurn, type Turn} from "./chat";
-import {createModelMenu, type ModelChoice} from "./model-menu";
+import {active, renderAnswer, renderTurn, unchangedFinishedTurn, type RunMode, type Turn} from "./chat";
+import {createModelMenu, createRunModeMenu, type ModelChoice} from "./composer-menus";
 import {createImageComposer, encodeImages, type ChatImage} from "./chat-images";
 import {chatMarkdown, chatMarkdownFilename} from "./chat-export";
 
@@ -41,6 +41,7 @@ const archiveDate = new Intl.DateTimeFormat(undefined, {dateStyle:"medium", time
 const url = (id: string) => "/?chat=" + encodeURIComponent(id);
 let chat: string | null = null, latest: Turn | undefined;
 let modelCatalogue: ModelCatalogue | undefined;
+let nextMode: RunMode | undefined;
 let nextModel: string | undefined;
 let nextEffort: string | undefined;
 let modelRefreshAt = 0;
@@ -144,6 +145,8 @@ const modelMenu = createModelMenu(
   id => { nextModel = id; modelControls(); },
   id => { nextEffort = id; modelControls(); },
 );
+const modeMenu = createRunModeMenu(mode => { nextMode = mode; modelControls(); });
+const composerMode = () => nextMode ?? latest?.requested_mode ?? "default";
 
 function composerModel() {
   const preferred = nextModel ?? latest?.requested_model;
@@ -155,7 +158,9 @@ function composerModel() {
 }
 function modelControls() {
   const {model, effort} = composerModel();
+  modeMenu.update(composerMode(), loaded, !currentArchived && !sending);
   modelMenu.update(modelCatalogue?.models ?? [], model, effort, !currentArchived && !sending && online && loaded);
+  modeMenu.reposition();
 }
 
 function controls() {
@@ -606,6 +611,7 @@ function showSettings(open: boolean) {
   if (open) {
     closeChatActions();
     modelMenu.dismiss();
+    modeMenu.dismiss();
     renameDialogVersion++;
     closeRenameDialog();
     feedScrollBeforeSettings = atLatest() ? undefined : feed.scrollTop;
@@ -925,6 +931,7 @@ form.onsubmit = async event => {
   const version = routeVersion;
   const text = prompt.value, adapter = select.value, key = draftKey();
   const conversation = chat, images = imageComposer.current();
+  const mode = composerMode();
   const selection = composerModel();
   const preferred = nextModel ?? (nextEffort && selection.effort ? selection.model?.id : latest?.requested_model ?? undefined);
   // The backend supplies its current default when there is no available saved or explicit choice.
@@ -940,17 +947,18 @@ form.onsubmit = async event => {
     const uploads = images.length ? await encodeImages(images) : undefined;
     const reply = await request<{
       run_id: string; conversation_id: string; requested_model: string; requested_reasoning_effort?: string | null;
-      images?: ChatImage[];
+      requested_mode?: RunMode; images?: ChatImage[];
     }>("/runs", {
       method: "POST", headers: {"Content-Type": "application/json", "X-JusCAD-Activation": "1"},
       body: JSON.stringify({adapter_session_id: adapter, prompt: text, conversation_id: conversation,
-        model, reasoning_effort, images: uploads}),
+        model, reasoning_effort, mode: mode === "plan" ? mode : undefined, images: uploads}),
     });
     diagnostic("run.accepted", {run_id: reply.run_id, conversation_id: reply.conversation_id, adapter_session_id: adapter});
     if (sessionStorage.getItem(key) === text) sessionStorage.removeItem(key);
     imageComposer.accept(key, images);
     if (draftKey() !== key) return;
     acceptedHere = true;
+    nextMode = undefined;
     nextModel = undefined;
     nextEffort = undefined;
     if (selection.model?.id !== reply.requested_model) modelRefreshAt = 0;
@@ -971,6 +979,7 @@ form.onsubmit = async event => {
     }
     applyTurn({run_id: reply.run_id, conversation_id: chat, adapter_session_id: adapter, prompt: text,
       requested_model: reply.requested_model, requested_reasoning_effort: reply.requested_reasoning_effort,
+      requested_mode: reply.requested_mode,
       status:"running", answer:null, error:null, tool_calls:[], images:reply.images}, true);
     recents = [{conversation_id: chat, title: el("title").textContent!, custom_title: currentCustomTitle, last_run_id:reply.run_id},
       ...recents.filter(c => c.conversation_id !== chat)];
@@ -1084,7 +1093,9 @@ function openChat(id: string | null) {
   const initial = routeVersion === 0;
   routeVersion++;
   modelMenu.dismiss();
+  modeMenu.dismiss();
   chat = id;
+  nextMode = undefined;
   nextModel = undefined;
   nextEffort = undefined;
   submittedPrompts = [];

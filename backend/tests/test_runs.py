@@ -62,13 +62,15 @@ class RunTests(BackendServerCase):
         await super().asyncSetUp()
 
     async def submit(self, adapter, prompt="What design is active?", conversation=None, *,
-                     allow_activation=False, model=None, reasoning_effort=None):
+                     allow_activation=False, model=None, reasoning_effort=None, mode=None):
         def send():
             payload = {"adapter_session_id": adapter, "prompt": prompt, "conversation_id": conversation}
             if model is not None:
                 payload["model"] = model
             if reasoning_effort is not None:
                 payload["reasoning_effort"] = reasoning_effort
+            if mode is not None:
+                payload["mode"] = mode
             body = json.dumps(payload).encode()
             headers = {"Content-Type": "application/json"}
             if allow_activation:
@@ -353,6 +355,35 @@ class RunTests(BackendServerCase):
         self.assertEqual([(turn["requested_model"], turn["response_model"]) for turn in turns],
                          [(astra, astra), (sol, sol + "-fixture-revision")])
         self.assertEqual([turn["requested_reasoning_effort"] for turn in turns], ["xhigh", "medium"])
+
+    async def test_plan_mode_blocks_an_unadvertised_save_and_keeps_reading(self):
+        ws, _, adapter = await self.connect_design()
+        self.assertEqual((await self.submit(adapter, mode="unsupported"))[0], 422)
+        self.assertEqual(await self.get("/conversations"), [])
+
+        code, first = await self.submit(adapter, "plan mode fixture", mode="plan", allow_activation=True)
+        self.assertEqual((code, first["requested_mode"]), (202, "plan"))
+        command = json.loads(await asyncio.wait_for(ws.recv(), 4))
+        self.assertEqual(command["tool"], "get_active_document_name")
+        run = first["run_id"]
+        await self.send(ws, "tool_result", run_id=run, tool_call_id=command["tool_call_id"], result={"name": "Same name"})
+        final = await self.state(run, "completed")
+        self.assertEqual(final["requested_mode"], "plan")
+        denied, read = final["tool_calls"]
+        self.assertEqual((denied["name"], denied["status"]), ("save_design", "failed"))
+        self.assertIn("Plan mode", denied["error"])
+        self.assertEqual((read["name"], read["status"]), ("get_active_document_name", "completed"))
+
+        chat = first["conversation_id"]
+        code, second = await self.submit(adapter, "save this design", chat)
+        self.assertEqual((code, second["requested_mode"]), (202, "default"))
+        command = json.loads(await asyncio.wait_for(ws.recv(), 4))
+        self.assertEqual(command["tool"], "save_design")
+        await self.send(ws, "tool_result", run_id=second["run_id"], tool_call_id=command["tool_call_id"],
+                        result={"status": "already_saved", "document_id": "a", "document_name": "Same name"})
+        await self.state(second["run_id"], "completed")
+        turns = await self.get("/conversations/" + chat)
+        self.assertEqual([turn["requested_mode"] for turn in turns], ["plan", "default"])
 
     async def test_langfuse_exports_persisted_run_history_without_blocking_the_run(self):
         requests = []

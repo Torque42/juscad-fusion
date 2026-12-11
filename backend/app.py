@@ -19,7 +19,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from openai import AsyncOpenAI
 from pydantic import BaseModel, ConfigDict, Field
 
-from .agent import PendingCall, run_agent
+from .agent import PendingCall, RunMode, run_agent
 from .chat_images import ImageInput, MAX_IMAGES, RunBodyLimit, validate_images
 from .diagnostics import BACKEND_BUILD, HttpDiagnostics, backend_log, event
 from .documents import DocumentInventory
@@ -52,6 +52,7 @@ class Submission(BaseModel):
     prompt: str = Field(min_length=1, max_length=32000)
     model: str | None = Field(default=None, min_length=1, max_length=128)
     reasoning_effort: str | None = Field(default=None, min_length=1, max_length=16)
+    mode: RunMode = "default"
     images: list[ImageInput] = Field(default_factory=list, max_length=MAX_IMAGES)
 
 
@@ -206,7 +207,7 @@ def create_app():
                                                 diagnostics={"pilot_request_id": http.state.request_id,
                                                              "backend_build": BACKEND_BUILD, "adapter_build": session.adapter_build,
                                                              "fusion_version": session.fusion_version, "model": model,
-                                                             "reasoning_effort": effort})
+                                                             "reasoning_effort": effort, "mode": request.mode})
         except ConversationNotFound as exc:
             raise HTTPException(404, "Unknown conversation") from exc
         except ConversationArchived as exc:
@@ -215,11 +216,11 @@ def create_app():
             raise HTTPException(409, "Conversation or adapter busy" if request.conversation_id else "Adapter busy")
         event("run.accepted", request_id=http.state.request_id, run_id=run,
               conversation_id=request.conversation_id or run, adapter_session_id=session.id,
-              model=model, reasoning_effort=effort, image_count=len(images))
+              model=model, reasoning_effort=effort, mode=request.mode, image_count=len(images))
         image_metadata = [{key: value for key, value in image.items() if key != "data"} for image in images]
         task = asyncio.create_task(run_agent(app.state.store, app.state.provider, model,
                                              session, run, request.prompt, starting, reasoning_effort=effort, images=image_metadata,
-                                             allow_activation=http.headers.get("X-JusCAD-Activation") == "1"))
+                                             allow_activation=http.headers.get("X-JusCAD-Activation") == "1", mode=request.mode))
         tasks[run] = task
 
         def finished(_):
@@ -230,7 +231,7 @@ def create_app():
 
         task.add_done_callback(finished)
         receipt = {"run_id": run, "conversation_id": request.conversation_id or run,
-                   "requested_model": model, "requested_reasoning_effort": effort}
+                   "requested_model": model, "requested_reasoning_effort": effort, "requested_mode": request.mode}
         if image_metadata:
             receipt["images"] = image_metadata
         return receipt

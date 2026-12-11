@@ -5,6 +5,7 @@ import json
 import logging
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Literal
 
 from openai import APIError
 from pydantic import ValidationError
@@ -47,6 +48,7 @@ log = logging.getLogger("uvicorn.error.juscad")
 CATALOGUE = ("search_designs", "list_folder")
 # Answered by the backend itself; never dispatched to the Fusion adapter.
 LOCAL_TOOLS = ("get_fusion_expression_reference", "read_chat_turn")
+RunMode = Literal["default", "plan"]
 EDIT_NOT_STARTED = {
     "open_saved_design": "Opening the saved design did not start:",
     "insert_linked_component": "Component insertion did not start:",
@@ -395,8 +397,33 @@ TOOLS = [
                     "required": list(PARAMETERS.get(name, {})), "additionalProperties": False}}
     for name, description in TOOL_DESCRIPTIONS.items()
 ]
+PLAN_READ_TOOLS = {
+    "search_designs", "list_folder", "list_design_configurations", "search_materials",
+    "list_open_documents", "get_active_document_name", "get_design_summary", "get_selection",
+    "list_component_links", "list_joints", "list_parameters", "list_timeline", "list_sketches", "list_sketch_entities",
+    "inspect_entity", "inspect_feature", "measure_distance", "measure_angle", "get_bounding_boxes",
+    "list_body_faces", "list_body_edges", "list_body_vertices", "list_body_holes", "get_physical_properties",
+    "check_target_interference", "check_assembly", "get_fusion_expression_reference", "read_chat_turn",
+}
+PLAN_PREVIEWS = {
+    "update_component_link": ("expected_update_id", "Preview the latest link version and affected placements without applying the update."),
+    "set_body_material": ("expected_change_id", "Preview a material assignment and its affected placements without assigning the material."),
+}
+
+
+def plan_tool_spec(tool):
+    key, description = PLAN_PREVIEWS[tool["name"]]
+    params = tool["parameters"]
+    return {**tool, "description": description + " Set " + key + " to null.", "parameters": {
+        **params, "properties": {**params["properties"], key: {"type": "null"}},
+    }}
+
+
+PLAN_TOOLS = [plan_tool_spec(tool) if tool["name"] in PLAN_PREVIEWS else tool for tool in TOOLS
+              if tool["name"] in PLAN_READ_TOOLS or tool["name"] in PLAN_PREVIEWS]
 BACKEND_DIR = Path(__file__).resolve().parent
 INSTRUCTIONS = (BACKEND_DIR / "prompts" / "system.md").read_text(encoding="utf-8")
+PLAN_INSTRUCTIONS = INSTRUCTIONS + "\n\n" + (BACKEND_DIR / "prompts" / "plan.md").read_text(encoding="utf-8")
 EXPRESSION_REFERENCE = (BACKEND_DIR / "references" / "fusion_design_expressions.md").read_text(encoding="utf-8")
 
 
@@ -798,7 +825,12 @@ def inspection_file_id(name, args):
 
 
 async def execute(store, session, run, name, args, target_name=None, assistant_text=None, joint_read=None, model_call_id=None,
-                  *, configuration_continuation=None, allow_activation=False):
+                  *, configuration_continuation=None, allow_activation=False, mode: RunMode = "default"):
+    if mode == "plan" and name not in PLAN_READ_TOOLS:
+        preview = PLAN_PREVIEWS.get(name)
+        if preview is None or preview[0] not in args or args[preview[0]] is not None:
+            raise ToolError("This action is unavailable in Plan mode. Inspect the design and propose the change instead.",
+                            "rejected_before_execution")
     if name == "check_assembly" and args["checks"] is not None:
         args = {**args, "checks": list(dict.fromkeys(args["checks"]))}
     if name == "list_component_links" and args["filter"] is None:
@@ -1209,8 +1241,9 @@ async def execute(store, session, run, name, args, target_name=None, assistant_t
 
 
 async def run_agent(store, client, model, session, run, prompt, starting_document=None, *,
-                    reasoning_effort=None, allow_activation=False, images=()):
+                    reasoning_effort=None, allow_activation=False, images=(), mode: RunMode = "default"):
     reasoning = {"reasoning": {"effort": reasoning_effort}} if reasoning_effort is not None else {}
+    instructions, tools = (PLAN_INSTRUCTIONS, PLAN_TOOLS) if mode == "plan" else (INSTRUCTIONS, TOOLS)
     try:
         known_documents = {}
         known_refs = set()
@@ -1243,7 +1276,7 @@ async def run_agent(store, client, model, session, run, prompt, starting_documen
                 with tracing_step(store, run, step, image_refs=image_refs):
                     response, request_id = await stream_response(
                         client, lambda text: store.set_answer_preview(run, text),
-                        model=model, instructions=INSTRUCTIONS, input=model_inputs, tools=TOOLS,
+                        model=model, instructions=instructions, input=model_inputs, tools=tools,
                         tool_choice="none" if answer_required else "auto", parallel_tool_calls=False,
                         store=False, include=["reasoning.encrypted_content"], **reasoning)
                 if response is None:
@@ -1309,7 +1342,7 @@ async def run_agent(store, client, model, session, run, prompt, starting_documen
                                         "rejected_before_execution")
                 result = await execute(store, session, run, proposed.name, args, target_names.get(target),
                                        response.output_text or None, joint_read, proposed.call_id,
-                                       configuration_continuation=continuation, allow_activation=allow_activation)
+                                       configuration_continuation=continuation, allow_activation=allow_activation, mode=mode)
             except ToolError as exc:
                 event("tool.failure", run_id=run, tool=proposed.name, execution=exc.output["execution"])
                 if exc.output["execution"] == "rejected_before_execution":

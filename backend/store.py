@@ -748,6 +748,7 @@ class RunStore:
                          THEN 'canceling' ELSE status END AS status,
                     answer, error, created_at, updated_at, diagnostics->>'model' AS requested_model,
                     diagnostics->>'reasoning_effort' AS requested_reasoning_effort,
+                    COALESCE(diagnostics->>'mode', 'default') AS requested_mode,
                     CASE WHEN answer IS NOT NULL THEN (
                         SELECT CASE WHEN outcome->>'status' = 'completed' AND outcome->'calls' = '[]'::jsonb
                                     THEN outcome->>'model' END
