@@ -484,6 +484,19 @@ def create_app():
             raise HTTPException(404, "Unknown conversation")
         return turns
 
+    @app.post("/conversations/{conversation_id}/fork/{run_id}", status_code=201)
+    async def fork_conversation(conversation_id: str, run_id: str):
+        if app.state.store is None:
+            raise HTTPException(503, "Branching chats requires DATABASE_URL.")
+        try:
+            fork = await app.state.store.fork_conversation(conversation_id, run_id)
+        except ConversationNotFound as exc:
+            raise HTTPException(404, "This turn could not be found in the chat.") from exc
+        except ConversationBusy as exc:
+            raise HTTPException(409, "Choose a completed turn to branch from.") from exc
+        event("conversation.forked", conversation_id=fork, source_conversation_id=conversation_id, through_run_id=run_id)
+        return {"conversation_id": fork}
+
     @app.patch("/conversations/{conversation_id}")
     async def rename_conversation(conversation_id: str, title: Annotated[str, Body(embed=True)]):
         title = normalize_chat_title(title)

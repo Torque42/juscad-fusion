@@ -887,6 +887,73 @@ class RunStore:
             RETURNING title
         """, conversation, title)
 
+    async def fork_conversation(self, conversation, through):
+        async with self.pool.acquire() as conn, conn.transaction(isolation="repeatable_read"):
+            boundary = await conn.fetchrow("""
+                SELECT r.created_at, r.status, COALESCE(t.title, root.prompt) AS title
+                FROM runs r JOIN runs root ON root.run_id=r.conversation_id
+                LEFT JOIN conversation_titles t ON t.conversation_id=root.run_id
+                WHERE r.conversation_id=$1 AND r.run_id=$2
+            """, conversation, through)
+            if boundary is None:
+                raise ConversationNotFound
+            if boundary["status"] != "completed":
+                raise ConversationBusy
+            prefix = await conn.fetch("""
+                SELECT run_id, status FROM runs WHERE conversation_id=$1 AND (created_at,run_id)<=($2,$3)
+                ORDER BY created_at, run_id
+            """, conversation, boundary["created_at"], through)
+            if any(turn["status"] in ("running", "waiting_for_fusion") for turn in prefix):
+                raise ConversationBusy
+
+            source = [turn["run_id"] for turn in prefix]
+            # Sorting fresh IDs preserves the original order even when two saved timestamps tie.
+            copies = sorted(uuid4().hex for _ in source)
+            fork = copies[0]
+            await conn.execute("""
+                WITH ids AS (SELECT * FROM unnest($1::text[], $2::text[]) AS i(old_id,new_id))
+                INSERT INTO runs(run_id, conversation_id, adapter_session_id, starting_document_id, prompt, status,
+                                 answer, error, created_at, updated_at, diagnostics)
+                SELECT i.new_id,$3,r.adapter_session_id,r.starting_document_id,r.prompt,r.status,r.answer,r.error,
+                       r.created_at,CASE WHEN r.run_id=$4 THEN clock_timestamp() ELSE r.updated_at END,
+                       jsonb_strip_nulls(jsonb_build_object(
+                           'model',r.diagnostics->>'model','reasoning_effort',r.diagnostics->>'reasoning_effort',
+                           'mode',r.diagnostics->>'mode',
+                           'forked_response_model',COALESCE(r.diagnostics->>'forked_response_model',m.model)
+                       ))
+                FROM ids i JOIN runs r ON r.run_id=i.old_id
+                LEFT JOIN LATERAL (
+                    SELECT CASE WHEN outcome->>'status'='completed' AND outcome->'calls'='[]'::jsonb
+                                THEN outcome->>'model' END AS model
+                    FROM model_steps WHERE run_id=r.run_id ORDER BY step DESC LIMIT 1
+                ) m ON true
+            """, source, copies, fork, through)
+            calls = await conn.fetch("""
+                SELECT tool_call_id FROM tool_calls WHERE run_id=ANY($1::text[])
+                ORDER BY created_at, tool_call_id
+            """, source)
+            if calls:
+                await conn.execute("""
+                    WITH runs_map AS (SELECT * FROM unnest($1::text[], $2::text[]) AS i(old_id,new_id)),
+                         calls_map AS (SELECT * FROM unnest($3::text[], $4::text[]) AS i(old_id,new_id))
+                    INSERT INTO tool_calls(tool_call_id,run_id,name,arguments,status,result,error,created_at,updated_at,
+                                           warning,activation,decision,assistant_text,document_name,events)
+                    SELECT c.new_id,r.new_id,t.name,t.arguments,t.status,t.result,t.error,t.created_at,t.updated_at,
+                           t.warning,t.activation,t.decision,t.assistant_text,t.document_name,t.events
+                    FROM tool_calls t JOIN runs_map r ON r.old_id=t.run_id
+                    JOIN calls_map c ON c.old_id=t.tool_call_id
+                """, source, copies, [call["tool_call_id"] for call in calls], sorted(uuid4().hex for _ in calls))
+            await conn.execute("""
+                WITH ids AS (SELECT * FROM unnest($1::text[], $2::text[]) AS i(old_id,new_id))
+                INSERT INTO run_images(image_id,run_id,position,name,media_type,width,height,byte_count,sha256,data)
+                SELECT replace(gen_random_uuid()::text,'-',''),i.new_id,p.position,p.name,p.media_type,p.width,
+                       p.height,p.byte_count,p.sha256,p.data
+                FROM run_images p JOIN ids i ON i.old_id=p.run_id
+            """, source, copies)
+            name = normalize_chat_title(boundary["title"])[:71].rstrip() or "Chat"
+            await conn.execute("INSERT INTO conversation_titles(conversation_id,title) VALUES ($1,$2)", fork, name + " (branch)")
+            return fork
+
     async def _history_rows(self, run, *, turn=None):
         # Number turns within this chat only. Fetch call payloads only for the selected turns.
         return await self.pool.fetch("""
@@ -1014,12 +1081,12 @@ class RunStore:
                     answer, error, created_at, updated_at, diagnostics->>'model' AS requested_model,
                     diagnostics->>'reasoning_effort' AS requested_reasoning_effort,
                     COALESCE(diagnostics->>'mode', 'default') AS requested_mode,
-                    CASE WHEN answer IS NOT NULL THEN (
+                    CASE WHEN answer IS NOT NULL THEN COALESCE(diagnostics->>'forked_response_model', (
                         SELECT CASE WHEN outcome->>'status' = 'completed' AND outcome->'calls' = '[]'::jsonb
                                     THEN outcome->>'model' END
                         FROM model_steps WHERE model_steps.run_id = runs.run_id
                         ORDER BY step DESC LIMIT 1
-                    ) END AS response_model
+                    )) END AS response_model
                 FROM runs WHERE {column}=$1 ORDER BY created_at, run_id
             """, key)
             turns = {row["run_id"]: {**row, "tool_calls": []} for row in rows}

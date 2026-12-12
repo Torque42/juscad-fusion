@@ -2228,6 +2228,75 @@ class RunTests(BackendServerCase):
         next_run = await store.reserve("two", None, "next", first)
         self.assertEqual((await store.get(next_run))["conversation_id"], first)
 
+    async def test_fork_has_independent_history_attachments_and_a_live_next_run(self):
+        ws, _, adapter = await self.connect_design()
+        store = self.app.state.store
+        with BytesIO() as buffer:
+            Image.new("RGB", (8, 5), "blue").save(buffer, format="PNG")
+            screenshot = buffer.getvalue()
+        image = {"name": "housing.png", "media_type": "image/png",
+                 "data": base64.b64encode(screenshot).decode("ascii")}
+
+        async with httpx2.AsyncClient(base_url="http://" + self.address) as client:
+            response = await client.post("/runs", json={"adapter_session_id": adapter,
+                "prompt": "What design is active?", "mode": "plan", "images": [image]})
+            self.assertEqual(response.status_code, 202, response.text)
+            source = response.json()["conversation_id"]
+            command = json.loads(await asyncio.wait_for(ws.recv(), 5))
+            await self.send(ws, "tool_result", run_id=source, tool_call_id=command["tool_call_id"],
+                            result={"name": "Original housing"})
+            first = await self.state(source, "completed")
+            code, second = await self.submit(adapter, "untagged stream fixture", source)
+            self.assertEqual(code, 202)
+            last = await self.state(second["run_id"], "completed")
+            code, third = await self.submit(adapter, "open clarification fixture", source)
+            self.assertEqual(code, 202)
+            live = third["run_id"]
+            self.assertEqual(await store.rename_conversation(source, "Housing review"), "Housing review")
+            pending = await client.post("/runs", json={"adapter_session_id": adapter, "conversation_id": source,
+                "queue_after_run_id": live, "prompt": "Queued in the original chat"})
+            self.assertEqual(pending.status_code, 202)
+
+            route = f"/conversations/{source}/fork/"
+            self.assertEqual((await client.post(route + live)).status_code, 409)
+            self.assertEqual((await client.post(f"/conversations/other/fork/{source}")).status_code, 404)
+            response = await client.post(route + last["run_id"])
+            self.assertEqual(response.status_code, 201, response.text)
+            fork = response.json()["conversation_id"]
+            copied = await self.get(f"/conversations/{fork}")
+            self.assertEqual([turn["answer"] for turn in copied], [first["answer"], last["answer"]])
+            self.assertEqual([turn["response_model"] for turn in copied], [first["response_model"], last["response_model"]])
+            self.assertEqual([turn["requested_mode"] for turn in copied], ["plan", "default"])
+            self.assertEqual(copied[0]["conversation_title"], "Housing review (branch)")
+            self.assertEqual(copied[0]["run_id"], fork)
+            self.assertNotEqual(copied[1]["run_id"], last["run_id"])
+            original_tool = first["tool_calls"][0]
+            tool = copied[0]["tool_calls"][0]
+            self.assertEqual((tool["name"], tool["result"]), (original_tool["name"], original_tool["result"]))
+            self.assertNotEqual(tool["tool_call_id"], original_tool["tool_call_id"])
+            copied_image = copied[0]["images"][0]
+            self.assertNotEqual(copied_image["image_id"], first["images"][0]["image_id"])
+            download = await client.get(f"/runs/{fork}/images/{copied_image['image_id']}")
+            self.assertEqual(download.content, screenshot)
+            self.assertEqual(len((await self.get("/conversations/sidebar?current_id=" + source))["current_queue"]), 1)
+            self.assertNotIn("current_queue", await self.get("/conversations/sidebar?current_id=" + fork))
+            self.assertEqual(len(await self.get(f"/conversations/{source}")), 3)
+            self.assertEqual((await self.get("/adapters"))[0]["active_run_id"], live)
+
+            self.assertEqual(await self.cancel(live), "canceled")
+            await self.snapshot(ws, "b")
+            await self.wait_for(lambda: self.app.state.adapter_sessions[adapter].snapshot.active_document_id == "b")
+            code, later = await self.submit(adapter, "recall the first image", fork)
+            self.assertEqual(code, 202)
+            continued = await self.state(later["run_id"], "completed")
+            self.assertEqual(continued["answer"], "Earlier image loaded.")
+            evidence = await store.pool.fetchrow("SELECT starting_document_id FROM runs WHERE run_id=$1", later["run_id"])
+            self.assertEqual(evidence["starting_document_id"], "b")
+            again = await client.post(f"/conversations/{fork}/fork/{copied[0]['run_id']}")
+            self.assertEqual(again.status_code, 201)
+            nested, = await self.get("/conversations/" + again.json()["conversation_id"])
+            self.assertEqual(nested["response_model"], first["response_model"])
+
     async def test_image_attachment_is_stored_replayed_and_retrievable(self):
         _, _, adapter = await self.connect_design()
         store = self.app.state.store

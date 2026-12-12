@@ -178,28 +178,39 @@ function clarificationCard(turn: Turn, call: ToolCall) {
   return form;
 }
 
-function responseActions(markdownSource: string, responseModel?: string | null) {
+function responseActions(turn: Turn) {
   const actions = node("div", "response-actions", "");
-  const copy = document.createElement("button");
-  copy.type = "button";
-  copy.textContent = "Copy response";
   const status = node("span", "", "");
   status.setAttribute("role", "status");
-  copy.addEventListener("click", async () => {
-    if (copy.getAttribute("aria-disabled") === "true") return;
-    copy.setAttribute("aria-disabled", "true");
-    status.textContent = "";
-    try {
-      await navigator.clipboard.writeText(markdownSource);
-      status.textContent = "Copied";
-    } catch {
-      status.textContent = "Couldn’t copy response.";
-    } finally {
-      copy.removeAttribute("aria-disabled");
-    }
-  });
-  actions.append(copy);
-  if (responseModel) actions.append(node("span", "response-model", responseModel));
+  const answer = turn.answer;
+  if (answer) {
+    const copy = document.createElement("button");
+    copy.type = "button";
+    copy.textContent = "Copy response";
+    copy.addEventListener("click", async () => {
+      if (copy.getAttribute("aria-disabled") === "true") return;
+      copy.setAttribute("aria-disabled", "true");
+      status.textContent = "";
+      try {
+        await navigator.clipboard.writeText(answer);
+        status.textContent = "Copied";
+      } catch {
+        status.textContent = "Couldn’t copy response.";
+      } finally {
+        copy.removeAttribute("aria-disabled");
+      }
+    });
+    actions.append(copy);
+  }
+  if (turn.status === "completed") {
+    const branch = document.createElement("button");
+    branch.type = "button";
+    branch.dataset.fork = "";
+    branch.textContent = "Branch from here";
+    branch.title = "Start a new chat through this turn. The branch uses Fusion’s current design.";
+    actions.append(branch);
+  }
+  if (turn.response_model) actions.append(node("span", "response-model", turn.response_model));
   actions.append(status);
   return actions;
 }
@@ -283,6 +294,7 @@ export function renderAnswer(answer: HTMLElement, source: string, preview = fals
 export function renderTurn(turn: Turn, previous?: HTMLElement): HTMLElement {
   const article = document.createElement("article");
   article.dataset.run = turn.run_id;
+  article.dataset.conversation = turn.conversation_id;
   article.dataset.revision = turnRevision(turn);
   const label = node("div", "agent-label", "JusCAD");
   const mark = document.createElementNS("http://www.w3.org/2000/svg", "svg");
@@ -319,8 +331,8 @@ export function renderTurn(turn: Turn, previous?: HTMLElement): HTMLElement {
     const answer = node("div", preview ? "response response-preview" : "response", "");
     renderAnswer(answer, turn.answer ?? preview ?? "", !!preview);
     article.append(answer);
-    if (turn.answer) article.append(responseActions(turn.answer, turn.response_model));
   }
+  if (turn.answer || turn.status === "completed") article.append(responseActions(turn));
   if (!active(turn) && turn.status !== "completed") {
     const phase = phases[turn.status] ?? turn.status;
     const toolErrors: Record<string, string> = {

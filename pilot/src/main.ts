@@ -66,6 +66,7 @@ let searchMatches: Recent[] | null = null;
 let searchRequest: AbortController | undefined, searchTimer: number | undefined;
 let sending = false, stopping = false, stream: EventSource | null = null, watching = "";
 const pendingSubmissions = new Set<string>();
+const pendingForks = new Set<string>();
 let previewFrame = 0;
 let discoveryError = "";
 let streamOffline = false, lastList = "", lastOptions = "", loadingHistory = false;
@@ -175,12 +176,18 @@ turns.addEventListener("submit", event => {
 });
 
 turns.addEventListener("click", async event => {
-  const option = (event.target as Element).closest<HTMLButtonElement>("button[data-clarification-option]");
+  const target = event.target as Element;
+  const branch = target.closest<HTMLButtonElement>("button[data-fork]");
+  if (branch) {
+    await forkChat(branch);
+    return;
+  }
+  const option = target.closest<HTMLButtonElement>("button[data-clarification-option]");
   if (option?.form) {
     await answerClarification(option.form, option.value);
     return;
   }
-  const button = (event.target as Element).closest<HTMLButtonElement>("button[data-decision]");
+  const button = target.closest<HTMLButtonElement>("button[data-decision]");
   const id = button?.closest<HTMLElement>("article")?.dataset.run;
   if (!button || !id || latest?.run_id !== id) return;
   const choices = button.parentElement!.querySelectorAll("button");
@@ -197,6 +204,36 @@ turns.addEventListener("click", async event => {
     choices.forEach(b => b.disabled = false);
   }
 });
+
+async function forkChat(button: HTMLButtonElement) {
+  const article = button.closest("article");
+  const run = article?.dataset.run, source = article?.dataset.conversation;
+  if (!loaded || !run || !source || source !== chat || pendingForks.has(source)) return;
+  const version = routeVersion, sourceUrl = location.href;
+  pendingForks.add(source);
+  button.disabled = true;
+  try {
+    const fork = await request<{conversation_id: string}>(
+      "/conversations/" + encodeURIComponent(source) + "/fork/" + encodeURIComponent(run), {method: "POST"});
+    if (chatSearch.value.trim()) refreshChatSearch(true);
+    if (version !== routeVersion || location.href !== sourceUrl) {
+      void refresh();
+      return;
+    }
+    history.pushState(null, "", url(fork.conversation_id));
+    openChat(fork.conversation_id);
+    el("title").focus({preventScroll:true});
+  } catch (failure) {
+    if (version === routeVersion && location.href === sourceUrl) {
+      error.textContent = failure instanceof TypeError
+        ? "Couldn’t confirm that the branch was created. Check recent chats before trying again."
+        : (failure as Error).message;
+    }
+  } finally {
+    pendingForks.delete(source);
+    button.disabled = false;
+  }
+}
 
 function draftKey() { return "juscad.draft." + (chat ?? "new"); }
 function fit() {
