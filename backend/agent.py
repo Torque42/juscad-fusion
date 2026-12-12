@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
@@ -47,8 +48,11 @@ from .tool_results import fits_result_budget, model_json, valid_preview_id
 log = logging.getLogger("uvicorn.error.juscad")
 CATALOGUE = ("search_designs", "list_folder")
 # Answered by the backend itself; never dispatched to the Fusion adapter.
-LOCAL_TOOLS = ("get_fusion_expression_reference", "read_chat_turn")
+LOCAL_TOOLS = ("get_fusion_expression_reference", "read_chat_turn", "ask_user")
 RunMode = Literal["default", "plan"]
+MAX_QUESTION_LENGTH = 600
+MAX_OPTION_LENGTH = 180
+MAX_ANSWER_LENGTH = 2000
 EDIT_NOT_STARTED = {
     "open_saved_design": "Opening the saved design did not start:",
     "insert_linked_component": "Component insertion did not start:",
@@ -63,6 +67,9 @@ EDIT_NOT_STARTED = {
     "check_motion": "Sweep did not start:",
 }
 TOOL_DESCRIPTIONS = {
+    "ask_user": "Pause and ask one focused question when the engineer must resolve a material ambiguity. "
+                "Include up to three distinct, self-contained choices, or [] for an open question. "
+                "The engineer can always type a different answer. Use the returned answer to continue the current task.",
     "search_designs": "Recursively search saved Fusion design names and folder paths. Use search terms, then refine or browse. "
                       "target_document_id selects the assembly's project (null for the Data Panel project). "
                       "project is null for that project or an exact project name/ID in its hub. Start offset at 0. "
@@ -357,6 +364,9 @@ PARAMETERS = {
                                                               "items": {"type": "string", "enum": list(CHECKS)}}]}},
     "read_chat_turn": {"turn": {"type": "integer", "minimum": 1}, "offset": {"type": "integer", "minimum": 0},
                        "image_number": {"type": ["integer", "null"], "minimum": 1, "maximum": MAX_IMAGES}},
+    "ask_user": {"question": {"type": "string", "minLength": 1, "maxLength": MAX_QUESTION_LENGTH},
+                 "options": {"type": "array", "maxItems": 3,
+                             "items": {"type": "string", "minLength": 1, "maxLength": MAX_OPTION_LENGTH}}},
     "set_parameter": {key: {"type": "string", "minLength": 1}
                       for key in ("target_document_id", "name", "expected_expression", "expression")},
     "save_design": {"target_document_id": {"type": "string", "minLength": 1}},
@@ -403,7 +413,7 @@ PLAN_READ_TOOLS = {
     "list_component_links", "list_joints", "list_parameters", "list_timeline", "list_sketches", "list_sketch_entities",
     "inspect_entity", "inspect_feature", "measure_distance", "measure_angle", "get_bounding_boxes",
     "list_body_faces", "list_body_edges", "list_body_vertices", "list_body_holes", "get_physical_properties",
-    "check_target_interference", "check_assembly", "get_fusion_expression_reference", "read_chat_turn",
+    "check_target_interference", "check_assembly", "get_fusion_expression_reference", "read_chat_turn", "ask_user",
 }
 PLAN_PREVIEWS = {
     "update_component_link": ("expected_update_id", "Preview the latest link version and affected placements without applying the update."),
@@ -604,6 +614,11 @@ class ToolError(Exception):
             self.output["result"] = result
 
 
+def valid_clarification_text(value, limit):
+    return (isinstance(value, str) and 0 < len(value) <= limit and bool(value.strip())
+            and re.search(r"[\x00\ud800-\udfff]", value) is None)
+
+
 def validate_call(name, args, documents, refs, parameters, joints=None, versions=None, files=None, file_refs=None,
                   suppression_refs=None, *, configuration_rows=None, catalogue_files=None, materials=None):
     def reject(reason):
@@ -637,6 +652,15 @@ def validate_call(name, args, documents, refs, parameters, joints=None, versions
         argument_shapes += (set(keys) - {"image_number"},)
     if not isinstance(args, dict) or set(args) not in argument_shapes:
         reject(f"{name} requires exactly these arguments: {', '.join(keys) or '(none)'}.")
+    if name == "ask_user":
+        choices = args["options"]
+        if not valid_clarification_text(args["question"], MAX_QUESTION_LENGTH):
+            reject("Ask one focused question using at most 600 characters.")
+        if (not isinstance(choices, list) or len(choices) > 3
+                or not all(valid_clarification_text(choice, MAX_OPTION_LENGTH) for choice in choices)
+                or len({choice.strip().casefold() for choice in choices}) != len(choices)):
+            reject("Offer up to three distinct choices using at most 180 characters each, or use an empty list.")
+        return None
     if name in ("list_design_configurations", "open_saved_design"):
         file_id = args["file_id"]
         allowed_files = catalogue_files if name == "open_saved_design" else files
@@ -835,10 +859,19 @@ async def execute(store, session, run, name, args, target_name=None, assistant_t
         args = {**args, "checks": list(dict.fromkeys(args["checks"]))}
     if name == "list_component_links" and args["filter"] is None:
         args = {**args, "filter": "attention"}
+    if name == "ask_user":
+        # A result queued just before Fusion disconnected can leave the run waiting for Fusion.
+        await store.run_state(run, "running")
     call = await store.add_call(run, name, args, assistant_text, target_name, model_call_id)
     if call is None:
         raise RunError("run_canceled")
     event("tool.created", run_id=run, tool_call_id=call, tool=name)
+    if name == "ask_user":
+        event("clarification.waiting", run_id=run, tool_call_id=call)
+        result = await store.wait_for_clarification(run, call)
+        if result is None:
+            raise RunError("clarification_closed")
+        return result
     if name in LOCAL_TOOLS:
         if not await store.dispatch(run, call):
             raise RunError("run_canceled")

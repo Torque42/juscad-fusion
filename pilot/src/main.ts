@@ -1,5 +1,5 @@
 import "./style.css";
-import {active, renderAnswer, renderTurn, unchangedFinishedTurn, type RunMode, type Turn} from "./chat";
+import {active, canReuseTurn, renderAnswer, renderTurn, type RunMode, type Turn} from "./chat";
 import {createModelMenu, createRunModeMenu, type ModelChoice} from "./composer-menus";
 import {createImageComposer, encodeImages, type ChatImage} from "./chat-images";
 import {chatMarkdown, chatMarkdownFilename} from "./chat-export";
@@ -111,7 +111,47 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   }
 }
 
+async function answerClarification(form: HTMLFormElement, text: string) {
+  const run = form.closest("article")?.dataset.run;
+  const call = form.dataset.clarification;
+  if (!form.isConnected || !run || !call || latest?.run_id !== run || latest.status !== "running") return;
+  const fields = form.querySelector("fieldset")!;
+  const notice = form.querySelector(".clarification-notice")!;
+  if (fields.disabled) return;
+  const answer = text.trim();
+  if (!answer) {
+    notice.textContent = "Enter an answer.";
+    return;
+  }
+  fields.disabled = true;
+  notice.textContent = "Sending answer…";
+  const signal = AbortSignal.timeout(10000);
+  try {
+    await request(`/runs/${encodeURIComponent(run)}/calls/${encodeURIComponent(call)}/answer`, {
+      method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({answer}), signal,
+    });
+  } catch (failure) {
+    fields.disabled = false;
+    notice.textContent = signal.aborted || failure instanceof TypeError
+      ? "Couldn’t confirm your answer. Try again."
+      : (failure as Error).message;
+  }
+}
+
+turns.addEventListener("submit", event => {
+  const form = event.target;
+  if (!(form instanceof HTMLFormElement) || !form.dataset.clarification) return;
+  event.preventDefault();
+  const input = form.elements.namedItem("answer") as HTMLInputElement;
+  void answerClarification(form, input.value);
+});
+
 turns.addEventListener("click", async event => {
+  const option = (event.target as Element).closest<HTMLButtonElement>("button[data-clarification-option]");
+  if (option?.form) {
+    await answerClarification(option.form, option.value);
+    return;
+  }
   const button = (event.target as Element).closest<HTMLButtonElement>("button[data-decision]");
   const id = button?.closest<HTMLElement>("article")?.dataset.run;
   if (!button || !id || latest?.run_id !== id) return;
@@ -254,10 +294,10 @@ function applyTurn(turn: Turn, forceScroll = false) {
   const following = atLatest();
   const previous = turns.lastElementChild as HTMLElement | null;
   const replacing = previous && previous.dataset.run === turn.run_id;
-  const next = renderTurn(turn, replacing ? previous : undefined);
-  if (replacing) updateTurns(() => previous.replaceWith(next));
-  else {
-    turns.append(next);
+  if (replacing) {
+    if (!canReuseTurn(previous, turn)) updateTurns(() => previous.replaceWith(renderTurn(turn, previous)));
+  } else {
+    turns.append(renderTurn(turn));
     submittedPrompts.push({run_id: turn.run_id, prompt: turn.prompt});
   }
   latest = turn;
@@ -820,7 +860,7 @@ async function loadChat(id: string) {
     const existing = Array.from(turns.children) as HTMLElement[];
     const previousTurns = new Map(existing.map(article => [article.dataset.run, article]));
     // Keep finished turns mounted during background refreshes so their controls retain focus and feedback.
-    const changed = history.findIndex((turn, index) => !unchangedFinishedTurn(existing[index], turn));
+    const changed = history.findIndex((turn, index) => !canReuseTurn(existing[index], turn));
     const keep = changed === -1 ? history.length : changed;
     const replacements = history.slice(keep).map(turn => renderTurn(turn, previousTurns.get(turn.run_id)));
     updateTurns(() => {

@@ -69,6 +69,7 @@ def response_events(response, prompt, headers=None):
 async def respond(body: dict, request: Request):
     tools = {tool["name"]: tool["parameters"] for tool in body["tools"]}
     expected = {"list_timeline", "inspect_feature", "list_sketches", "list_sketch_entities", "open_saved_design", "list_component_links", "update_component_link", "select_entities", "replace_component", "switch_component_configuration", "insert_linked_component", "set_component_suppression", "set_component_visibility", "set_component_isolation", "search_materials", "set_body_material", "list_folder", "search_designs", "list_design_configurations", "set_joint_limits", "check_motion", "list_joints", "check_target_interference", "check_assembly", "read_chat_turn", "list_open_documents", "get_active_document_name", "get_design_summary", "get_selection", "inspect_entity", "measure_distance", "measure_angle", "get_bounding_boxes", "list_body_faces", "list_body_edges", "list_body_vertices", "list_body_holes", "get_physical_properties", "list_parameters", "get_fusion_expression_reference", "set_parameter", "save_design"}
+    expected.add("ask_user")
     if "## Plan mode" in body["instructions"]:
         expected -= {"open_saved_design", "select_entities", "replace_component", "switch_component_configuration",
                      "insert_linked_component", "set_component_suppression", "set_component_visibility",
@@ -110,6 +111,9 @@ async def respond(body: dict, request: Request):
                 output = call("list_design_configurations", file_id=previous["file_id"], offset=0)
             else:
                 output = reply(result["execution"] + ": " + result["error"])
+        elif inputs[-2]["name"] == "ask_user":
+            assert ("## Plan mode" in body["instructions"]) == (prompt == "plan clarification fixture")
+            output = reply("Selected: " + result["answer"])
         elif inputs[-2]["name"] == "read_chat_turn":
             if "image" in result:
                 assert any(part["type"] == "input_image" and part["image_url"].startswith("data:image/png;base64,")
@@ -564,6 +568,9 @@ async def respond(body: dict, request: Request):
         output = reply("Untagged answer.", None)
     elif prompt == "plan mode fixture":
         output = call("save_design", target_document_id=json.loads(inputs[-2]["content"])["starting_document_id"])
+    elif prompt in ("plan clarification fixture", "open clarification fixture"):
+        options = ["Front housing", "Rear housing"] if prompt.startswith("plan") else []
+        output = call("ask_user", question="Which housing?", options=options)
     elif prompt == "trace retry":
         if request.headers.get("x-stainless-retry-count") == "0":
             return Response(b"temporary upstream outage\n", status_code=503,

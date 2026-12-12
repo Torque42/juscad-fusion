@@ -265,6 +265,10 @@ class RunStore:
                         UPDATE tool_calls SET status='unknown', updated_at=now()
                         WHERE status IN ('dispatched','received')
                     """)
+                    await owner.execute("""
+                        UPDATE tool_calls SET status='failed', error='backend_restarted', updated_at=now()
+                        WHERE name='ask_user' AND status='pending'
+                    """)
                     runs = await owner.execute("""
                         UPDATE runs r SET status='interrupted', error=COALESCE((
                             SELECT CASE WHEN name='check_motion' THEN 'Backend restarted during a motion sweep'
@@ -421,6 +425,33 @@ class RunStore:
 
     async def warning_decision(self, call):
         return await self.pool.fetchval("SELECT decision FROM tool_calls WHERE tool_call_id=$1", call)
+
+    async def answer_clarification(self, run, call, answer):
+        async with self.pool.acquire() as conn, conn.transaction():
+            # Order answers against Stop using the same run row lock.
+            available = await conn.fetchval("""
+                SELECT NOT cancel_requested AND status IN ('running','waiting_for_fusion')
+                FROM runs WHERE run_id=$1 FOR UPDATE
+            """, run)
+            if not available:
+                return False
+            accepted = await conn.fetchval("""
+                UPDATE tool_calls SET status='completed', result=$3, updated_at=now()
+                WHERE run_id=$1 AND tool_call_id=$2 AND name='ask_user' AND status='pending'
+                RETURNING true
+            """, run, call, {"answer": answer})
+        if accepted:
+            self.notify(run)
+        return bool(accepted)
+
+    async def wait_for_clarification(self, run, call):
+        with self.watch(run) as watcher:
+            while True:
+                watcher.changed.clear()
+                row = await self.pool.fetchrow("SELECT status, result FROM tool_calls WHERE tool_call_id=$1", call)
+                if row is None or row["status"] != "pending":
+                    return row["result"] if row and row["status"] == "completed" else None
+                await watcher.changed.wait()
 
     async def record_activation(self, run, call, attempt, reason, document_name):
         activation = {"attempt": attempt, "reason": reason, "document_name": document_name,
@@ -694,6 +725,9 @@ class RunStore:
                     if call["name"] == "set_parameter" and isinstance(call["result"], dict):
                         summary["edit_outcome"] = call["result"].get("status")
                         summary["parameter"] = call["arguments"].get("name")
+                    if call["name"] == "ask_user" and isinstance(call["result"], dict):
+                        summary["clarification"] = {"question": call["arguments"].get("question"),
+                                                    "answer": call["result"].get("answer")}
                     if call["name"] == "update_component_link" and isinstance(call["result"], dict):
                         plan = call["result"]
                         if plan.get("status") == "preview":

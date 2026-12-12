@@ -8,7 +8,8 @@ type EditWarning = {
   reason?: string; command_id?: string;
 };
 type Activation = {attempt: number; document_name: string; reason: string; resuming: boolean};
-type ToolCall = {tool_call_id: string; name: string; status: string; arguments: {name?: string; apply?: boolean};
+type ToolCall = {tool_call_id: string; name: string; status: string;
+  arguments: {name?: string; apply?: boolean; question?: string; options?: string[]};
   result: unknown; error: string | null; document_name?: string | null; warning?: EditWarning | null; decision?: string | null;
   activation?: Activation | null; updated_at?: string};
 export type RunMode = "default" | "plan";
@@ -30,8 +31,12 @@ function turnRevision(turn: Turn) {
   return JSON.stringify([turn.status, turn.updated_at, turn.response_model, turn.requested_mode,
     turn.tool_calls.map(call => [call.tool_call_id, call.status, call.document_name, call.updated_at])]);
 }
-export function unchangedFinishedTurn(article: HTMLElement | undefined, turn: Turn) {
-  return !active(turn) && article?.dataset.run === turn.run_id && article.dataset.revision === turnRevision(turn);
+function waitingForAnswer(turn: Turn, call: ToolCall) {
+  return turn.status === "running" && call.name === "ask_user" && call.status === "pending";
+}
+export function canReuseTurn(article: HTMLElement | undefined, turn: Turn) {
+  return (!active(turn) || turn.tool_calls.some(call => waitingForAnswer(turn, call))) &&
+    article?.dataset.run === turn.run_id && article.dataset.revision === turnRevision(turn);
 }
 const phases: Record<string, string> = {
   running: "Thinking…", waiting_for_fusion: "Waiting for Fusion to reconnect…",
@@ -129,6 +134,50 @@ function activationCard(turn: Turn, call: ToolCall, activation: Activation) {
   return card;
 }
 
+function clarificationCard(turn: Turn, call: ToolCall) {
+  const {question, options} = call.arguments;
+  if (!question || !Array.isArray(options)) return;
+  if (!waitingForAnswer(turn, call)) {
+    const card = node("section", "clarification", "");
+    const result = call.result as {answer?: string} | null;
+    card.append(node("p", "clarification-question", question),
+      node("p", "clarification-answer", result?.answer ? "You answered: " + result.answer : "Question closed."));
+    return card;
+  }
+
+  const form = document.createElement("form");
+  form.className = "clarification";
+  form.dataset.clarification = call.tool_call_id;
+  const fields = document.createElement("fieldset");
+  fields.append(node("legend", "clarification-question", question));
+  if (options.length) {
+    const choices = node("div", "clarification-options", "");
+    for (const option of options) {
+      const button = node("button", "", option) as HTMLButtonElement;
+      button.type = "button";
+      button.dataset.clarificationOption = "";
+      button.value = option;
+      choices.append(button);
+    }
+    fields.append(choices);
+  }
+  const custom = node("div", "clarification-custom", "");
+  const input = document.createElement("input");
+  input.name = "answer";
+  input.placeholder = "Type an answer";
+  input.setAttribute("aria-label", "Type an answer");
+  input.maxLength = 2000;
+  input.required = true;
+  const send = node("button", "", "Send answer") as HTMLButtonElement;
+  send.type = "submit";
+  custom.append(input, send);
+  fields.append(custom);
+  const notice = node("p", "clarification-notice", "");
+  notice.setAttribute("role", "status");
+  form.append(fields, notice);
+  return form;
+}
+
 function responseActions(markdownSource: string, responseModel?: string | null) {
   const actions = node("div", "response-actions", "");
   const copy = document.createElement("button");
@@ -184,9 +233,11 @@ function toolActivity(turn: Turn, live: boolean, current: ToolCall | undefined, 
     row.className = "tool-call";
     row.dataset.call = tool.tool_call_id;
     row.open = expandedCalls.has(tool.tool_call_id);
-    const working = live && turn.status === "running" && tool === current;
-    const name = tool.name.replaceAll("_", " ").trim();
-    let status = toolStatuses[tool.status] ?? tool.status;
+    const clarification = tool.name === "ask_user";
+    const awaitingAnswer = waitingForAnswer(turn, tool);
+    const working = live && turn.status === "running" && tool === current && !awaitingAnswer;
+    const name = clarification ? "Clarification" : tool.name.replaceAll("_", " ").trim();
+    let status = awaitingAnswer ? "Waiting for your answer" : toolStatuses[tool.status] ?? tool.status;
     if (active(turn) && inFlightToolStatuses.includes(tool.status)) {
       if (tool.activation) status = tool.activation.resuming ? "Resuming" : "Waiting for design switch";
       else if (tool.warning) status = tool.decision ? "Applying decision" : "Waiting for edit decision";
@@ -199,10 +250,10 @@ function toolActivity(turn: Turn, live: boolean, current: ToolCall | undefined, 
     labels.append(node("span", "tool-call-name", action));
     if (tool.document_name) labels.append(node("span", "tool-call-design", tool.document_name));
     labels.append(node("span", "", status));
-    if (working) labels.setAttribute("role", "status");
+    if (working || awaitingAnswer) labels.setAttribute("role", "status");
     summary.append(labels);
 
-    const showResult = tool.result !== null &&
+    const showResult = !clarification && tool.result !== null &&
       (!tool.error || ["select_entities", "update_component_link"].includes(tool.name));
     const data = [tool.error,
                   showResult ? JSON.stringify(tool.result, null, 2) : null].filter(Boolean).join("\n");
@@ -246,18 +297,24 @@ export function renderTurn(turn: Turn, previous?: HTMLElement): HTMLElement {
   article.append(question, label);
   const pending = turn.tool_calls.find(c => c.warning && inFlightToolStatuses.includes(c.status));
   const switching = active(turn) && turn.tool_calls.find(c => c.activation && inFlightToolStatuses.includes(c.status));
-  const preview = turn.status === "running" ? turn.answer_preview : undefined;
+  const preview = turn.status === "running" && !turn.tool_calls.some(call => waitingForAnswer(turn, call))
+    ? turn.answer_preview : undefined;
   const live = active(turn) && !preview;
   const current = turn.tool_calls.find(c => ["pending", "dispatched", "received"].includes(c.status) ||
     (c.status === "unknown" && c.error === null && c.result === null));
   if (turn.tool_calls.length) article.append(toolActivity(turn, live, current, previous));
+  if (pending?.warning && active(turn)) article.append(warningCard(turn, pending, pending.warning));
+  if (switching && switching.activation) article.append(activationCard(turn, switching, switching.activation));
+  for (const call of turn.tool_calls) {
+    if (call.name !== "ask_user") continue;
+    const card = clarificationCard(turn, call);
+    if (card) article.append(card);
+  }
   if (live && (turn.status !== "running" || !(current || pending || switching))) {
     const status = node("p", "phase tool-live", phases[turn.status]);
     status.setAttribute("role", "status");
     article.append(status);
   }
-  if (pending?.warning && active(turn)) article.append(warningCard(turn, pending, pending.warning));
-  if (switching && switching.activation) article.append(activationCard(turn, switching, switching.activation));
   if (turn.answer || preview) {
     const answer = node("div", preview ? "response response-preview" : "response", "");
     renderAnswer(answer, turn.answer ?? preview ?? "", !!preview);

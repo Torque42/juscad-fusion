@@ -36,3 +36,17 @@ test("preserves literal attachment labels and isolates reference links and remot
   assert.ok(transcript.includes("https://example.com/front") && transcript.includes("https://example.com/back"));
   assert.equal(chatMarkdownFilename("Gear / check: α"), "JusCAD - Gear check α.md");
 });
+
+test("includes the clarification and its accepted answer as literal text", () => {
+  const transcript = chatMarkdown("Housing review", [
+    turn("Make a plan", "Planned.", {
+      tool_calls: [{
+        name: "ask_user", status: "completed", arguments: {question: "Which housing?"}, result: {answer: "<Front> ~~~"},
+      }],
+    }),
+  ]);
+  const html = renderer.render(transcript);
+  assert.match(html, /<code>Which housing\?\n<\/code>/);
+  assert.match(html, /<code>&lt;Front&gt; ~~~\n<\/code>/);
+  assert.match(html, /<blockquote>\s*<p>Planned\.<\/p>/);
+});

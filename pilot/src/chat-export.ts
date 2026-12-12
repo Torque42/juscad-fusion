@@ -43,6 +43,12 @@ export function chatMarkdown(title: string, turns: readonly Turn[]) {
         return `- ${markdownLabel(call.name)} · ${markdownLabel(outcome)}`;
       });
       sections.push("### Tool calls", tools.join("\n"));
+      for (const call of turn.tool_calls) {
+        if (call.name !== "ask_user" || !call.arguments.question) continue;
+        sections.push("### Clarification", literalBlock(call.arguments.question));
+        const result = call.result as {answer?: string} | null;
+        if (result?.answer) sections.push("**Your answer**", literalBlock(result.answer));
+      }
     }
     if (turn.answer) sections.push(answerBlock(turn.answer));
     if (turn.status !== "completed") {

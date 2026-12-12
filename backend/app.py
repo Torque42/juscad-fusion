@@ -19,7 +19,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from openai import AsyncOpenAI
 from pydantic import BaseModel, ConfigDict, Field
 
-from .agent import PendingCall, RunMode, run_agent
+from .agent import MAX_ANSWER_LENGTH, PendingCall, RunMode, run_agent, valid_clarification_text
 from .chat_images import ImageInput, MAX_IMAGES, RunBodyLimit, validate_images
 from .diagnostics import BACKEND_BUILD, HttpDiagnostics, backend_log, event
 from .documents import DocumentInventory
@@ -54,6 +54,11 @@ class Submission(BaseModel):
     reasoning_effort: str | None = Field(default=None, min_length=1, max_length=16)
     mode: RunMode = "default"
     images: list[ImageInput] = Field(default_factory=list, max_length=MAX_IMAGES)
+
+
+class ClarificationAnswer(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    answer: str = Field(min_length=1, max_length=MAX_ANSWER_LENGTH)
 
 
 @dataclass
@@ -146,6 +151,8 @@ def create_app():
     async def invalid(http: Request, exc: RequestValidationError):
         event("http.invalid_request", request_id=http.state.request_id,
               categories=sorted({issue["type"] for issue in exc.errors()}))
+        if getattr(http.scope.get("route"), "name", None) == "answer_clarification":
+            return JSONResponse(status_code=422, content={"detail": "Enter a valid answer."})
         if http.url.path.endswith("/runs") and (not isinstance(exc.body, dict) or "images" in exc.body):
             return JSONResponse(status_code=422, content={"detail": f"Check the message and attach up to {MAX_IMAGES} PNG or JPEG images."})
         return await request_validation_exception_handler(http, exc)
@@ -331,6 +338,17 @@ def create_app():
             event("tool.resume_requested", run_id=run_id, tool_call_id=call_id, activation_attempt=attempt)
             wake_run(run_id)
         return {"status": status}
+
+    @app.post("/runs/{run_id}/calls/{call_id}/answer")
+    async def answer_clarification(run_id: str, call_id: str, reply: ClarificationAnswer):
+        if app.state.store is None:
+            raise HTTPException(503, "Clarifications require DATABASE_URL")
+        if not valid_clarification_text(reply.answer, MAX_ANSWER_LENGTH):
+            raise HTTPException(422, "Enter a valid answer.")
+        if not await app.state.store.answer_clarification(run_id, call_id, reply.answer.strip()):
+            raise HTTPException(409, "This question is no longer waiting for an answer.")
+        event("clarification.answered", run_id=run_id, tool_call_id=call_id)
+        return {"status": "answered"}
 
     @app.post("/runs/{run_id}/cancel")
     async def cancel_run(run_id: str):

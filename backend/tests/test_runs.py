@@ -385,6 +385,86 @@ class RunTests(BackendServerCase):
         turns = await self.get("/conversations/" + chat)
         self.assertEqual([turn["requested_mode"] for turn in turns], ["plan", "default"])
 
+    async def test_clarification_is_restorable_and_first_answer_resumes_same_run(self):
+        ws, _, adapter = await self.connect_design()
+
+        async def pending(run):
+            async with asyncio.timeout(6):
+                while True:
+                    turn = await self.get("/runs/" + run)
+                    self.assertEqual(turn["status"], "running", turn)
+                    for call in turn["tool_calls"]:
+                        if call["name"] == "ask_user" and call["status"] == "pending":
+                            return call
+                    await asyncio.sleep(0.02)
+
+        async with httpx2.AsyncClient(base_url="http://" + self.address) as client:
+            code, first = await self.submit(adapter, "plan clarification fixture", mode="plan")
+            self.assertEqual(code, 202)
+            run = first["run_id"]
+            call = await pending(run)
+            self.assertEqual(call["arguments"], {"question": "Which housing?", "options": ["Front housing", "Rear housing"]})
+            turns = await self.get("/conversations/" + first["conversation_id"])
+            self.assertEqual(turns[-1]["tool_calls"], [call])
+            self.assertEqual((await self.get("/adapters"))[0]["active_run_id"], run)
+            self.assertEqual((await self.submit(adapter))[0], 409)
+            with self.assertRaises(TimeoutError):
+                await asyncio.wait_for(ws.recv(), 0.05)
+
+            path = f"/runs/{run}/calls/{call['tool_call_id']}/answer"
+            self.assertEqual((await client.post(path, json={"answer": "   "})).status_code, 422)
+            invalid = await client.post(path, content=b'{"answer":"\\ud800"}',
+                                        headers={"Content-Type": "application/json"})
+            self.assertEqual((invalid.status_code, invalid.json()), (422, {"detail": "Enter a valid answer."}))
+            self.assertEqual((await client.post(path.replace(run, "another-run"), json={"answer": "Other"})).status_code, 409)
+            choices = ["Front housing", "  A custom housing  "]
+            responses = await asyncio.gather(*(client.post(path, json={"answer": text}) for text in choices))
+            self.assertEqual(sorted(response.status_code for response in responses), [200, 409])
+            winner = next(text.strip() for text, response in zip(choices, responses) if response.status_code == 200)
+            final = await self.state(run, "completed")
+            self.assertEqual(final["requested_mode"], "plan")
+            self.assertEqual(final["answer"], "Selected: " + winner)
+            self.assertEqual(final["tool_calls"][0]["result"], {"answer": winner})
+
+            code, second = await self.submit(adapter, "open clarification fixture")
+            self.assertEqual(code, 202)
+            run = second["run_id"]
+            call = await pending(run)
+            self.assertEqual(call["arguments"]["options"], [])
+            self.assertEqual(await self.cancel(run), "canceled")
+            late = await client.post(f"/runs/{run}/calls/{call['tool_call_id']}/answer", json={"answer": "Late"})
+            self.assertEqual(late.status_code, 409)
+            self.assertIsNone((await self.get("/adapters"))[0].get("active_run_id"))
+
+    async def test_clarification_resumes_a_run_left_waiting_for_fusion(self):
+        ws, _, adapter = await self.connect_design()
+        store = self.app.state.store
+        finish_model = store.model_finished
+
+        async def leave_waiting(run, step, outcome):
+            await finish_model(run, step, outcome)
+            if any(call["name"] == "ask_user" for call in outcome.get("calls", [])):
+                # Simulate a previous CAD result arriving just before Fusion disconnected.
+                await ws.close()
+                await store.run_state(run, "waiting_for_fusion")
+
+        with patch.object(store, "model_finished", leave_waiting):
+            code, receipt = await self.submit(adapter, "open clarification fixture")
+            self.assertEqual(code, 202)
+            run = receipt["run_id"]
+            async with asyncio.timeout(6):
+                while not (turn := await self.get("/runs/" + run))["tool_calls"]:
+                    await asyncio.sleep(0.02)
+            call = turn["tool_calls"][0]
+            self.assertEqual((turn["status"], call["status"]), ("running", "pending"))
+            self.assertEqual(await self.get("/adapters"), [])
+            async with httpx2.AsyncClient(base_url="http://" + self.address) as client:
+                response = await client.post(f"/runs/{run}/calls/{call['tool_call_id']}/answer",
+                                             json={"answer": "Replacement housing"})
+                self.assertEqual(response.status_code, 200)
+            final = await self.state(run, "completed")
+            self.assertEqual(final["answer"], "Selected: Replacement housing")
+
     async def test_langfuse_exports_persisted_run_history_without_blocking_the_run(self):
         requests = []
         delivery = asyncio.Event()
