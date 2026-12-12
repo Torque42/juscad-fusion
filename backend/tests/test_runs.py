@@ -465,6 +465,188 @@ class RunTests(BackendServerCase):
             final = await self.state(run, "completed")
             self.assertEqual(final["answer"], "Selected: Replacement housing")
 
+    async def test_followup_queue_runs_in_order_preserving_edits_mode_and_images(self):
+        ws, _, adapter = await self.connect_design()
+        _, first = await self.submit(adapter)
+        prior = json.loads(await asyncio.wait_for(ws.recv(), 4))
+        chat = first["conversation_id"]
+        base = {"adapter_session_id": adapter, "conversation_id": chat, "queue_after_run_id": first["run_id"]}
+        sidebar = "/conversations/sidebar?current_id=" + chat
+        path = f"/conversations/{chat}/queue/"
+        raw_image = BytesIO()
+        Image.new("RGB", (2, 2)).save(raw_image, format="PNG")
+        image = {"name": "housing.png", "media_type": "image/png", "data": base64.b64encode(raw_image.getvalue()).decode()}
+
+        async with httpx2.AsyncClient(base_url="http://" + self.address) as client:
+            ids = []
+            for prompt in ("Discard this", "Second draft", "Third prompt"):
+                attachments = [image] if prompt == "Second draft" else []
+                response = await client.post("/runs", json={**base, "prompt": prompt, "mode": "plan", "images": attachments})
+                self.assertEqual(response.status_code, 202, response.text)
+                ids.append(response.json()["followup_id"])
+            queue = (await self.get(sidebar))["current_queue"]
+            self.assertEqual([item["followup_id"] for item in queue], ids)
+            self.assertEqual(queue[1]["image_count"], 1)
+            self.assertEqual((await self.get(path + ids[1]))["prompt"], "Second draft")
+            self.assertEqual((await client.delete(path + ids[0])).status_code, 200)
+            self.assertEqual((await client.patch(path + ids[1], json={"prompt": "Second revised"})).status_code, 200)
+            self.assertEqual((await self.submit(adapter, "Skip the queue", chat))[0], 409)
+
+            await self.send(ws, "tool_result", run_id=prior["run_id"], tool_call_id=prior["tool_call_id"], result={"name": "Housing"})
+            for prompt in ("Second revised", "Third prompt"):
+                command = json.loads(await asyncio.wait_for(ws.recv(), 5))
+                run = command["run_id"]
+                record = await self.get("/runs/" + run)
+                self.assertEqual(record["prompt"], prompt)
+                self.assertEqual(record["requested_mode"], "plan")
+                self.assertEqual([image["name"] for image in record.get("images", [])], ["housing.png"] if prompt == "Second revised" else [])
+                if prompt == "Second revised":
+                    self.assertEqual(await self.cancel(first["run_id"]), "completed")
+                    self.assertIsNone((await self.get(sidebar))["current_queue"][-1]["pause_reason"])
+                await self.send(ws, "tool_result", run_id=run, tool_call_id=command["tool_call_id"], result={"name": "Housing"})
+                await self.state(run, "completed")
+            self.assertEqual((await self.get(sidebar)).get("current_queue", []), [])
+            self.assertEqual([turn["prompt"] for turn in await self.get("/conversations/" + chat)],
+                             ["What design is active?", "Second revised", "Third prompt"])
+
+    async def test_followups_pause_on_stop_failure_and_design_switch_even_after_switching_back(self):
+        for reason in ("run_stopped", "run_failed", "design_changed"):
+            with self.subTest(reason=reason):
+                ws, _, adapter = await self.connect_design()
+                _, first = await self.submit(adapter)
+                run, chat = first["run_id"], first["conversation_id"]
+                command = json.loads(await asyncio.wait_for(ws.recv(), 5))
+                sidebar = "/conversations/sidebar?current_id=" + chat
+
+                async with httpx2.AsyncClient(base_url="http://" + self.address) as client:
+                    for prompt in ("First follow-up", "Second follow-up"):
+                        response = await client.post("/runs", json={"adapter_session_id": adapter, "conversation_id": chat,
+                            "queue_after_run_id": run, "prompt": prompt})
+                        self.assertEqual(response.status_code, 202, response.text)
+                    if reason == "run_stopped":
+                        self.assertEqual(await self.cancel(run), "canceling")
+                    elif reason == "design_changed":
+                        for document in ("b", "a"):
+                            await self.snapshot(ws, document)
+                            await self.wait_for(lambda: self.app.state.adapter_sessions[adapter].snapshot.active_document_id == document)
+                    if reason == "run_failed":
+                        await self.app.state.store.run_state(run, "failed", error="fixture")
+                    await self.send(ws, "tool_result", run_id=run, tool_call_id=command["tool_call_id"], result={"name": "Housing"})
+
+                    async with asyncio.timeout(5):
+                        while True:
+                            queue = (await self.get(sidebar))["current_queue"]
+                            if queue[0]["pause_reason"] == reason:
+                                break
+                            await asyncio.sleep(0.02)
+                    self.assertEqual([entry["pause_reason"] for entry in queue], [reason, reason])
+                    self.assertEqual(len(await self.get("/conversations/" + chat)), 1)
+                    head = queue[0]["followup_id"]
+                    resume = f"/conversations/{chat}/queue/{head}/resume"
+                    if reason == "design_changed":
+                        await self.snapshot(ws, "b")
+                        await self.wait_for(lambda: self.app.state.adapter_sessions[adapter].snapshot.active_document_id == "b")
+                        self.assertEqual((await client.post(resume)).status_code, 409)
+                        await self.snapshot(ws, "a")
+                        await self.wait_for(lambda: self.app.state.adapter_sessions[adapter].snapshot.active_document_id == "a")
+                    responses = await asyncio.gather(client.post(resume), client.post(resume))
+                    self.assertEqual(sorted(response.status_code for response in responses), [202, 409])
+                    for prompt in ("First follow-up", "Second follow-up"):
+                        followup = json.loads(await asyncio.wait_for(ws.recv(), 5))
+                        record = await self.get("/runs/" + followup["run_id"])
+                        self.assertEqual(record["prompt"], prompt)
+                        await self.send(ws, "tool_result", run_id=followup["run_id"], tool_call_id=followup["tool_call_id"], result={"name": "Housing"})
+                        await self.state(followup["run_id"], "completed")
+
+    async def test_followup_keeps_queue_if_design_changes_during_admission(self):
+        ws, _, adapter = await self.connect_design()
+        _, first = await self.submit(adapter, "open clarification fixture")
+        run = first["run_id"]
+        question = None
+        async with asyncio.timeout(5):
+            while not question:
+                turn = await self.get("/runs/" + run)
+                question = next(iter(turn["tool_calls"]), None)
+                await asyncio.sleep(0.02)
+
+        store = self.app.state.store
+        original_attempt = store.start_provider_attempt
+        ready = asyncio.Event()
+        release = asyncio.Event()
+
+        async def journal_attempt(claimed_run, step, destination, body, **options):
+            result = await original_attempt(claimed_run, step, destination, body, **options)
+            if claimed_run != run and step == 0:
+                ready.set()
+                await release.wait()
+            return result
+
+        async with httpx2.AsyncClient(base_url="http://" + self.address) as client:
+            with patch.object(store, "start_provider_attempt", journal_attempt):
+                request_id = "a" * 32
+                queued = await client.post("/runs", headers={"X-Request-ID": request_id}, json={
+                    "adapter_session_id": adapter, "conversation_id": run, "queue_after_run_id": run, "prompt": "Later",
+                })
+                self.assertEqual(queued.status_code, 202)
+                receipt = await self.get(f"/conversations/{run}/queue-receipts/{request_id}")
+                self.assertTrue(receipt["received"])
+                answer = await client.post(f"/runs/{run}/calls/{question['tool_call_id']}/answer", json={"answer": "Front"})
+                self.assertEqual(answer.status_code, 200)
+                await asyncio.wait_for(ready.wait(), 5)
+                try:
+                    await self.snapshot(ws, "b")
+                    await self.wait_for(lambda: self.app.state.adapter_sessions[adapter].snapshot.active_document_id == "b")
+                finally:
+                    release.set()
+                async with asyncio.timeout(5):
+                    while True:
+                        queue = (await self.get("/conversations/sidebar?current_id=" + run))["current_queue"]
+                        if queue[0]["pause_reason"] == "design_changed":
+                            break
+                        await asyncio.sleep(0.02)
+                self.assertEqual(queue[0]["followup_id"], queued.json()["followup_id"])
+                self.assertFalse(queue[0]["starting"])
+                self.assertEqual(len(await self.get("/conversations/" + run)), 1)
+
+    async def test_followup_preparation_failure_leaves_the_message_in_the_paused_queue(self):
+        ws, _, adapter = await self.connect_design()
+        _, first = await self.submit(adapter)
+        run = first["run_id"]
+        prior = json.loads(await asyncio.wait_for(ws.recv(), 5))
+        store = self.app.state.store
+        async with httpx2.AsyncClient(base_url="http://" + self.address) as client:
+            response = await client.post("/runs", json={"adapter_session_id": adapter, "conversation_id": run,
+                "queue_after_run_id": run, "prompt": "Queued message"})
+            self.assertEqual(response.status_code, 202)
+        with patch.object(store, "history", side_effect=RuntimeError("Fixture failed before first model request")):
+            await self.send(ws, "tool_result", run_id=run, tool_call_id=prior["tool_call_id"], result={"name": "Housing"})
+            async with asyncio.timeout(5):
+                while True:
+                    queue = (await self.get("/conversations/sidebar?current_id=" + run))["current_queue"]
+                    if queue[0]["pause_reason"] == "run_failed":
+                        break
+                    await asyncio.sleep(0.02)
+        self.assertFalse(queue[0]["starting"])
+        self.assertEqual(queue[0]["followup_id"], response.json()["followup_id"])
+        self.assertEqual((await self.get("/conversations/" + run))[-1]["status"], "failed")
+
+    async def test_late_enqueue_cannot_bypass_stop_after_completion(self):
+        ws, _, adapter = await self.connect_design()
+        _, first = await self.submit(adapter)
+        run = first["run_id"]
+        command = json.loads(await asyncio.wait_for(ws.recv(), 5))
+        await self.send(ws, "tool_result", run_id=run, tool_call_id=command["tool_call_id"], result={"name": "Housing"})
+        await self.state(run, "completed")
+        self.assertEqual(await self.cancel(run), "completed")
+
+        async with httpx2.AsyncClient(base_url="http://" + self.address) as client:
+            response = await client.post("/runs", json={"adapter_session_id": adapter, "conversation_id": run,
+                "queue_after_run_id": run, "prompt": "Delayed follow-up"})
+            self.assertEqual(response.status_code, 202)
+        queue = (await self.get("/conversations/sidebar?current_id=" + run))["current_queue"]
+        self.assertEqual(queue[0]["pause_reason"], "run_stopped")
+        self.assertEqual(len(await self.get("/conversations/" + run)), 1)
+
     async def test_langfuse_exports_persisted_run_history_without_blocking_the_run(self):
         requests = []
         delivery = asyncio.Event()

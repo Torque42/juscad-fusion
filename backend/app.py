@@ -49,6 +49,7 @@ class Submission(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
     adapter_session_id: str = Field(min_length=1, max_length=128)
     conversation_id: str | None = Field(default=None, min_length=1, max_length=128)
+    queue_after_run_id: str | None = Field(default=None, min_length=1, max_length=128)
     prompt: str = Field(min_length=1, max_length=32000)
     model: str | None = Field(default=None, min_length=1, max_length=128)
     reasoning_effort: str | None = Field(default=None, min_length=1, max_length=16)
@@ -59,6 +60,11 @@ class Submission(BaseModel):
 class ClarificationAnswer(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
     answer: str = Field(min_length=1, max_length=MAX_ANSWER_LENGTH)
+
+
+class FollowupEdit(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    prompt: str = Field(min_length=1, max_length=32000)
 
 
 @dataclass
@@ -72,6 +78,8 @@ class Session:
     adapter_build: str | None = None
     fusion_version: str | None = None
     pending: PendingCall | None = None
+    design_revision: int = 0
+    last_document_id: str | None = None
 
     def connection_changed(self):
         if self.pending is not None:
@@ -108,9 +116,14 @@ def field(message, name):
 
 def create_app():
     tasks: dict[str, asyncio.Task] = {}
+    chat_runs: dict[str, str] = {}
+    queue_tasks: set[asyncio.Task] = set()
+    closing = False
 
     @asynccontextmanager
     async def lifespan(app):
+        nonlocal closing
+        closing = False
         async with AsyncExitStack() as resources:
             resources.enter_context(backend_log())
             event("backend.starting", build=BACKEND_BUILD)
@@ -129,10 +142,12 @@ def create_app():
             try:
                 yield
             finally:
+                closing = True
                 event("backend.stopping", active_runs=len(tasks))
-                for task in tasks.values():
+                remaining = [*queue_tasks, *tasks.values()]
+                for task in remaining:
                     task.cancel()
-                await asyncio.gather(*tasks.values(), return_exceptions=True)
+                await asyncio.gather(*remaining, return_exceptions=True)
 
     app = FastAPI(title="JusCAD Fusion", lifespan=lifespan)
     app.add_middleware(RunBodyLimit)
@@ -140,6 +155,122 @@ def create_app():
     # Handlers share one event loop. Ownership checks and mutations contain no awaits.
     sessions: dict[str, Session] = {}
     app.state.adapter_sessions = sessions
+
+    def design_context(adapter, document=None, *, resume=False):
+        session = sessions.get(adapter)
+        if session and session.socket is not None and session.snapshot is not None:
+            return adapter, session.snapshot.active_document_id, session.design_revision
+        if resume and session is None and document is not None:
+            # A Fusion adapter can register a new session after a backend restart while retaining
+            # the same live document IDs. Require a unique, exact active-document match.
+            matches = [s for s in sessions.values() if s.socket is not None and s.snapshot is not None
+                       and s.snapshot.active_document_id == document]
+            if len(matches) == 1:
+                return matches[0].id, document, matches[0].design_revision
+        return None
+
+    def launch_run(session, run, conversation, prompt, starting, diagnostics, images, allow_activation, *, claim=None):
+        model, effort, mode = (diagnostics[key] for key in ("model", "reasoning_effort", "mode"))
+        event("run.accepted", request_id=diagnostics.get("pilot_request_id"), run_id=run,
+              conversation_id=conversation, adapter_session_id=session.id, model=model,
+              reasoning_effort=effort, mode=mode, image_count=len(images))
+        checked = False
+
+        async def check():
+            nonlocal checked
+            if checked:
+                return True
+            if reason := changed_claim(claim):
+                await app.state.store.finalize_followup(conversation, claim, reject=reason)
+                event("followup.blocked", conversation_id=conversation, reason=reason)
+                return False
+            checked = True
+            return True
+
+        async def drive():
+            store = app.state.store
+            try:
+                if claim is not None and not await store.finalize_followup(conversation, claim):
+                    return
+                await run_agent(store, app.state.provider, model, session, run, prompt, starting,
+                                reasoning_effort=effort, images=images, allow_activation=allow_activation, mode=mode,
+                                start_check=check if claim is not None else None)
+            except Exception:
+                if claim is None:
+                    raise
+                log.exception("Could not launch follow-up %s", claim["followup_id"])
+                await store.run_state(run, "failed", error="followup_start_failed")
+            finally:
+                if claim is not None and not closing:
+                    await store.finalize_followup(conversation, claim, reject="run_failed", preserve_run=True)
+
+        task = asyncio.create_task(drive())
+        tasks[run] = task
+        chat_runs[conversation] = run
+
+        def finished(_):
+            tasks.pop(run, None)
+            if chat_runs.get(conversation) == run:
+                chat_runs.pop(conversation)
+            app.state.store.set_answer_preview(run, "")
+            if app.state.langfuse is not None:
+                app.state.langfuse.enqueue(run, tuple(item.credential for item in sessions.values()))
+            schedule_followup(conversation, released_adapter=session.id)
+
+        task.add_done_callback(finished)
+        return {"run_id": run, "conversation_id": conversation, "requested_model": model,
+                "requested_reasoning_effort": effort, "requested_mode": mode,
+                **({"images": images} if images else {})}
+
+    def changed_claim(entry):
+        if closing:
+            return "backend_restarted"
+        context = design_context(entry["context"][0])
+        if context != entry["context"]:
+            return "design_changed" if context is not None else "adapter_disconnected"
+        return None
+
+    async def advance_followup(conversation, *, resume=None):
+        if conversation in chat_runs:
+            return None, "run_active"
+        entry, reason = await app.state.store.start_followup(conversation, design_context, resume=resume)
+        if not entry:
+            if reason not in {"missing", "run_active", "adapter_busy"}:
+                event("followup.blocked", conversation_id=conversation, reason=reason)
+            return None, reason
+        adapter = entry["context"][0]
+        if reason := changed_claim(entry):
+            await app.state.store.finalize_followup(conversation, entry, reject=reason)
+            event("followup.blocked", conversation_id=conversation, reason=reason)
+            schedule_followup(conversation, released_adapter=adapter)
+            return None, reason
+        event("followup.started", conversation_id=conversation, followup_id=entry["followup_id"], run_id=entry["run_id"])
+        document = (entry["document_id"], entry["document_name"]) if entry["document_id"] is not None else None
+        receipt = launch_run(sessions[adapter], entry["run_id"], conversation,
+                             entry["prompt"], document, entry["diagnostics"],
+                             entry["image_metadata"], entry["allow_activation"], claim=entry)
+        return receipt, None
+
+    def schedule_followup(conversation, *, released_adapter=None):
+        if closing:
+            return
+
+        async def wake():
+            await advance_followup(conversation)
+            if released_adapter:
+                for waiting in await app.state.store.waiting_followup_chats(released_adapter):
+                    if waiting != conversation:
+                        schedule_followup(waiting)
+
+        task = asyncio.create_task(wake())
+        queue_tasks.add(task)
+
+        def advanced(done):
+            queue_tasks.discard(done)
+            if not done.cancelled() and done.exception():
+                log.error("Could not advance follow-ups for %s", conversation, exc_info=done.exception())
+
+        task.add_done_callback(advanced)
 
     @app.exception_handler(HTTPException)
     async def rejected(http: Request, exc: HTTPException):
@@ -151,10 +282,16 @@ def create_app():
     async def invalid(http: Request, exc: RequestValidationError):
         event("http.invalid_request", request_id=http.state.request_id,
               categories=sorted({issue["type"] for issue in exc.errors()}))
-        if getattr(http.scope.get("route"), "name", None) == "answer_clarification":
+        route_name = getattr(http.scope.get("route"), "name", None)
+        if route_name == "answer_clarification":
             return JSONResponse(status_code=422, content={"detail": "Enter a valid answer."})
-        if http.url.path.endswith("/runs") and (not isinstance(exc.body, dict) or "images" in exc.body):
-            return JSONResponse(status_code=422, content={"detail": f"Check the message and attach up to {MAX_IMAGES} PNG or JPEG images."})
+        if route_name == "update_followup":
+            return JSONResponse(status_code=422, content={"detail": "Check the follow-up message."})
+        if route_name == "submit":
+            detail = (f"Check the message and attach up to {MAX_IMAGES} PNG or JPEG images."
+                      if not isinstance(exc.body, dict) or "images" in exc.body
+                      else "Check the message and its run settings.")
+            return JSONResponse(status_code=422, content={"detail": detail})
         return await request_validation_exception_handler(http, exc)
 
     @app.get("/adapters", response_model_exclude_none=True)
@@ -184,6 +321,10 @@ def create_app():
     async def submit(request: Submission, http: Request):
         if not request.prompt.strip():
             raise HTTPException(422, "Prompt is blank")
+        if re.search(r"[\x00\ud800-\udfff]", request.prompt):
+            raise HTTPException(422, "Enter a valid message.")
+        if request.queue_after_run_id and not request.conversation_id:
+            raise HTTPException(422, "Open the chat before queuing a follow-up.")
         model = request.model if request.model is not None else app.state.model
         if model not in app.state.selectable_models:
             raise HTTPException(422, "Choose an available model.")
@@ -199,49 +340,108 @@ def create_app():
             raise HTTPException(404, "Unknown adapter session")
         if session.socket is None or session.snapshot is None:
             raise HTTPException(409, "Adapter disconnected")
+        snapshot = session.snapshot
+        design_revision = session.design_revision
         try:
             images = await asyncio.to_thread(validate_images, request.images) if request.images else []
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
-        snapshot = session.snapshot
-        if session.socket is None or snapshot is None:
-            raise HTTPException(409, "Adapter disconnected")
+        if not request.queue_after_run_id:
+            snapshot = session.snapshot
+            if session.socket is None or snapshot is None:
+                raise HTTPException(409, "Adapter disconnected")
         document = snapshot.active_document
         starting = (document.id, document.name) if document is not None else None
+        diagnostics = {"pilot_request_id": http.state.request_id, "backend_build": BACKEND_BUILD,
+                       "adapter_build": session.adapter_build, "fusion_version": session.fusion_version, "model": model,
+                       "reasoning_effort": effort, "mode": request.mode}
+        allow_activation = http.headers.get("X-JusCAD-Activation") == "1"
+        if request.queue_after_run_id:
+            try:
+                entry = await app.state.store.enqueue_followup(
+                    request.conversation_id, request.queue_after_run_id, session.id, snapshot.active_document_id,
+                    document.name if document else None, design_revision, request.prompt,
+                    diagnostics, allow_activation, images)
+            except ConversationNotFound as exc:
+                raise HTTPException(409, "Reload this chat before queuing another message.") from exc
+            except ConversationArchived as exc:
+                raise HTTPException(409, "Restore this chat before queuing a message.") from exc
+            except ConversationBusy as exc:
+                raise HTTPException(409, "Remove a queued message before adding another.") from exc
+            event("followup.queued", conversation_id=request.conversation_id, followup_id=entry)
+            schedule_followup(request.conversation_id)
+            return {"followup_id": entry}
         try:
             run = await app.state.store.reserve(session.id, snapshot.active_document_id,
                                                 request.prompt, request.conversation_id or None, images=images,
-                                                diagnostics={"pilot_request_id": http.state.request_id,
-                                                             "backend_build": BACKEND_BUILD, "adapter_build": session.adapter_build,
-                                                             "fusion_version": session.fusion_version, "model": model,
-                                                             "reasoning_effort": effort, "mode": request.mode})
+                                                diagnostics=diagnostics)
         except ConversationNotFound as exc:
             raise HTTPException(404, "Unknown conversation") from exc
         except ConversationArchived as exc:
             raise HTTPException(409, "Restore this chat before sending a message.") from exc
+        except ConversationBusy as exc:
+            raise HTTPException(409, "Resume or remove the queued messages before starting a new run.") from exc
         if run is None:
             raise HTTPException(409, "Conversation or adapter busy" if request.conversation_id else "Adapter busy")
-        event("run.accepted", request_id=http.state.request_id, run_id=run,
-              conversation_id=request.conversation_id or run, adapter_session_id=session.id,
-              model=model, reasoning_effort=effort, mode=request.mode, image_count=len(images))
         image_metadata = [{key: value for key, value in image.items() if key != "data"} for image in images]
-        task = asyncio.create_task(run_agent(app.state.store, app.state.provider, model,
-                                             session, run, request.prompt, starting, reasoning_effort=effort, images=image_metadata,
-                                             allow_activation=http.headers.get("X-JusCAD-Activation") == "1", mode=request.mode))
-        tasks[run] = task
+        return launch_run(session, run, request.conversation_id or run, request.prompt, starting,
+                          diagnostics, image_metadata, allow_activation)
 
-        def finished(_):
-            tasks.pop(run, None)
-            app.state.store.set_answer_preview(run, "")
-            if app.state.langfuse is not None:
-                app.state.langfuse.enqueue(run, tuple(item.credential for item in sessions.values()))
+    @app.get("/conversations/{conversation_id}/queue/{followup_id}")
+    async def get_followup(conversation_id: str, followup_id: str):
+        if app.state.store is None:
+            raise HTTPException(503, "Queued messages require DATABASE_URL.")
+        prompt = await app.state.store.followup_prompt(conversation_id, followup_id)
+        if prompt is None:
+            raise HTTPException(404, "This message is no longer queued.")
+        return {"prompt": prompt}
 
-        task.add_done_callback(finished)
-        receipt = {"run_id": run, "conversation_id": request.conversation_id or run,
-                   "requested_model": model, "requested_reasoning_effort": effort, "requested_mode": request.mode}
-        if image_metadata:
-            receipt["images"] = image_metadata
-        return receipt
+    @app.get("/conversations/{conversation_id}/queue-receipts/{request_id}")
+    async def followup_receipt(conversation_id: str, request_id: Annotated[str, Path(pattern=r"^[a-f0-9]{32}$")]):
+        if app.state.store is None:
+            raise HTTPException(503, "Queued messages require DATABASE_URL.")
+        return {"received": await app.state.store.followup_received(conversation_id, request_id)}
+
+    async def change_followup(conversation, entry, prompt):
+        if app.state.store is None:
+            raise HTTPException(503, "Queued messages require DATABASE_URL.")
+        try:
+            changed = await app.state.store.edit_followup(conversation, entry, prompt)
+        except ConversationArchived as exc:
+            raise HTTPException(409, "Restore this chat before changing its queue.") from exc
+        except ConversationNotFound as exc:
+            raise HTTPException(404, "Unknown conversation.") from exc
+        if not changed:
+            raise HTTPException(409, "This message is no longer queued.")
+        event("followup.removed" if prompt is None else "followup.edited", conversation_id=conversation, followup_id=entry)
+        if prompt is None:
+            schedule_followup(conversation)
+        return {"followup_id": entry}
+
+    @app.patch("/conversations/{conversation_id}/queue/{followup_id}")
+    async def update_followup(conversation_id: str, followup_id: str, edit: FollowupEdit):
+        if not edit.prompt.strip() or re.search(r"[\x00\ud800-\udfff]", edit.prompt):
+            raise HTTPException(422, "Check the follow-up message.")
+        return await change_followup(conversation_id, followup_id, edit.prompt)
+
+    @app.delete("/conversations/{conversation_id}/queue/{followup_id}")
+    async def remove_followup(conversation_id: str, followup_id: str):
+        return await change_followup(conversation_id, followup_id, None)
+
+    @app.post("/conversations/{conversation_id}/queue/{followup_id}/resume", status_code=202)
+    async def resume_followups(conversation_id: str, followup_id: str):
+        if app.state.store is None or app.state.provider is None:
+            raise HTTPException(503, "Resuming requires DATABASE_URL and OPENAI_API_KEY.")
+        receipt, reason = await advance_followup(conversation_id, resume=followup_id)
+        if receipt:
+            return receipt
+        guidance = {"archived": "Restore this chat before resuming its queue.",
+                    "design_changed": "Activate the Fusion design shown on the queued message and try again.",
+                    "adapter_disconnected": "Reconnect the original Fusion instance or activate the original design. You can also copy the message from Edit.",
+                    "backend_restarted": "Wait for the backend to reconnect before resuming.",
+                    "adapter_busy": "Wait for the Fusion instance to finish its active run.",
+                    "run_active": "Wait for this chat’s active run to finish."}
+        raise HTTPException(409, guidance.get(reason, "This message is no longer first in the queue."))
 
     @app.get("/runs/{run_id}/images/{image_id}")
     async def run_image(run_id: str, image_id: str):
@@ -452,6 +652,9 @@ def create_app():
                     if message["type"] != "documents":
                         raise ProtocolError("Expected documents")
                     session.snapshot = DocumentInventory.model_validate(message, by_name=True, by_alias=False)
+                    if session.last_document_id != session.snapshot.active_document_id:
+                        session.last_document_id = session.snapshot.active_document_id
+                        session.design_revision += 1
                     if first_snapshot:
                         session.connection_changed()
                     log.info("Adapter %s active document %s (%d open)", session.id,

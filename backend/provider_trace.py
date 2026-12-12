@@ -16,8 +16,8 @@ _step = ContextVar("provider_step", default=None)
 
 
 @contextmanager
-def tracing_step(store, run, step, *, image_refs=()):
-    token = _step.set((store, run, step, image_refs))
+def tracing_step(store, run, step, *, image_refs=(), start_check=None):
+    token = _step.set((store, run, step, image_refs, start_check))
     try:
         yield
     finally:
@@ -227,7 +227,8 @@ class TracedModelClient(DefaultAsyncHttpxClient):
         context = _step.get()
         if context is None:
             return await super().send(request, **kwargs)
-        store, run, step, image_refs = context
+        store, run, step, image_refs, start_check = context
+        require_journal = start_check is not None
         # A provider can echo a rejected credential in an error body. Never persist it.
         credential = request.headers.get("authorization", "").removeprefix("Bearer ").encode()
 
@@ -239,12 +240,19 @@ class TracedModelClient(DefaultAsyncHttpxClient):
             destination = {"scheme": request.url.scheme, "host": request.url.host, "port": request.url.port,
                            "method": request.method}
             sanitized = image_request_evidence(request.content, image_refs)
-            attempt = await store.start_provider_attempt(run, step, destination, redact_credential(sanitized))
+            attempt = await store.start_provider_attempt(run, step, destination, redact_credential(sanitized),
+                                                         require_live=require_journal)
         except Exception as exc:
             event("trace.write_failed", boundary="provider.request", run_id=run, step=step, error_type=type(exc).__name__)
+            if require_journal:
+                raise
 
         if attempt is None:
+            if require_journal:
+                raise RuntimeError("Queued run stopped before its first provider request")
             return await super().send(request, **kwargs)
+        if start_check is not None and not await start_check():
+            raise asyncio.CancelledError
 
         async def write(response, data, failure, *, streamed):
             try:

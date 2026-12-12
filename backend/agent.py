@@ -1274,7 +1274,7 @@ async def execute(store, session, run, name, args, target_name=None, assistant_t
 
 
 async def run_agent(store, client, model, session, run, prompt, starting_document=None, *,
-                    reasoning_effort=None, allow_activation=False, images=(), mode: RunMode = "default"):
+                    reasoning_effort=None, allow_activation=False, images=(), mode: RunMode = "default", start_check=None):
     reasoning = {"reasoning": {"effort": reasoning_effort}} if reasoning_effort is not None else {}
     instructions, tools = (PLAN_INSTRUCTIONS, PLAN_TOOLS) if mode == "plan" else (INSTRUCTIONS, TOOLS)
     try:
@@ -1303,10 +1303,12 @@ async def run_agent(store, client, model, session, run, prompt, starting_documen
         for step in range(13):
             answer_required = failures >= 3 or step == 12
             model_inputs, image_refs = await prepare_image_inputs(inputs, store.image_payloads, image_cache)
-            await store.model_started(run, step, model_evidence(model_inputs))
+            if not await store.model_started(run, step, model_evidence(model_inputs)):
+                await store.finish_cancellation(run)
+                return
             event("model.request", run_id=run, step=step, model=model)
             try:
-                with tracing_step(store, run, step, image_refs=image_refs):
+                with tracing_step(store, run, step, image_refs=image_refs, start_check=start_check if step == 0 else None):
                     response, request_id = await stream_response(
                         client, lambda text: store.set_answer_preview(run, text),
                         model=model, instructions=instructions, input=model_inputs, tools=tools,

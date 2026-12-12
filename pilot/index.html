@@ -64,6 +64,20 @@
         <button id="restore-current-chat" type="button">Restore chat</button>
       </div>
       <div id="composer">
+        <section id="followups" aria-label="Queued follow-ups" hidden>
+          <div class="queue-heading">
+            <span id="queue-status" role="status"></span>
+            <button id="resume-queue" type="button" hidden>Resume queue</button>
+          </div>
+          <ol id="queued-messages"></ol>
+          <form id="edit-followup" hidden>
+            <div id="followup-edit-status" role="status" hidden></div>
+            <textarea maxlength="32000" rows="2" aria-label="Edit queued message" required></textarea>
+            <button type="submit">Save</button>
+            <button id="copy-followup-edit" type="button" hidden>Copy edit</button>
+            <button id="cancel-followup-edit" type="button">Cancel</button>
+          </form>
+        </section>
         <ul id="draft-images" aria-label="Attached images" hidden></ul>
         <div id="image-status" role="status"></div>
         <input id="image-picker" type="file" accept="image/png,image/jpeg,.png,.jpg,.jpeg" multiple hidden>

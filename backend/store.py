@@ -88,6 +88,25 @@ CREATE UNIQUE INDEX IF NOT EXISTS active_run_per_conversation ON runs(conversati
     WHERE status IN ('running','waiting_for_fusion');
 CREATE UNIQUE INDEX IF NOT EXISTS active_run_per_adapter ON runs(adapter_session_id)
     WHERE status IN ('running','waiting_for_fusion');
+CREATE TABLE IF NOT EXISTS followups (
+    followup_id text PRIMARY KEY,
+    position bigint GENERATED ALWAYS AS IDENTITY,
+    conversation_id text NOT NULL REFERENCES runs ON DELETE CASCADE,
+    adapter_session_id text NOT NULL,
+    document_id text,
+    document_name text,
+    design_revision integer NOT NULL,
+    prompt text NOT NULL,
+    diagnostics jsonb NOT NULL,
+    allow_activation boolean NOT NULL,
+    image_metadata jsonb NOT NULL,
+    image_data bytea[] NOT NULL,
+    pause_reason text
+);
+CREATE INDEX IF NOT EXISTS followups_by_conversation ON followups(conversation_id, position);
+CREATE INDEX IF NOT EXISTS followups_by_adapter ON followups(adapter_session_id);
+ALTER TABLE followups ADD COLUMN IF NOT EXISTS claimed_run_id text REFERENCES runs ON DELETE SET NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS followups_by_claim ON followups(claimed_run_id) WHERE claimed_run_id IS NOT NULL;
 CREATE TABLE IF NOT EXISTS tool_calls (
     tool_call_id text PRIMARY KEY,
     run_id text NOT NULL REFERENCES runs,
@@ -182,7 +201,15 @@ class RunStore:
             watcher.changed.set()
 
     async def model_started(self, run, step, evidence):
-        await self.pool.execute("INSERT INTO model_steps(run_id, step, evidence) VALUES ($1, $2, $3)", run, step, evidence)
+        return await self.pool.fetchval("""
+            WITH live AS (
+                SELECT run_id FROM runs WHERE run_id=$1 AND NOT cancel_requested
+                    AND status IN ('running','waiting_for_fusion') FOR UPDATE
+            ), started AS (
+                INSERT INTO model_steps(run_id, step, evidence) SELECT run_id,$2,$3 FROM live RETURNING run_id
+            )
+            SELECT EXISTS (SELECT FROM started)
+        """, run, step, evidence)
 
     async def model_finished(self, run, step, outcome):
         await self.pool.execute("""
@@ -190,16 +217,24 @@ class RunStore:
             WHERE run_id=$1 AND step=$2
         """, run, step, outcome)
 
-    async def start_provider_attempt(self, run, step, destination, body):
+    async def start_provider_attempt(self, run, step, destination, body, *, require_live=False):
         return await self.pool.fetchval("""
             INSERT INTO provider_attempts(run_id, step, destination, request_body)
-            VALUES ($1,$2,$3,$4) RETURNING attempt_id
-        """, run, step, destination, body)
+            SELECT $1,$2,$3,$4 WHERE NOT $5 OR EXISTS (
+                SELECT FROM runs WHERE run_id=$1 AND NOT cancel_requested
+                    AND status IN ('running','waiting_for_fusion') FOR UPDATE
+            )
+            RETURNING attempt_id
+        """, run, step, destination, body, require_live)
 
     async def finish_provider_attempt(self, attempt, status, request_id, body, error):
         await self.pool.execute("""
-            UPDATE provider_attempts SET finished_at=clock_timestamp(), http_status=$2,
-                provider_request_id=$3, response_body=$4, transport_error=$5 WHERE attempt_id=$1
+            WITH finished AS (
+                UPDATE provider_attempts SET finished_at=clock_timestamp(), http_status=$2,
+                    provider_request_id=$3, response_body=$4, transport_error=$5 WHERE attempt_id=$1
+                RETURNING run_id
+            )
+            DELETE FROM followups f USING finished p WHERE f.claimed_run_id=p.run_id
         """, attempt, status, request_id, body, error)
 
     async def trace_snapshot(self, run):
@@ -261,6 +296,12 @@ class RunStore:
                                                       'failed','interrupted','canceled'))
                         """)
                     phase = "recover_runs"
+                    # A journaled request may have reached the provider. Treat it as an interrupted
+                    # run rather than replaying it. The other claims are safe to restore.
+                    await owner.execute("""
+                        DELETE FROM followups f WHERE EXISTS (SELECT FROM provider_attempts p WHERE p.run_id=f.claimed_run_id)
+                    """)
+                    await owner.execute("DELETE FROM runs WHERE run_id IN (SELECT claimed_run_id FROM followups)")
                     calls = await owner.execute("""
                         UPDATE tool_calls SET status='unknown', updated_at=now()
                         WHERE status IN ('dispatched','received')
@@ -291,6 +332,7 @@ class RunStore:
                             LIMIT 1), 'backend_restarted'), updated_at=now()
                         WHERE status IN ('running','waiting_for_fusion')
                     """)
+                    await owner.execute("UPDATE followups SET pause_reason='backend_restarted' WHERE pause_reason IS NULL")
             except Exception as exc:
                 event("database.failed", phase=phase, error_type=type(exc).__name__, sqlstate=getattr(exc, "sqlstate", None))
                 raise
@@ -298,21 +340,184 @@ class RunStore:
             yield cls(pool)
 
     async def reserve(self, adapter_id, document_id, prompt, conversation_id=None, *, diagnostics=None, images=()):
-        run = uuid4().hex
         async with self.pool.acquire() as conn, conn.transaction():
             if conversation_id is not None and await self._lock_conversation(conn, conversation_id):
                 raise ConversationArchived
-            accepted = await conn.fetchval("""
-                INSERT INTO runs(run_id, adapter_session_id, starting_document_id, prompt, conversation_id, status, diagnostics)
-                VALUES ($1,$2,$3,$4,$5,'running',$6) ON CONFLICT DO NOTHING RETURNING run_id
-            """, run, adapter_id, document_id, prompt, conversation_id or run, diagnostics)
-            if accepted and images:
-                await conn.executemany("""
-                    INSERT INTO run_images(image_id, run_id, position, name, media_type, width, height, byte_count, sha256, data)
-                    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
-                """, [(image["image_id"], run, *(image[key] for key in (
-                    "position", "name", "media_type", "width", "height", "byte_count", "sha256", "data"))) for image in images])
-            return accepted
+            if conversation_id and await conn.fetchval(
+                "SELECT EXISTS (SELECT FROM followups WHERE conversation_id=$1)", conversation_id
+            ):
+                raise ConversationBusy
+            return await self._insert_run(conn, adapter_id, document_id, prompt, conversation_id, diagnostics, images)
+
+    @staticmethod
+    async def _insert_run(conn, adapter_id, document_id, prompt, conversation_id, diagnostics, images):
+        run = uuid4().hex
+        accepted = await conn.fetchval("""
+            INSERT INTO runs(run_id, adapter_session_id, starting_document_id, prompt, conversation_id, status, diagnostics)
+            VALUES ($1,$2,$3,$4,$5,'running',$6) ON CONFLICT DO NOTHING RETURNING run_id
+        """, run, adapter_id, document_id, prompt, conversation_id or run, diagnostics)
+        if accepted and images:
+            await conn.executemany("""
+                INSERT INTO run_images(image_id, run_id, position, name, media_type, width, height, byte_count, sha256, data)
+                VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+            """, [(image["image_id"], run, *(image[key] for key in (
+                "position", "name", "media_type", "width", "height", "byte_count", "sha256", "data"))) for image in images])
+        return accepted
+
+    async def enqueue_followup(self, conversation, preceding, adapter, document, name, revision, prompt,
+                               diagnostics, allow_activation, images):
+        async with self.pool.acquire() as conn, conn.transaction():
+            if await self._lock_conversation(conn, conversation):
+                raise ConversationArchived
+            previous = await conn.fetchrow("""
+                SELECT status, cancel_requested FROM runs WHERE run_id=$1 AND conversation_id=$2 AND adapter_session_id=$3
+            """, preceding, conversation, adapter)
+            if not previous:
+                raise ConversationNotFound
+            count, pause = await conn.fetchrow("""
+                SELECT count(*), (array_agg(pause_reason ORDER BY position))[1]
+                FROM followups WHERE conversation_id=$1
+            """, conversation)
+            if count >= 64:
+                raise ConversationBusy
+            if not pause and (previous["cancel_requested"] or previous["status"] in ("failed", "interrupted", "canceled")):
+                pause = "run_stopped" if previous["cancel_requested"] or previous["status"] == "canceled" else "run_failed"
+            entry = uuid4().hex
+            metadata = [{k: v for k, v in image.items() if k != "data"} for image in images]
+            await conn.execute("""
+                INSERT INTO followups(followup_id, conversation_id, adapter_session_id, document_id, document_name,
+                                      design_revision, prompt, diagnostics, allow_activation, image_metadata, image_data,
+                                      pause_reason)
+                VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+            """, entry, conversation, adapter, document, name, revision, prompt, diagnostics, allow_activation,
+                metadata, [image["data"] for image in images], pause)
+            return entry
+
+    @staticmethod
+    async def _followups(db, conversation):
+        rows = await db.fetch("""
+            SELECT followup_id, left(prompt, 180) AS preview, document_name, pause_reason,
+                   jsonb_array_length(image_metadata) AS image_count, claimed_run_id IS NOT NULL AS starting
+            FROM followups f WHERE conversation_id=$1
+                AND NOT EXISTS (SELECT FROM provider_attempts p WHERE p.run_id=f.claimed_run_id)
+            ORDER BY position
+        """, conversation)
+        return [dict(row) for row in rows]
+
+    async def followup_prompt(self, conversation, entry):
+        return await self.pool.fetchval("""
+            SELECT f.prompt FROM followups f JOIN runs r ON r.run_id=f.conversation_id
+            WHERE f.conversation_id=$1 AND f.followup_id=$2 AND f.claimed_run_id IS NULL AND r.archived_at IS NULL
+        """, conversation, entry)
+
+    async def followup_received(self, conversation, request_id):
+        return await self.pool.fetchval("""
+            SELECT EXISTS (SELECT FROM followups WHERE conversation_id=$1 AND diagnostics->>'pilot_request_id'=$2)
+                OR EXISTS (SELECT FROM runs WHERE conversation_id=$1 AND diagnostics->>'pilot_request_id'=$2)
+        """, conversation, request_id)
+
+    async def edit_followup(self, conversation, entry, prompt):
+        async with self.pool.acquire() as conn, conn.transaction():
+            if await self._lock_conversation(conn, conversation):
+                raise ConversationArchived
+            if prompt is None:
+                result = await conn.execute(
+                    "DELETE FROM followups WHERE conversation_id=$1 AND followup_id=$2 AND claimed_run_id IS NULL",
+                    conversation, entry)
+            else:
+                result = await conn.execute(
+                    "UPDATE followups SET prompt=$3 WHERE conversation_id=$1 AND followup_id=$2 AND claimed_run_id IS NULL",
+                    conversation, entry, prompt)
+            return result.endswith(" 1")
+
+    async def start_followup(self, conversation, design_context, *, resume=None):
+        async with self.pool.acquire() as conn, conn.transaction():
+            try:
+                if await self._lock_conversation(conn, conversation):
+                    return None, "archived"
+            except ConversationNotFound:
+                return None, "missing"
+            latest = await conn.fetchrow("""
+                SELECT status, cancel_requested FROM runs WHERE conversation_id=$1
+                ORDER BY created_at DESC, run_id DESC LIMIT 1 FOR UPDATE
+            """, conversation)
+            if latest["status"] in ("running", "waiting_for_fusion"):
+                return None, "run_active"
+            entry = await conn.fetchrow("""
+                SELECT followup_id, adapter_session_id, document_id, document_name, design_revision, pause_reason, claimed_run_id
+                FROM followups WHERE conversation_id=$1 ORDER BY position LIMIT 1
+            """, conversation)
+            if not entry or (resume and entry["followup_id"] != resume):
+                return None, "missing"
+            if entry["claimed_run_id"]:
+                return None, "run_active"
+            if entry["pause_reason"] and not resume:
+                return None, entry["pause_reason"]
+
+            reason = None
+            context = design_context(entry["adapter_session_id"], entry["document_id"], resume=bool(resume))
+            if not resume and (latest["cancel_requested"] or latest["status"] != "completed"):
+                reason = "run_stopped" if latest["status"] == "canceled" or latest["cancel_requested"] else "run_failed"
+            elif context is None:
+                reason = "adapter_disconnected"
+            elif context[1] != entry["document_id"] or (not resume and context[2] != entry["design_revision"]):
+                reason = "design_changed"
+            if reason is None:
+                payload = await conn.fetchrow("""
+                    SELECT prompt, diagnostics, allow_activation, image_metadata, image_data
+                    FROM followups WHERE followup_id=$1
+                """, entry["followup_id"])
+                images = [dict(meta, data=data) for meta, data in zip(payload["image_metadata"], payload["image_data"], strict=True)]
+                run = await self._insert_run(conn, context[0], entry["document_id"], payload["prompt"],
+                                             conversation, payload["diagnostics"], images)
+                if run:
+                    await conn.execute("UPDATE followups SET claimed_run_id=$2 WHERE followup_id=$1", entry["followup_id"], run)
+                    return {**dict(entry), **{k: v for k, v in dict(payload).items() if k != "image_data"},
+                            "run_id": run, "context": context, "resume": bool(resume)}, None
+                return None, "adapter_busy"
+            # An unsuccessful resume leaves the whole queue paused. During auto-advance a
+            # separately paused tail must also keep its reason until the engineer resumes it.
+            await conn.execute("""
+                UPDATE followups SET pause_reason=$2 WHERE conversation_id=$1 AND pause_reason IS NULL
+            """, conversation, reason)
+            return None, reason
+
+    async def finalize_followup(self, conversation, entry, *, reject=None, preserve_run=False):
+        async with self.pool.acquire() as conn, conn.transaction():
+            await self._lock_conversation(conn, conversation)
+            run = entry["run_id"]
+            claimed = await conn.fetchval("""
+                SELECT EXISTS (SELECT FROM followups WHERE followup_id=$1 AND claimed_run_id=$2)
+            """, entry["followup_id"], run)
+            if not claimed:
+                return False
+            if reject:
+                if preserve_run and await conn.fetchval("SELECT EXISTS (SELECT FROM provider_attempts WHERE run_id=$1)", run):
+                    await conn.execute("DELETE FROM followups WHERE claimed_run_id=$1", run)
+                    return False
+                await conn.execute("""
+                    UPDATE followups SET pause_reason=$2, claimed_run_id=NULL WHERE conversation_id=$1
+                """, conversation, reject)
+                if not preserve_run:
+                    await conn.execute("DELETE FROM runs WHERE run_id=$1", run)
+                return False
+            if entry["resume"]:
+                adapter, document, revision = entry["context"]
+                await conn.execute("""
+                    UPDATE followups SET pause_reason=NULL,
+                        adapter_session_id=CASE WHEN adapter_session_id=$2 AND document_id IS NOT DISTINCT FROM $3
+                                                THEN $4 ELSE adapter_session_id END,
+                        design_revision=CASE WHEN adapter_session_id=$2 AND document_id IS NOT DISTINCT FROM $3
+                                             THEN $5 ELSE design_revision END
+                    WHERE conversation_id=$1 AND followup_id<>$6
+                """, conversation, entry["adapter_session_id"], document, adapter, revision, entry["followup_id"])
+            return True
+
+    async def waiting_followup_chats(self, adapter):
+        return [row["conversation_id"] for row in await self.pool.fetch("""
+            SELECT DISTINCT conversation_id FROM followups
+            WHERE adapter_session_id=$1 AND pause_reason IS NULL AND claimed_run_id IS NULL
+        """, adapter)]
 
     @staticmethod
     async def _image_metadata(db, runs):
@@ -362,11 +567,35 @@ class RunStore:
             await conn.execute("""
                 UPDATE runs SET archived_at=CASE WHEN $2 THEN clock_timestamp() END WHERE run_id=$1
             """, conversation, archived)
+            if archived:
+                await conn.execute("UPDATE followups SET pause_reason='archived' WHERE conversation_id=$1", conversation)
             return True
 
     async def cancel(self, run):
         async with self.pool.acquire() as conn, conn.transaction():
-            status = await conn.fetchval("SELECT status FROM runs WHERE run_id=$1 FOR UPDATE", run)
+            conversation = await conn.fetchval("SELECT conversation_id FROM runs WHERE run_id=$1", run)
+            if conversation is None:
+                return None
+            await self._lock_conversation(conn, conversation)
+            record = await conn.fetchrow("SELECT status, conversation_id FROM runs WHERE run_id=$1 FOR UPDATE", run)
+            if not record:
+                return None
+            status = record["status"]
+            latest = await conn.fetchval("""
+                SELECT run_id FROM runs WHERE conversation_id=$1 ORDER BY created_at DESC, run_id DESC LIMIT 1
+            """, conversation)
+            if latest == run:
+                await conn.execute("""
+                    DELETE FROM followups f WHERE f.claimed_run_id=$1
+                        AND EXISTS (SELECT FROM provider_attempts p WHERE p.run_id=f.claimed_run_id)
+                """, run)
+                await conn.execute("""
+                    UPDATE followups SET pause_reason='run_stopped',
+                        claimed_run_id=CASE WHEN claimed_run_id=$2 THEN NULL ELSE claimed_run_id END
+                    WHERE conversation_id=$1
+                """, conversation, run)
+                if status == "completed":
+                    await conn.execute("UPDATE runs SET cancel_requested=true WHERE run_id=$1", run)
             if status not in {"running", "waiting_for_fusion"}:
                 return status
             dispatched = await conn.fetchval("""
@@ -622,9 +851,11 @@ class RunStore:
                     AS last_run_id
                 FROM runs WHERE run_id=$1 AND conversation_id=$1
             """, current_id)
+            queue = await self._followups(conn, current_id) if current and not current["archived"] else []
             return {"chats": [dict(row) for row in chats],
                     "current_archived": current["archived"] if current else None,
-                    "current_last_run_id": current["last_run_id"] if current else None}
+                    "current_last_run_id": current["last_run_id"] if current else None,
+                    **({"current_queue": queue} if queue else {})}
 
     @staticmethod
     async def _conversation_list(db, search=None, *, archived=False):

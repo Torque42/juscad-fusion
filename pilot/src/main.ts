@@ -3,6 +3,7 @@ import {active, canReuseTurn, renderAnswer, renderTurn, type RunMode, type Turn}
 import {createModelMenu, createRunModeMenu, type ModelChoice} from "./composer-menus";
 import {createImageComposer, encodeImages, type ChatImage} from "./chat-images";
 import {chatMarkdown, chatMarkdownFilename} from "./chat-export";
+import {createFollowups, type Followup} from "./followups";
 
 type Adapter = {adapter_session_id: string; label: string; active_run_id?: string; active_document_name?: string};
 type Recent = {conversation_id: string; title: string; custom_title?: string | null; last_run_id: string; updated_at?: string};
@@ -10,6 +11,7 @@ type Sidebar = {
   chats: Recent[];
   current_archived: boolean | null;
   current_last_run_id: string | null;
+  current_queue?: Followup[];
   archive_revision: string;
 };
 type ModelCatalogue = {default_model: string; models: ModelChoice[]};
@@ -67,6 +69,8 @@ const pendingSubmissions = new Set<string>();
 let previewFrame = 0;
 let discoveryError = "";
 let streamOffline = false, lastList = "", lastOptions = "", loadingHistory = false;
+let queued: Followup[] = [];
+let queueRead = 0, latestQueueRead = 0;
 
 function diagnostic(event: string, fields: Record<string, unknown>) {
   console.info("JusCAD", {time: new Date().toISOString(), event, ...fields});
@@ -86,7 +90,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const polling = method === "GET" && (path === "/adapters" || path === "/conversations/sidebar" ||
     path.startsWith("/conversations/sidebar?"));
   const headers = new Headers(init?.headers);
-  const request_id = Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, "0")).join("");
+  const request_id = headers.get("X-Request-ID") ?? requestId();
   headers.set("X-Request-ID", request_id);
   const started = performance.now();
   if (!polling) diagnostic("api.start", {method, path, request_id});
@@ -110,6 +114,30 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     throw failure;
   }
 }
+
+function requestId() {
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, "0")).join("");
+}
+
+function queuePath(id: string) {
+  return "/conversations/" + encodeURIComponent(chat!) + "/queue/" + encodeURIComponent(id);
+}
+const followups = createFollowups(
+  id => request(queuePath(id)),
+  async (id, method, text) => {
+    const version = routeVersion;
+    const path = queuePath(id);
+    await request(path + (method === "POST" ? "/resume" : ""), {
+      method,
+      ...(text !== undefined ? {headers: {"Content-Type": "application/json"}, body: JSON.stringify({prompt: text})} : {}),
+    });
+    if (version !== routeVersion) return;
+    error.textContent = "";
+    latestQueueRead = queueRead;
+    await refresh();
+  },
+  failure => { error.textContent = failure instanceof Error ? failure.message : "Couldn’t update the queue."; },
+);
 
 async function answerClarification(form: HTMLFormElement, text: string) {
   const run = form.closest("article")?.dataset.run;
@@ -206,6 +234,8 @@ function modelControls() {
 function controls() {
   const adapter = adapters.find(a => a.adapter_session_id === select.value);
   const current = active(latest);
+  const queueMode = !!chat && !!latest && (current || queued.length > 0);
+  const queueAdapter = queueMode && adapters.some(a => a.adapter_session_id === latest?.adapter_session_id);
   const busy = adapter?.active_run_id;
   const elsewhere = !!busy && busy !== latest?.run_id;
   el("busy").hidden = currentArchived || !elsewhere;
@@ -213,12 +243,15 @@ function controls() {
   archiveChat.disabled = !online || archiveChange;
   restoreCurrent.disabled = !online || archiveChange;
   if (elsewhere) el<HTMLAnchorElement>("active").href = "/?run=" + encodeURIComponent(busy);
-  select.disabled = !!currentArchived || current || sending || !loaded;
+  select.disabled = !!currentArchived || queueMode || sending || !loaded;
   prompt.readOnly = sending;
   stop.hidden = !current;
   stop.disabled = stopping || latest?.status === "canceling";
-  send.hidden = current;
-  send.disabled = !!currentArchived || sending || current || !loaded || !online || !adapter || elsewhere || !prompt.value.trim();
+  send.title = queueMode ? "Queue follow-up" : "Send message";
+  send.setAttribute("aria-label", send.title);
+  send.disabled = !!currentArchived || sending || stopping || !loaded || !online || !prompt.value.trim() ||
+    (queueMode ? !queueAdapter || latest?.status === "canceling" : !adapter || elsewhere);
+  followups.update(queued, online && !currentArchived, current);
   el("archived-chat").hidden = !currentArchived;
   const revealingComposer = !currentArchived && composer.hidden;
   composer.hidden = el("composer-context").hidden = !!currentArchived;
@@ -915,6 +948,7 @@ async function refresh() {
   const route = chat;
   const version = routeVersion, archiveAtStart = archiveVersion;
   const titleAtStart = titleVersion;
+  const queueAtStart = ++queueRead;
   try {
     const [instances, sidebar] = await Promise.all([
       request<Adapter[]>("/adapters"),
@@ -928,6 +962,10 @@ async function refresh() {
     const current = list.find(c => c.conversation_id === chat);
     const sameRoute = version === routeVersion && route === chat;
     const archiveFresh = archiveAtStart === archiveVersion;
+    if (sameRoute && archiveFresh && queueAtStart > latestQueueRead) {
+      queued = sidebar.current_queue ?? [];
+      latestQueueRead = queueAtStart;
+    }
     if (sameRoute && archiveFresh && archived !== null && currentArchived !== archived) {
       const wasFocused = composer.contains(document.activeElement) || document.activeElement === restoreCurrent;
       currentArchived = archived;
@@ -969,7 +1007,8 @@ form.onsubmit = async event => {
   event.preventDefault();
   if (send.disabled || sending) return;
   const version = routeVersion;
-  const text = prompt.value, adapter = select.value, key = draftKey();
+  const queueAfter = chat && latest && (active(latest) || queued.length) ? latest : undefined;
+  const text = prompt.value, adapter = queueAfter?.adapter_session_id ?? select.value, key = draftKey();
   const conversation = chat, images = imageComposer.current();
   const mode = composerMode();
   const selection = composerModel();
@@ -983,24 +1022,52 @@ form.onsubmit = async event => {
   error.textContent = "";
   let acceptedHere = false;
   let reloadTranscript = false;
-  try {
-    const uploads = images.length ? await encodeImages(images) : undefined;
-    const reply = await request<{
-      run_id: string; conversation_id: string; requested_model: string; requested_reasoning_effort?: string | null;
-      requested_mode?: RunMode; images?: ChatImage[];
-    }>("/runs", {
-      method: "POST", headers: {"Content-Type": "application/json", "X-JusCAD-Activation": "1"},
-      body: JSON.stringify({adapter_session_id: adapter, prompt: text, conversation_id: conversation,
-        model, reasoning_effort, mode: mode === "plan" ? mode : undefined, images: uploads}),
-    });
-    diagnostic("run.accepted", {run_id: reply.run_id, conversation_id: reply.conversation_id, adapter_session_id: adapter});
+  let reloadQueue = false;
+  const queuedRequest = queueAfter ? requestId() : undefined;
+  async function receivedFollowup() {
+    if (!queuedRequest || !conversation) return false;
+    try {
+      const reply = await request<{received: boolean}>(
+        "/conversations/" + encodeURIComponent(conversation) + "/queue-receipts/" + queuedRequest,
+        {signal: AbortSignal.timeout(4000)});
+      return reply.received;
+    } catch {
+      return false;
+    }
+  }
+  function clearAcceptedDraft() {
     if (sessionStorage.getItem(key) === text) sessionStorage.removeItem(key);
     imageComposer.accept(key, images);
-    if (draftKey() !== key) return;
+    if (draftKey() !== key) return false;
     acceptedHere = true;
     nextMode = undefined;
     nextModel = undefined;
     nextEffort = undefined;
+    prompt.value = "";
+    recalledPrompt = undefined;
+    fit();
+    return true;
+  }
+  try {
+    const uploads = images.length ? await encodeImages(images) : undefined;
+    const reply = await request<{followup_id: string} | {
+      run_id: string; conversation_id: string; requested_model: string; requested_reasoning_effort?: string | null;
+      requested_mode?: RunMode; images?: ChatImage[];
+    }>("/runs", {
+      method: "POST", headers: {"Content-Type": "application/json", "X-JusCAD-Activation": "1",
+        ...(queuedRequest ? {"X-Request-ID": queuedRequest} : {})},
+      body: JSON.stringify({adapter_session_id: adapter, prompt: text, conversation_id: conversation,
+        model, reasoning_effort, mode: mode === "plan" ? mode : undefined, images: uploads,
+        queue_after_run_id: queueAfter?.run_id}),
+    });
+    if (!clearAcceptedDraft()) return;
+    if ("followup_id" in reply) {
+      diagnostic("followup.queued", {conversation_id: conversation, followup_id: reply.followup_id});
+      latestQueueRead = queueRead;
+      reloadQueue = true;
+      return;
+    }
+    diagnostic("run.accepted", {run_id: reply.run_id, conversation_id: reply.conversation_id, adapter_session_id: adapter});
     if (selection.model?.id !== reply.requested_model) modelRefreshAt = 0;
     if (!chat) {
       chat = reply.conversation_id;
@@ -1008,9 +1075,6 @@ form.onsubmit = async event => {
       replaceChatUrl(chat);
       title(chatTitle(text));
     }
-    prompt.value = "";
-    recalledPrompt = undefined;
-    fit();
     // This chat may have been reopened while the original draft was sending.
     // Load its full transcript instead of appending to the previously painted chat.
     if (version !== routeVersion) {
@@ -1026,15 +1090,25 @@ form.onsubmit = async event => {
     renderChatList();
     watch();
   } catch (failure) {
+    if (queuedRequest && await receivedFollowup()) {
+      if (clearAcceptedDraft()) {
+        latestQueueRead = queueRead;
+        reloadQueue = true;
+      }
+      return;
+    }
     if (draftKey() !== key) return;
     if (model && !(failure instanceof TypeError)) modelRefreshAt = 0;
-    error.textContent = failure instanceof TypeError ? "Couldn’t confirm delivery. Check recent chats before sending again. Your draft is saved." : (failure as Error).message;
+    error.textContent = failure instanceof TypeError ?
+      (queueAfter ? "Couldn’t confirm queuing. Check the queue and chat before sending again. Your draft is saved." :
+        "Couldn’t confirm delivery. Check recent chats before sending again. Your draft is saved.") : (failure as Error).message;
   } finally {
     pendingSubmissions.delete(key);
     if (acceptedHere || draftKey() === key) {
       sending = pendingSubmissions.has(draftKey());
       controls();
       if (chat && (reloadTranscript || !loaded)) void loadChat(chat);
+      if (reloadQueue) void refresh();
       if (settingsPage.hidden) prompt.focus();
     }
   }
@@ -1148,6 +1222,8 @@ function openChat(id: string | null) {
   window.clearTimeout(actionNoticeTimer);
   actionStatus.textContent = "";
   latest = undefined;
+  queued = [];
+  followups.reset();
   watch();
   sending = pendingSubmissions.has(draftKey());
   stopping = false;
