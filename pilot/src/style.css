@@ -119,11 +119,20 @@ article{padding:9px 0 25px}
 code,pre{font: .9em/1.5 AdwaitaMono,monospace}
 .response pre,details pre{background:var(--canvas);padding:12px;border-radius:4px}
 .response blockquote{margin:10px 0;border-left:3px solid var(--accent);padding-left:12px}
-.response-actions{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:10px;font-size:13px;color:var(--muted)}
-.response-actions button{background:transparent;border:1px solid var(--border);border-radius:4px;padding:4px 8px}
-.response-actions button:not([aria-disabled=true]):hover{background:var(--grid);color:var(--ink)}
-.response-actions button[aria-disabled=true]{cursor:default}
-.response-model{overflow-wrap:anywhere}
+.response-actions{display:flex;align-items:center;gap:4px;flex-wrap:wrap;margin-top:6px;font-size:13px;color:var(--muted)}
+.reply-action{position:relative;flex:none}
+.response-actions button{display:grid;place-items:center;width:36px;height:36px;padding:0;border:0;border-radius:4px;background:transparent}
+.response-actions button svg{width:18px;height:18px}
+.response-actions button:enabled:not([aria-disabled=true]):is(:hover,:focus-visible){background:var(--grid);color:var(--ink)}
+.response-actions button:is(:disabled,[aria-disabled=true]){cursor:default;opacity:.55}
+.reply-action-tooltip{position:absolute;z-index:1;inset-inline-start:0;inset-block-start:calc(100% + 3px);padding:2px 7px;border:1px solid var(--border);border-radius:4px;background:var(--surface);color:var(--ink);font-size:12px;line-height:16px;white-space:nowrap;visibility:hidden}
+.reply-action-tooltip::before{content:"";position:absolute;inset-inline:0;inset-block-start:-4px;height:4px}
+.reply-action:hover button:enabled + .reply-action-tooltip,.reply-action button:enabled:focus-visible + .reply-action-tooltip{visibility:visible}
+.response-actions:has(button:focus-visible) button:not(:focus-visible) + .reply-action-tooltip{visibility:hidden}
+.response-copy-status:not(.copy-error){position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+.response-copy-status.copy-error{order:-1;flex-basis:100%}
+.response-model{overflow-wrap:anywhere;margin-inline-start:4px}
+@media(pointer:coarse){.response-actions button{width:44px;height:44px}}
 details,.phase,#connection,#error{font-size:13px;color:var(--muted)}
 details{margin:8px 0}
 details summary{cursor:pointer;width:fit-content}

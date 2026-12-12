@@ -178,40 +178,64 @@ function clarificationCard(turn: Turn, call: ToolCall) {
   return form;
 }
 
+function responseAction(label: string, icon: string) {
+  const control = node("span", "reply-action", "");
+  const tooltip = node("span", "reply-action-tooltip", label);
+  tooltip.setAttribute("aria-hidden", "true");
+  const button = document.createElement("button");
+  button.type = "button";
+  button.setAttribute("aria-label", label);
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("aria-hidden", "true");
+  const glyph = document.createElementNS(svg.namespaceURI, "use");
+  glyph.setAttribute("href", icon);
+  svg.append(glyph);
+  button.append(svg);
+  control.append(button, tooltip);
+  return {control, button, glyph, tooltip};
+}
+
 function responseActions(turn: Turn) {
   const actions = node("div", "response-actions", "");
-  const status = node("span", "", "");
-  status.setAttribute("role", "status");
   const answer = turn.answer;
   if (answer) {
-    const copy = document.createElement("button");
-    copy.type = "button";
-    copy.textContent = "Copy response";
+    const {control, button: copy, glyph, tooltip} = responseAction("Copy response", "#copy-reply");
+    const status = node("span", "response-copy-status", "");
+    status.setAttribute("role", "status");
+    let resetAfter: number | undefined;
+    const reset = () => {
+      glyph.setAttribute("href", "#copy-reply");
+      tooltip.textContent = "Copy response";
+      status.textContent = "";
+      status.classList.remove("copy-error");
+    };
     copy.addEventListener("click", async () => {
       if (copy.getAttribute("aria-disabled") === "true") return;
       copy.setAttribute("aria-disabled", "true");
-      status.textContent = "";
+      window.clearTimeout(resetAfter);
+      reset();
       try {
         await navigator.clipboard.writeText(answer);
+        glyph.setAttribute("href", "#reply-copied");
+        tooltip.textContent = "Copied";
         status.textContent = "Copied";
+        resetAfter = window.setTimeout(reset, 1600);
       } catch {
+        status.classList.add("copy-error");
         status.textContent = "Couldn’t copy response.";
       } finally {
         copy.removeAttribute("aria-disabled");
       }
     });
-    actions.append(copy);
+    actions.append(control, status);
   }
   if (turn.status === "completed") {
-    const branch = document.createElement("button");
-    branch.type = "button";
+    const {control, button: branch} = responseAction("Branch from here", "#branch-reply");
     branch.dataset.fork = "";
-    branch.textContent = "Branch from here";
-    branch.title = "Start a new chat through this turn. The branch uses Fusion’s current design.";
-    actions.append(branch);
+    branch.setAttribute("aria-description", "Start a new chat through this turn using Fusion’s current design.");
+    actions.append(control);
   }
   if (turn.response_model) actions.append(node("span", "response-model", turn.response_model));
-  actions.append(status);
   return actions;
 }
 
@@ -332,7 +356,6 @@ export function renderTurn(turn: Turn, previous?: HTMLElement): HTMLElement {
     renderAnswer(answer, turn.answer ?? preview ?? "", !!preview);
     article.append(answer);
   }
-  if (turn.answer || turn.status === "completed") article.append(responseActions(turn));
   if (!active(turn) && turn.status !== "completed") {
     const phase = phases[turn.status] ?? turn.status;
     const toolErrors: Record<string, string> = {
@@ -352,5 +375,6 @@ export function renderTurn(turn: Turn, previous?: HTMLElement): HTMLElement {
     status.setAttribute("role", "status");
     article.append(status);
   }
+  if (turn.answer || turn.status === "completed") article.append(responseActions(turn));
   return article;
 }
