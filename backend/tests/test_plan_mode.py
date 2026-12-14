@@ -9,7 +9,7 @@ class PlanModePolicyTests(unittest.IsolatedAsyncioTestCase):
         store = AsyncMock()
         cases = {
             "check_motion": {}, "select_entities": {}, "open_saved_design": {}, "unknown_tool": {},
-            "resolve_parameter_warning": {}, "set_parameter": {}, "save_design": {},
+            "resolve_parameter_warning": {}, "set_parameter": {}, "save_design": {}, "update_plan": {},
             "update_component_link": {"expected_update_id": "a" * 64},
             "set_body_material": {"expected_change_id": "b" * 64},
         }

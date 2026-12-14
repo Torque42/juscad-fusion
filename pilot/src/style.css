@@ -107,6 +107,14 @@ article{padding:9px 0 25px}
 .agent-label{display:flex;gap:8px;align-items:center;font-size:13px;font-weight:650}
 .agent-label svg{width:13px;height:17px}
 .plan-label{color:var(--muted);font-weight:500}
+.run-progress{margin:10px 0;padding:8px 12px;border:1px solid var(--border);border-radius:8px;font-size:13px}
+.run-progress-title{margin-bottom:4px;color:var(--muted);font-weight:550}
+.run-progress ol{display:grid;gap:4px;list-style:none;margin:0;padding:0}
+.run-progress-step{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:6px 12px;align-items:baseline}
+.run-progress-label{overflow-wrap:anywhere}
+.run-progress-status,.run-progress-step[data-status=pending]{color:var(--muted)}
+.run-progress-step[aria-current=step] .run-progress-label{font-weight:650}
+.run-progress-step[aria-current=step] .run-progress-status{color:var(--ink)}
 .response{overflow-wrap:anywhere;line-height:1.65}
 .response>:last-child{margin-bottom:0}
 .response p,.response ul,.response ol,.response pre,.response table{margin:10px 0}

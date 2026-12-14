@@ -68,6 +68,28 @@ def response_events(response, prompt, headers=None):
 @app.post("/v1/responses")
 async def respond(body: dict, request: Request):
     tools = {tool["name"]: tool["parameters"] for tool in body["tools"]}
+    inputs = body["input"]
+    content = next(item["content"] for item in reversed(inputs) if item.get("role") == "user")
+    prompt = content if isinstance(content, str) else content[0]["text"]
+    if prompt == "progress budget fixture":
+        received = sum(item.get("type") == "function_call_output" for item in inputs)
+        if received <= 3 or received == 16:
+            assert "update_plan" in tools and body["tool_choice"] == "auto"
+            if received == 16:
+                assert set(tools) == {"update_plan"}
+            if 0 < received <= 3:
+                assert "At most one" in json.loads(inputs[-1]["output"])["error"]
+            first = "completed" if received == 16 else "in_progress"
+            second = "in_progress" if received < 3 else ("completed" if received == 16 else "pending")
+            output = call("update_plan", plan=[{"step": "Read the design", "status": first},
+                                               {"step": "Verify the reads", "status": second}])
+        elif received < 16:
+            assert "get_active_document_name" in tools and body["tool_choice"] == "auto"
+            output = call("get_active_document_name")
+        else:
+            output = reply("All reads verified.")
+        return response_events({"id": "resp_" + uuid4().hex, "object": "response", "created_at": 1,
+                                "model": body["model"], "status": "completed", "output": output}, prompt)
     expected = {"list_timeline", "inspect_feature", "list_sketches", "list_sketch_entities", "open_saved_design", "list_component_links", "update_component_link", "select_entities", "replace_component", "switch_component_configuration", "insert_linked_component", "set_component_suppression", "set_component_visibility", "set_component_isolation", "search_materials", "set_body_material", "list_folder", "search_designs", "list_design_configurations", "set_joint_limits", "check_motion", "list_joints", "check_target_interference", "check_assembly", "read_chat_turn", "list_open_documents", "get_active_document_name", "get_design_summary", "get_selection", "inspect_entity", "measure_distance", "measure_angle", "get_bounding_boxes", "list_body_faces", "list_body_edges", "list_body_vertices", "list_body_holes", "get_physical_properties", "list_parameters", "get_fusion_expression_reference", "set_parameter", "save_design"}
     expected.add("ask_user")
     if "## Plan mode" in body["instructions"]:
@@ -77,6 +99,7 @@ async def respond(body: dict, request: Request):
         assert tools["set_body_material"]["properties"]["expected_change_id"] == {"type": "null"}
         assert tools["update_component_link"]["properties"]["expected_update_id"] == {"type": "null"}
     else:
+        expected.add("update_plan")
         visibility = tools["set_component_visibility"]
         assert set(visibility["required"]) == {"occurrence_ref", "visible"}
         assert visibility["properties"]["visible"] == {"type": "boolean"}
@@ -90,16 +113,17 @@ async def respond(body: dict, request: Request):
     assert set(assignment["required"]) == {"body_ref", "material_ref", "expected_change_id"}
     sketch = next(tool["parameters"] for tool in body["tools"] if tool["name"] == "list_sketch_entities")
     assert sketch["properties"]["include_relationships"] == {"type": "boolean"}
-    inputs = body["input"]
-    content = next(item["content"] for item in reversed(inputs) if item.get("role") == "user")
-    prompt = content if isinstance(content, str) else content[0]["text"]
     last = inputs[-1]
     if last.get("type") == "function_call_output":
         assert last["call_id"] == inputs[-2]["call_id"]
         output_parts = last["output"]
         result = json.loads(output_parts if isinstance(output_parts, str) else output_parts[0]["text"])
         if "execution" in result and "error" in result:
-            if prompt == "plan mode fixture":
+            if prompt in ("progress invalid update fixture", "progress surrogate update fixture"):
+                assert inputs[-2]["name"] == "update_plan"
+                assert result["execution"] == "rejected_before_execution" and "valid JSON" in result["error"]
+                output = reply("Invalid progress update rejected.")
+            elif prompt == "plan mode fixture":
                 assert inputs[-2]["name"] == "save_design"
                 assert result["execution"] == "rejected_before_execution" and "Plan mode" in result["error"]
                 output = call("get_active_document_name")
@@ -111,6 +135,22 @@ async def respond(body: dict, request: Request):
                 output = call("list_design_configurations", file_id=previous["file_id"], offset=0)
             else:
                 output = reply(result["execution"] + ": " + result["error"])
+        elif inputs[-2]["name"] == "update_plan":
+            assert result == {"status": "updated"}
+            previous = json.loads(inputs[-2]["arguments"])["plan"]
+            if prompt in ("progress invalid update fixture", "progress surrogate update fixture"):
+                output = call("update_plan")
+                output[0]["arguments"] = "{\x00}" if prompt == "progress invalid update fixture" else "{\ud800}"
+            elif previous[0]["status"] == "in_progress":
+                output = call("get_active_document_name")
+            else:
+                output = reply("Inspected the design.")
+        elif prompt == "progress fixture":
+            assert inputs[-2]["name"] == "get_active_document_name"
+            output = call("update_plan", plan=[
+                {"step": "Read the active design", "status": "completed"},
+                {"step": "Confirm the reported name", "status": "completed"},
+            ])
         elif inputs[-2]["name"] == "ask_user":
             assert ("## Plan mode" in body["instructions"]) == (prompt == "plan clarification fixture")
             output = reply("Selected: " + result["answer"])
@@ -566,6 +606,11 @@ async def respond(body: dict, request: Request):
         output = reply(f"trace-prefix {credential} trace-suffix", "commentary") + reply("Actual streamed answer.")
     elif prompt == "untagged stream fixture":
         output = reply("Untagged answer.", None)
+    elif prompt in ("progress fixture", "progress invalid update fixture", "progress surrogate update fixture"):
+        output = call("update_plan", plan=[
+            {"step": "Read the active design", "status": "in_progress"},
+            {"step": "Verify the result", "status": "pending"},
+        ])
     elif prompt == "plan mode fixture":
         output = call("save_design", target_document_id=json.loads(inputs[-2]["content"])["starting_document_id"])
     elif prompt in ("plan clarification fixture", "open clarification fixture"):

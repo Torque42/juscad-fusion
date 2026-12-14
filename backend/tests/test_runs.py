@@ -100,6 +100,77 @@ class RunTests(BackendServerCase):
                     self.fail(record)
                 await asyncio.sleep(0.02)
 
+    async def test_progress_reloads_and_stays_attached_to_its_run(self):
+        ws, _, adapter = await self.connect_design()
+        code, receipt = await self.submit(adapter, "progress fixture")
+        self.assertEqual(code, 202)
+        run = receipt["run_id"]
+        command = json.loads(await asyncio.wait_for(ws.recv(), 4))
+        self.assertEqual(command["tool"], "get_active_document_name")
+        initial = [{"step": "Read the active design", "status": "in_progress"},
+                   {"step": "Verify the result", "status": "pending"}]
+        async with httpx2.AsyncClient(base_url="http://" + self.address, timeout=5) as client:
+            queued = await client.post("/runs", json={"adapter_session_id": adapter, "conversation_id": run,
+                "queue_after_run_id": run, "prompt": "untagged stream fixture"})
+            self.assertEqual(queued.status_code, 202)
+            for _ in range(2):
+                async with client.stream("GET", f"/runs/{run}/events") as stream:
+                    snapshot = json.loads((await anext(stream.aiter_lines())).removeprefix("data: "))
+                    self.assertEqual(snapshot["progress_plan"], initial)
+                    self.assertEqual([call["name"] for call in snapshot["tool_calls"]], ["get_active_document_name"])
+            await self.send(ws, "tool_result", run_id=run, tool_call_id=command["tool_call_id"], result={"name": "Housing"})
+            completed = await self.state(run, "completed")
+            self.assertEqual(completed["progress_plan"], [
+                {"step": "Read the active design", "status": "completed"},
+                {"step": "Confirm the reported name", "status": "completed"},
+            ])
+            async with asyncio.timeout(5):
+                while len(turns := await self.get("/conversations/" + run)) < 2 or turns[-1]["status"] != "completed":
+                    await asyncio.sleep(0.02)
+            self.assertEqual(turns[0]["progress_plan"], completed["progress_plan"])
+            self.assertNotIn("progress_plan", turns[1])
+            fork = await client.post(f"/conversations/{run}/fork/{run}")
+            self.assertEqual(fork.status_code, 201)
+            historical, = await self.get("/conversations/" + fork.json()["conversation_id"])
+            self.assertEqual(historical["progress_plan"], completed["progress_plan"])
+            with self.assertRaises(TimeoutError):
+                await asyncio.wait_for(ws.recv(), 0.05)
+
+    async def test_invalid_update_preserves_the_latest_checklist_and_is_logged(self):
+        _, _, adapter = await self.connect_design()
+        store = self.app.state.store
+        finish_model = store.model_finished
+
+        async def leave_waiting(run, step, outcome):
+            await finish_model(run, step, outcome)
+            if step == 1:
+                await store.run_state(run, "waiting_for_fusion")
+
+        with patch.object(store, "model_finished", leave_waiting):
+            for kind, raw in (("invalid", r"{\u0000}"), ("surrogate", r"{\ud800}")):
+                with self.subTest(kind=kind):
+                    _, receipt = await self.submit(adapter, f"progress {kind} update fixture")
+                    run = receipt["run_id"]
+                    finished = await self.state(run, "completed")
+                    self.assertEqual([item["status"] for item in finished["progress_plan"]], ["in_progress", "pending"])
+                    self.assertEqual(finished["tool_calls"], [])
+                    _, _, _, calls, _ = await store.trace_snapshot(run)
+                    self.assertEqual([(call["name"], call["status"]) for call in calls],
+                                     [("update_plan", "completed"), ("update_plan", "failed")])
+                    self.assertEqual(calls[-1]["arguments"]["submitted_arguments"], raw)
+
+    async def test_checklist_attempts_preserve_work_budget_and_allow_final_update(self):
+        ws, _, adapter = await self.connect_design()
+        _, receipt = await self.submit(adapter, "progress budget fixture")
+        run = receipt["run_id"]
+        for _ in range(12):
+            command = json.loads(await asyncio.wait_for(ws.recv(), 5))
+            self.assertEqual(command["tool"], "get_active_document_name")
+            await self.send(ws, "tool_result", run_id=run, tool_call_id=command["tool_call_id"], result={"name": "Housing"})
+        finished = await self.state(run, "completed")
+        self.assertEqual([item["status"] for item in finished["progress_plan"]], ["completed", "completed"])
+        self.assertEqual(finished["answer"], "All reads verified.")
+
     async def test_answer_stream_filters_text_and_recovers_the_preview_on_reconnect(self):
         _, _, adapter = await self.connect_design()
         prompt = "stream final fixture"
@@ -600,8 +671,9 @@ class RunTests(BackendServerCase):
                     release.set()
                 async with asyncio.timeout(5):
                     while True:
-                        queue = (await self.get("/conversations/sidebar?current_id=" + run))["current_queue"]
-                        if queue[0]["pause_reason"] == "design_changed":
+                        # The sidebar can hide the claimed prompt while the first provider attempt is being reconciled.
+                        queue = (await self.get("/conversations/sidebar?current_id=" + run)).get("current_queue", [])
+                        if queue and queue[0]["pause_reason"] == "design_changed":
                             break
                         await asyncio.sleep(0.02)
                 self.assertEqual(queue[0]["followup_id"], queued.json()["followup_id"])

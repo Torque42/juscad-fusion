@@ -13,6 +13,7 @@ type ToolCall = {tool_call_id: string; name: string; status: string;
   result: unknown; error: string | null; document_name?: string | null; warning?: EditWarning | null; decision?: string | null;
   activation?: Activation | null; updated_at?: string};
 export type RunMode = "default" | "plan";
+type ProgressStep = {step: string; status: "pending" | "in_progress" | "completed"};
 export type Turn = {
   run_id: string; conversation_id: string; adapter_session_id: string; prompt: string;
   conversation_title?: string;
@@ -22,6 +23,7 @@ export type Turn = {
   status: string; answer: string | null; error: string | null; updated_at?: string;
   answer_preview?: string;
   images?: ChatImage[];
+  progress_plan?: ProgressStep[];
   tool_calls: ToolCall[];
 };
 export function active(turn?: Turn) {
@@ -29,7 +31,7 @@ export function active(turn?: Turn) {
 }
 function turnRevision(turn: Turn) {
   return JSON.stringify([turn.status, turn.updated_at, turn.response_model, turn.requested_mode,
-    turn.tool_calls.map(call => [call.tool_call_id, call.status, call.document_name, call.updated_at])]);
+    turn.progress_plan, turn.tool_calls.map(call => [call.tool_call_id, call.status, call.document_name, call.updated_at])]);
 }
 function waitingForAnswer(turn: Turn, call: ToolCall) {
   return turn.status === "running" && call.name === "ask_user" && call.status === "pending";
@@ -315,6 +317,23 @@ export function renderAnswer(answer: HTMLElement, source: string, preview = fals
   }
 }
 
+function progressChecklist(steps: ProgressStep[], live: boolean) {
+  const checklist = node("div", "run-progress", "");
+  const list = document.createElement("ol");
+  list.setAttribute("role", "list");
+  list.setAttribute("aria-label", "Run progress");
+  const statuses = {pending: "Pending", in_progress: live ? "In progress" : "Unfinished", completed: "Done"};
+  for (const {step, status} of steps) {
+    const row = node("li", "run-progress-step", "");
+    row.dataset.status = status;
+    if (live && status === "in_progress") row.setAttribute("aria-current", "step");
+    row.append(node("span", "run-progress-label", step), node("span", "run-progress-status", statuses[status]));
+    list.append(row);
+  }
+  checklist.append(node("div", "run-progress-title", "Progress"), list);
+  return checklist;
+}
+
 export function renderTurn(turn: Turn, previous?: HTMLElement): HTMLElement {
   const article = document.createElement("article");
   article.dataset.run = turn.run_id;
@@ -331,6 +350,7 @@ export function renderTurn(turn: Turn, previous?: HTMLElement): HTMLElement {
   const question = node("div", "question", turn.prompt);
   if (turn.images?.length) question.append(transcriptImages(turn.run_id, turn.images));
   article.append(question, label);
+  if (turn.progress_plan?.length) article.append(progressChecklist(turn.progress_plan, active(turn)));
   const pending = turn.tool_calls.find(c => c.warning && inFlightToolStatuses.includes(c.status));
   const switching = active(turn) && turn.tool_calls.find(c => c.activation && inFlightToolStatuses.includes(c.status));
   const preview = turn.status === "running" && !turn.tool_calls.some(call => waitingForAnswer(turn, call))

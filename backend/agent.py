@@ -48,11 +48,16 @@ from .tool_results import fits_result_budget, model_json, valid_preview_id
 log = logging.getLogger("uvicorn.error.juscad")
 CATALOGUE = ("search_designs", "list_folder")
 # Answered by the backend itself; never dispatched to the Fusion adapter.
-LOCAL_TOOLS = ("get_fusion_expression_reference", "read_chat_turn", "ask_user")
+LOCAL_TOOLS = ("get_fusion_expression_reference", "read_chat_turn", "ask_user", "update_plan")
 RunMode = Literal["default", "plan"]
 MAX_QUESTION_LENGTH = 600
 MAX_OPTION_LENGTH = 180
 MAX_ANSWER_LENGTH = 2000
+MAX_WORK_STEPS = 12
+MAX_PLAN_UPDATES = 6
+MAX_PLAN_ITEMS = 8
+MAX_PLAN_STEP_LENGTH = 160
+PLAN_STEP_STATUSES = ("pending", "in_progress", "completed")
 EDIT_NOT_STARTED = {
     "open_saved_design": "Opening the saved design did not start:",
     "insert_linked_component": "Component insertion did not start:",
@@ -67,6 +72,10 @@ EDIT_NOT_STARTED = {
     "check_motion": "Sweep did not start:",
 }
 TOOL_DESCRIPTIONS = {
+    "update_plan": "Replace this run's visible progress checklist. Use it for substantial multi-step work. "
+                   "Send the complete list with short engineer-facing steps and at most one in progress. "
+                   "Update at meaningful milestones. Mark a step completed only after doing the work it describes. "
+                   "Keep internal IDs out of the labels. Do not reuse a previous run's checklist.",
     "ask_user": "Pause and ask one focused question when the engineer must resolve a material ambiguity. "
                 "Include up to three distinct, self-contained choices, or [] for an open question. "
                 "The engineer can always type a different answer. Use the returned answer to continue the current task.",
@@ -337,6 +346,12 @@ LIMIT_ACTION = {"anyOf": [{"type": "number"}, {"type": "string", "enum": ["keep"
 CATALOGUE_SCOPE = {"target_document_id": {"type": ["string", "null"]},
                    "project": {"type": ["string", "null"]}, "offset": {"type": "integer", "minimum": 0}}
 PARAMETERS = {
+    "update_plan": {"plan": {"type": "array", "minItems": 2, "maxItems": MAX_PLAN_ITEMS, "items": {
+        "type": "object", "properties": {
+            "step": {"type": "string", "minLength": 1, "maxLength": MAX_PLAN_STEP_LENGTH},
+            "status": {"type": "string", "enum": list(PLAN_STEP_STATUSES)},
+        }, "required": ["step", "status"], "additionalProperties": False,
+    }}},
     "search_designs": {**CATALOGUE_SCOPE, "query": {"type": "string", "minLength": 1}},
     "list_folder": {**CATALOGUE_SCOPE, "folder_id": {"type": ["string", "null"]}},
     "open_saved_design": {"file_id": {"type": "string", "minLength": 1}},
@@ -407,6 +422,8 @@ TOOLS = [
                     "required": list(PARAMETERS.get(name, {})), "additionalProperties": False}}
     for name, description in TOOL_DESCRIPTIONS.items()
 ]
+WORK_TOOLS = [tool for tool in TOOLS if tool["name"] != "update_plan"]
+PROGRESS_TOOLS = [tool for tool in TOOLS if tool["name"] == "update_plan"]
 PLAN_READ_TOOLS = {
     "search_designs", "list_folder", "list_design_configurations", "search_materials",
     "list_open_documents", "get_active_document_name", "get_design_summary", "get_selection",
@@ -652,6 +669,18 @@ def validate_call(name, args, documents, refs, parameters, joints=None, versions
         argument_shapes += (set(keys) - {"image_number"},)
     if not isinstance(args, dict) or set(args) not in argument_shapes:
         reject(f"{name} requires exactly these arguments: {', '.join(keys) or '(none)'}.")
+    if name == "update_plan":
+        plan = args["plan"]
+        if (not isinstance(plan, list) or not 2 <= len(plan) <= MAX_PLAN_ITEMS
+                or not all(isinstance(item, dict) and set(item) == {"step", "status"}
+                           and valid_clarification_text(item["step"], MAX_PLAN_STEP_LENGTH)
+                           and item["step"].splitlines() == [item["step"]]
+                           and item["status"] in PLAN_STEP_STATUSES for item in plan)):
+            reject(f"Provide 2 to {MAX_PLAN_ITEMS} single-line steps of at most {MAX_PLAN_STEP_LENGTH} characters "
+                   f"with a status of {', '.join(PLAN_STEP_STATUSES)}.")
+        if sum(item["status"] == "in_progress" for item in plan) > 1:
+            reject("At most one step can be in progress.")
+        return None
     if name == "ask_user":
         choices = args["options"]
         if not valid_clarification_text(args["question"], MAX_QUESTION_LENGTH):
@@ -862,10 +891,14 @@ async def execute(store, session, run, name, args, target_name=None, assistant_t
     if name == "ask_user":
         # A result queued just before Fusion disconnected can leave the run waiting for Fusion.
         await store.run_state(run, "running")
-    call = await store.add_call(run, name, args, assistant_text, target_name, model_call_id)
+    plan_ack = {"status": "updated"} if name == "update_plan" else None
+    call = await store.add_call(run, name, args, assistant_text, target_name, model_call_id, completed_result=plan_ack)
     if call is None:
         raise RunError("run_canceled")
     event("tool.created", run_id=run, tool_call_id=call, tool=name)
+    if plan_ack is not None:
+        event("plan.updated", run_id=run, tool_call_id=call, steps=len(args["plan"]))
+        return plan_ack
     if name == "ask_user":
         event("clarification.waiting", run_id=run, tool_call_id=call)
         result = await store.wait_for_clarification(run, call)
@@ -1300,8 +1333,19 @@ async def run_agent(store, client, model, session, run, prompt, starting_documen
         inputs.append({"role": "user", "content": user_content(prompt, images)})
         image_cache = {}
         failures = 0
-        for step in range(13):
-            answer_required = failures >= 3 or step == 12
+        work_steps = plan_attempts = 0
+        has_plan = False
+        max_steps = MAX_WORK_STEPS + MAX_PLAN_UPDATES
+        for step in range(max_steps + 1):
+            allow_work = work_steps < MAX_WORK_STEPS
+            allow_progress = mode == "default" and plan_attempts < MAX_PLAN_UPDATES and (allow_work or has_plan)
+            answer_required = failures >= 3 or step == max_steps or not (allow_work or allow_progress)
+            available_tools = tools
+            if mode == "default" and not answer_required:
+                if not allow_progress:
+                    available_tools = WORK_TOOLS
+                elif not allow_work:
+                    available_tools = PROGRESS_TOOLS
             model_inputs, image_refs = await prepare_image_inputs(inputs, store.image_payloads, image_cache)
             if not await store.model_started(run, step, model_evidence(model_inputs)):
                 await store.finish_cancellation(run)
@@ -1311,7 +1355,7 @@ async def run_agent(store, client, model, session, run, prompt, starting_documen
                 with tracing_step(store, run, step, image_refs=image_refs, start_check=start_check if step == 0 else None):
                     response, request_id = await stream_response(
                         client, lambda text: store.set_answer_preview(run, text),
-                        model=model, instructions=instructions, input=model_inputs, tools=tools,
+                        model=model, instructions=instructions, input=model_inputs, tools=available_tools,
                         tool_choice="none" if answer_required else "auto", parallel_tool_calls=False,
                         store=False, include=["reasoning.encrypted_content"], **reasoning)
                 if response is None:
@@ -1342,17 +1386,33 @@ async def run_agent(store, client, model, session, run, prompt, starting_documen
                     raise RunError("empty_model_answer")
                 await store.run_state(run, "completed", answer=answer)
                 return
-            if answer_required or len(calls) != 1:
-                reason = ("A final answer was required." if answer_required else "Parallel tool calls are disabled.")
+            # Keep the original arguments for validation. Replay must be UTF-8 encodable by the SDK.
+            replay_output = [
+                item.model_copy(update={"arguments": item.arguments.encode("utf-8", "backslashreplace").decode("utf-8")})
+                if item.type == "function_call" and re.search(r"[\ud800-\udfff]", item.arguments) else item
+                for item in response.output
+            ]
+            progress_step = allow_progress and all(call.name == "update_plan" for call in calls)
+            if progress_step:
+                plan_attempts += 1
+            else:
+                work_steps += 1
+            if answer_required or len(calls) != 1 or (not allow_work and not progress_step):
+                if answer_required:
+                    reason = "A final answer was required."
+                elif len(calls) != 1:
+                    reason = "Parallel tool calls are disabled."
+                else:
+                    reason = "The work tool limit was reached. Update the checklist or give the final answer."
                 for call in calls:
                     await store.reject_call(run, call.name, call.arguments, reason, response.output_text or None, call.call_id)
                 if answer_required:
                     raise RunError("tool_recovery_limit" if failures >= 3 else "model_turn_limit")
-                inputs.extend(response.output)
+                inputs.extend(replay_output)
                 for call in calls:
                     inputs.append({"type": "function_call_output", "call_id": call.call_id,
                                    "output": model_json({"error": reason, "execution": "rejected_before_execution"})})
-                failures += 1
+                failures += int(not progress_step)
                 if await store.finish_cancellation(run):
                     return
                 continue
@@ -1366,6 +1426,8 @@ async def run_agent(store, client, model, session, run, prompt, starting_documen
                                        known_joints, known_versions, known_files, known_file_refs, known_suppression_refs,
                                        configuration_rows=configuration_rows, catalogue_files=catalogue_files,
                                        materials=known_materials)
+                if proposed.name == "update_plan" and mode == "default" and not allow_progress:
+                    raise ToolError("The checklist update limit was reached. Continue the work.", "rejected_before_execution")
                 joint_read = (known_joints[(target, args["ref"]["entity_token"], args["assembly_path"], args["unit"])]
                               if proposed.name == "set_joint_limits" else None)
                 target_names = known_files if inspection_file_id(proposed.name, args) is not None else known_documents
@@ -1392,13 +1454,15 @@ async def run_agent(store, client, model, session, run, prompt, starting_documen
                 if proposed.name == "list_design_configurations" and exc.output["execution"] == "read_failed":
                     configuration_pages.pop(args["file_id"], None)
                     configuration_rows.pop(args["file_id"], None)
-                failures += 1
-                inputs.extend(response.output)
+                failures += int(not progress_step)
+                inputs.extend(replay_output)
                 inputs.append({"type": "function_call_output", "call_id": proposed.call_id,
                                "output": model_json(exc.output)})
                 continue
             if result is None:  # The store already finalized this run.
                 return
+            if proposed.name == "update_plan":
+                has_plan = True
             if proposed.name == "set_joint_limits":
                 known_joints.clear()
             if proposed.name in CATALOGUE:
@@ -1460,7 +1524,7 @@ async def run_agent(store, client, model, session, run, prompt, starting_documen
                     known_refs.add((ref["document_id"], ref["entity_token"]))
             if await store.finish_cancellation(run):
                 return
-            inputs.extend(response.output)
+            inputs.extend(replay_output)
             output = model_json(result)
             if proposed.name == "read_chat_turn" and "image" in result:
                 output = [text_part(output), ImagePart(result["image"], result["turn"])]

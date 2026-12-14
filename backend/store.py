@@ -783,21 +783,26 @@ class RunStore:
         event("run.transition", run_id=run, requested_status=status)
         self.notify(run)
 
-    async def add_call(self, run, name, args, assistant_text=None, document_name=None, model_call_id=None):
+    async def add_call(self, run, name, args, assistant_text=None, document_name=None, model_call_id=None, *,
+                       completed_result=None):
         call = await self.pool.fetchval("""
-            INSERT INTO tool_calls(tool_call_id, run_id, name, arguments, status, assistant_text, document_name, model_call_id)
-            SELECT $1,run_id,$3,$4,'pending',$5,$6,$7 FROM runs WHERE run_id=$2 AND NOT cancel_requested
+            INSERT INTO tool_calls(tool_call_id,run_id,name,arguments,status,assistant_text,document_name,model_call_id,result)
+            SELECT $1,run_id,$3,$4,CASE WHEN $8::jsonb IS NULL THEN 'pending' ELSE 'completed' END,$5,$6,$7,$8
+            FROM runs WHERE run_id=$2 AND NOT cancel_requested
                 AND status IN ('running','waiting_for_fusion') FOR UPDATE RETURNING tool_call_id
-        """, uuid4().hex, run, name, args, assistant_text, document_name, model_call_id)
+        """, uuid4().hex, run, name, args, assistant_text, document_name, model_call_id, completed_result)
         self.notify(run)
         return call
 
     async def reject_call(self, run, name, raw, reason, assistant_text, model_call_id=None):
+        # PostgreSQL jsonb cannot represent NUL or unpaired surrogates.
+        diagnostic_args = raw.encode("utf-8", "backslashreplace").decode("utf-8").replace("\x00", r"\u0000")
         recorded = await self.pool.fetchval("""
             INSERT INTO tool_calls(tool_call_id,run_id,name,arguments,status,error,assistant_text,model_call_id)
             SELECT $1,run_id,$3,$4,'failed',$5,$6,$7 FROM runs WHERE run_id=$2 AND NOT cancel_requested
-                AND status='running' FOR UPDATE RETURNING true
-        """, uuid4().hex, run, name, {"submitted_arguments": raw}, "Rejected before execution: " + reason, assistant_text, model_call_id)
+                AND status IN ('running','waiting_for_fusion') FOR UPDATE RETURNING true
+        """, uuid4().hex, run, name, {"submitted_arguments": diagnostic_args},
+            "Rejected before execution: " + reason, assistant_text, model_call_id)
         self.notify(run)
         return bool(recorded)
 
@@ -1106,6 +1111,11 @@ class RunStore:
             """, list(turns))
             for call in calls:
                 record = dict(call)
+                if record["name"] == "update_plan":
+                    # Only a successful update replaces the checklist. The tool trace retains every attempt.
+                    if record["status"] == "completed":
+                        turns[record["run_id"]]["progress_plan"] = record["arguments"]["plan"]
+                    continue
                 if "submitted_arguments" in record["arguments"]:
                     record["arguments"] = {}
                 if record["name"] == "read_chat_turn" and record["result"] is not None:
