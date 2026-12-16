@@ -1,5 +1,7 @@
 # JusCAD Fusion
 
+This parked harness is the reference for migrating capabilities into the JusCAD release harness.
+
 ## Runtime and deployment
 
 **Local runtime · Implemented.** The TypeScript browser Pilot and Python/FastAPI backend run as separate servers. One backend process owns the PostgreSQL run store and agent loop. The Python adapter add-in runs inside Autodesk Fusion and connects outbound over WebSocket. macOS and Windows share the adapter source and manifest. For local development, load the add-in from the checkout and run PostgreSQL through Docker Compose. The optional read-only pgweb dashboard binds to loopback.
@@ -47,6 +49,14 @@ Replay recent attachments in chronological order within the provider payload bud
 - Sending in a busy chat, or a chat with a queue, queues a follow-up by default. A chat supports up to 64 queued prompts in PostgreSQL. Each preserves its text, images, model, effort, mode and Fusion context. A queued prompt gets its own run when it starts. Pending text can be edited or removed.
 - Start eligible follow-ups in order after a successful run. Stop, failure, a change of the active design, adapter disconnection, archive, or backend restart can pause the queue. Switching away and back still requires resuming because the design revision changed. The engineer resumes from the head once the required Fusion context is available. Restoring an archived chat leaves the paused queue available to resume.
 - The Pilot polls adapters and recent chats two seconds after each refresh completes. A lost submission acknowledgment retains an unconfirmed draft. Queued submissions can be checked by request ID. The engineer can check recent chats for a direct submission and explicitly resend.
+
+### Steering
+
+**Steer run** adds a text instruction to the active run in Default or Plan mode. Each run accepts up to eight instructions of 4,000 characters each. Enter follows the regular follow-up queue.
+
+An already-dispatched Fusion call settles first. If steering is accepted before dispatch, the agent discards the superseded proposal and includes the instruction in its next model request. Multiple instructions enter in acceptance order. Stop and required Fusion decisions retain their normal behavior.
+
+Retries reconcile against the original run and instruction ID. A late rejection keeps the composer draft. PostgreSQL stores instructions and their assigned model steps for reload, history, branches and Markdown export. Pilot marks a pending instruction as undelivered if the run ends before it is assigned to a model step.
 
 ### Agent loop and history
 

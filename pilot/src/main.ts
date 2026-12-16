@@ -21,7 +21,8 @@ function el<T extends HTMLElement = HTMLElement>(id: string): T {
 }
 const select = el<HTMLSelectElement>("adapter"), prompt = el<HTMLTextAreaElement>("prompt");
 const form = el<HTMLFormElement>("form"), send = el<HTMLButtonElement>("send"), stop = el<HTMLButtonElement>("stop");
-const composer = el("composer"), imageComposer = createImageComposer(composer, prompt);
+const steer = el<HTMLButtonElement>("steer");
+const composer = el("composer"), imageComposer = createImageComposer(composer, prompt, updateSteerButton);
 const feed = el("feed"), turns = el("turns"), error = el("error"), connection = el("connection");
 const jumpToLatest = el<HTMLButtonElement>("jump-to-latest");
 const activeDesign = el("active-design"), activeDesignLabel = el("active-design-label");
@@ -106,7 +107,8 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     duration_ms: Math.round(performance.now() - started)});
   if (!response.ok) {
     const data = await response.json().catch(() => ({}));
-    throw new Error(typeof data.detail === "string" ? data.detail : "Backend returned HTTP " + response.status);
+    const failure = new Error(typeof data.detail === "string" ? data.detail : "Backend returned HTTP " + response.status);
+    throw Object.assign(failure, {status: response.status});
   }
   try {
     return await response.json();
@@ -268,6 +270,16 @@ function modelControls() {
   modeMenu.reposition();
 }
 
+function updateSteerButton() {
+  steer.hidden = !loaded || !!currentArchived || !active(latest);
+  const hasImages = imageComposer.current().length > 0;
+  const length = Array.from(prompt.value.trim()).length;
+  steer.disabled = steer.hidden || !online || sending || stopping || latest?.status === "canceling" ||
+    hasImages || length === 0 || length > 4000;
+  steer.title = hasImages ? "Steering accepts text only" : length > 4000 ?
+    "Use up to 4,000 characters to steer a run" : "Send this instruction to the active run";
+}
+
 function controls() {
   const adapter = adapters.find(a => a.adapter_session_id === select.value);
   const current = active(latest);
@@ -288,6 +300,7 @@ function controls() {
   send.setAttribute("aria-label", send.title);
   send.disabled = !!currentArchived || sending || stopping || !loaded || !online || !prompt.value.trim() ||
     (queueMode ? !queueAdapter || latest?.status === "canceling" : !adapter || elsewhere);
+  updateSteerButton();
   followups.update(queued, online && !currentArchived, current);
   el("archived-chat").hidden = !currentArchived;
   const revealingComposer = !currentArchived && composer.hidden;
@@ -313,12 +326,16 @@ function controls() {
 
 function updateTurns(update: () => void) {
   const focused = document.activeElement;
+  const clarification = focused?.closest("form[data-clarification]") && turns.contains(focused);
   const details = focused?.matches(".tool-activity summary, .tool-activity .tool-call > pre") && turns.contains(focused)
     ? focused.parentElement : null;
   const runId = details?.closest<HTMLElement>("article")?.dataset.run;
   const callId = details?.dataset.call;
   const resultScroll = details && focused instanceof HTMLPreElement ? [focused.scrollLeft, focused.scrollTop] : null;
   update();
+  if (clarification && focused instanceof HTMLElement && focused.isConnected && document.activeElement !== focused) {
+    focused.focus({preventScroll:true});
+  }
   if (!runId || focused?.isConnected) return;
   const article = turns.querySelector(`article[data-run="${CSS.escape(runId)}"]`);
   const selector = callId === undefined ? "details.tool-activity" : `details.tool-call[data-call="${CSS.escape(callId)}"]`;
@@ -926,14 +943,16 @@ async function loadChat(id: string) {
     if (version !== routeVersion || sending || latest !== old) return;
     const following = atLatest();
     const last = history.at(-1)!;
-    if (old?.run_id === last.run_id && last.status === "running") last.answer_preview = old.answer_preview;
+    if (old?.run_id === last.run_id && last.status === "running" &&
+        !last.steering?.some(message => message.model_step === null) &&
+        JSON.stringify(old.steering ?? []) === JSON.stringify(last.steering ?? [])) last.answer_preview = old.answer_preview;
     const existing = Array.from(turns.children) as HTMLElement[];
     const previousTurns = new Map(existing.map(article => [article.dataset.run, article]));
     // Keep finished turns mounted during background refreshes so their controls retain focus and feedback.
     const changed = history.findIndex((turn, index) => !canReuseTurn(existing[index], turn));
     const keep = changed === -1 ? history.length : changed;
-    const replacements = history.slice(keep).map(turn => renderTurn(turn, previousTurns.get(turn.run_id)));
     updateTurns(() => {
+      const replacements = history.slice(keep).map(turn => renderTurn(turn, previousTurns.get(turn.run_id)));
       for (const article of existing.slice(keep)) article.remove();
       turns.append(...replacements);
     });
@@ -1147,6 +1166,65 @@ form.onsubmit = async event => {
       if (chat && (reloadTranscript || !loaded)) void loadChat(chat);
       if (reloadQueue) void refresh();
       if (settingsPage.hidden) prompt.focus();
+    }
+  }
+};
+steer.onclick = async () => {
+  if (steer.disabled || !latest) return;
+  const activeRun = latest.run_id, version = routeVersion, key = draftKey(), text = prompt.value;
+  const receiptKey = key + ".steering";
+  let prior: {run: string; prompt: string; id: string} | null = null;
+  try {
+    prior = JSON.parse(sessionStorage.getItem(receiptKey) ?? "null");
+  } catch {
+    sessionStorage.removeItem(receiptKey);
+  }
+  // Reconcile an uncertain receipt against its original run, even if a queued run has since started.
+  const retry = prior?.prompt === text.trim() ? prior : null;
+  const target = retry?.run ?? activeRun;
+  const id = retry?.id ?? requestId();
+  const receipt = JSON.stringify({run: target, prompt: text.trim(), id});
+  sessionStorage.setItem(receiptKey, receipt);
+  function forgetReceipt() {
+    if (sessionStorage.getItem(receiptKey) === receipt) sessionStorage.removeItem(receiptKey);
+  }
+  const submit = () => request("/runs/" + encodeURIComponent(target) + "/steering/" + id, {
+    method: "PUT", headers: {"Content-Type": "application/json", "X-Request-ID": id},
+    body: JSON.stringify({prompt: text.trim()}), signal: AbortSignal.timeout(5000),
+  });
+  const interrupted = (failure: unknown) => failure instanceof TypeError || failure instanceof SyntaxError ||
+    (failure instanceof DOMException && failure.name === "TimeoutError") ||
+    (failure instanceof Error && "status" in failure && typeof failure.status === "number" && failure.status >= 500);
+  sending = true;
+  pendingSubmissions.add(key);
+  error.textContent = "";
+  controls();
+  try {
+    try {
+      await submit();
+    } catch (failure) {
+      if (!interrupted(failure)) throw failure;
+      await submit();
+    }
+    forgetReceipt();
+    if (version === routeVersion && target !== activeRun) showActionNotice("The previous run already has this instruction.");
+    if (sessionStorage.getItem(key) === text) sessionStorage.removeItem(key);
+    if (draftKey() === key && prompt.value === text) {
+      prompt.value = "";
+      recalledPrompt = undefined;
+      fit();
+    }
+  } catch (failure) {
+    if (!interrupted(failure)) forgetReceipt();
+    if (version === routeVersion) error.textContent = interrupted(failure)
+      ? "Couldn’t confirm steering. Check the run before trying again. Your draft is saved."
+      : (failure as Error).message;
+  } finally {
+    pendingSubmissions.delete(key);
+    if (draftKey() === key) {
+      sending = pendingSubmissions.has(key);
+      controls();
+      if (version === routeVersion && settingsPage.hidden) prompt.focus();
     }
   }
 };

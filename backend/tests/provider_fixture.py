@@ -606,6 +606,14 @@ async def respond(body: dict, request: Request):
         output = reply(f"trace-prefix {credential} trace-suffix", "commentary") + reply("Actual streamed answer.")
     elif prompt == "untagged stream fixture":
         output = reply("Untagged answer.", None)
+    elif prompt == "steering fixture: preserve tool recovery":
+        assert body["tool_choice"] == "auto"
+        output = call("get_active_document_name")
+    elif prompt.startswith("steering fixture: "):
+        if prompt == "steering fixture: report only":
+            assert inputs[-2] == {"role": "user", "content": "Keep the original design in view."}
+            assert json.loads(inputs[-3]["output"]) == {"name": "Original"}
+        output = reply("Followed: " + prompt.removeprefix("steering fixture: "))
     elif prompt in ("progress fixture", "progress invalid update fixture", "progress surrogate update fixture"):
         output = call("update_plan", plan=[
             {"step": "Read the active design", "status": "in_progress"},

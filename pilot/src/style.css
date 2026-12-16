@@ -101,6 +101,8 @@ select{font-size:12px;min-width:0;background:var(--surface);border:none;max-widt
 #turns,footer{width:min(100%,820px);margin:0 auto;padding:22px clamp(16px,3vw,34px)}
 article{padding:9px 0 25px}
 .question{width:fit-content;max-width:88%;margin:0 0 22px auto;padding:11px 16px;background:var(--canvas);border:1px solid var(--border);border-radius:8px;white-space:pre-wrap;overflow-wrap:anywhere}
+.run-instruction{margin-top:-12px}
+.run-instruction-label{margin-bottom:3px;color:var(--muted);font-size:12px}
 .sent-images{display:flex;flex-wrap:wrap;gap:6px;margin-top:9px}
 .sent-images a{display:block;border:1px solid var(--border);border-radius:5px;overflow:hidden}
 .sent-images img{display:block;width:104px;height:72px;object-fit:contain;background:var(--surface)}
@@ -216,6 +218,9 @@ textarea{resize:none;min-width:0;flex:1;line-height:24px;max-height:160px;paddin
 textarea::placeholder{color:var(--muted)}
 #send,#stop{width:36px;height:36px;display:grid;place-items:center;flex:none;background:var(--ink);color:var(--surface);border:0;border-radius:4px}
 #send:disabled{opacity:.38}
+#steer{height:36px;padding:0 8px;flex:none;font-size:13px;white-space:nowrap}
+#steer:enabled:hover{background:var(--grid)}
+#steer:disabled{opacity:.45}
 #stop span{width:12px;height:12px;background:currentColor;border-radius:2px}
 @media(min-width:721px){body.nav-closed #sidebar{display:none}}
 @media(max-width:720px){

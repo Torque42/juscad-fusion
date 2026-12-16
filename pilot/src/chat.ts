@@ -14,6 +14,7 @@ type ToolCall = {tool_call_id: string; name: string; status: string;
   activation?: Activation | null; updated_at?: string};
 export type RunMode = "default" | "plan";
 type ProgressStep = {step: string; status: "pending" | "in_progress" | "completed"};
+type SteeringMessage = {id: string; prompt: string; model_step: number | null};
 export type Turn = {
   run_id: string; conversation_id: string; adapter_session_id: string; prompt: string;
   conversation_title?: string;
@@ -24,6 +25,7 @@ export type Turn = {
   answer_preview?: string;
   images?: ChatImage[];
   progress_plan?: ProgressStep[];
+  steering?: SteeringMessage[];
   tool_calls: ToolCall[];
 };
 export function active(turn?: Turn) {
@@ -31,7 +33,7 @@ export function active(turn?: Turn) {
 }
 function turnRevision(turn: Turn) {
   return JSON.stringify([turn.status, turn.updated_at, turn.response_model, turn.requested_mode,
-    turn.progress_plan, turn.tool_calls.map(call => [call.tool_call_id, call.status, call.document_name, call.updated_at])]);
+    turn.progress_plan, turn.steering, turn.tool_calls.map(call => [call.tool_call_id, call.status, call.document_name, call.updated_at])]);
 }
 function waitingForAnswer(turn: Turn, call: ToolCall) {
   return turn.status === "running" && call.name === "ask_user" && call.status === "pending";
@@ -349,7 +351,15 @@ export function renderTurn(turn: Turn, previous?: HTMLElement): HTMLElement {
   if (turn.requested_mode === "plan") label.append(node("span", "plan-label", "Plan"));
   const question = node("div", "question", turn.prompt);
   if (turn.images?.length) question.append(transcriptImages(turn.run_id, turn.images));
-  article.append(question, label);
+  article.append(question);
+  for (const instruction of turn.steering ?? []) {
+    const status = instruction.model_step !== null ? "Run instruction" :
+      active(turn) ? "Run instruction · Pending" : "Run instruction · Run ended before delivery";
+    const correction = node("div", "question run-instruction", "");
+    correction.append(node("div", "run-instruction-label", status), node("div", "", instruction.prompt));
+    article.append(correction);
+  }
+  article.append(label);
   if (turn.progress_plan?.length) article.append(progressChecklist(turn.progress_plan, active(turn)));
   const pending = turn.tool_calls.find(c => c.warning && inFlightToolStatuses.includes(c.status));
   const switching = active(turn) && turn.tool_calls.find(c => c.activation && inFlightToolStatuses.includes(c.status));
@@ -363,7 +373,9 @@ export function renderTurn(turn: Turn, previous?: HTMLElement): HTMLElement {
   if (switching && switching.activation) article.append(activationCard(turn, switching, switching.activation));
   for (const call of turn.tool_calls) {
     if (call.name !== "ask_user") continue;
-    const card = clarificationCard(turn, call);
+    const retained = waitingForAnswer(turn, call)
+      ? previous?.querySelector(`form[data-clarification="${CSS.escape(call.tool_call_id)}"]`) : null;
+    const card = retained ?? clarificationCard(turn, call);
     if (card) article.append(card);
   }
   if (live && (turn.status !== "running" || !(current || pending || switching))) {

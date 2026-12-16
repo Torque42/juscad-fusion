@@ -36,6 +36,10 @@ export function chatMarkdown(title: string, turns: readonly Turn[]) {
     if (turn.images?.length) {
       sections.push("### Attachments", turn.images.map(image => "- " + markdownLabel(image.name)).join("\n"));
     }
+    for (const steer of turn.steering ?? []) {
+      sections.push(steer.model_step === null ? "### Run instruction (undelivered)" : "### Run instruction",
+                    literalBlock(steer.prompt));
+    }
     if (turn.tool_calls.length || turn.answer || turn.status !== "completed") sections.push("## JusCAD");
     if (turn.tool_calls.length) {
       const tools = turn.tool_calls.map(call => {

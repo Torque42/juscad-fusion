@@ -31,6 +31,7 @@ log = logging.getLogger("uvicorn.error.juscad")
 MODEL_LABELS = {"gpt-6.2-sol": "GPT-6.2 Sol", "gpt-6.2-astra": "GPT-6.2 Astra"}
 REASONING_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 DEFAULT_REASONING_EFFORT = "medium"
+MAX_STEER_LENGTH = 4000
 
 
 class ProtocolError(ValueError):
@@ -65,6 +66,11 @@ class ClarificationAnswer(BaseModel):
 class FollowupEdit(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
     prompt: str = Field(min_length=1, max_length=32000)
+
+
+class SteeringInput(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    prompt: str = Field(min_length=1, max_length=MAX_STEER_LENGTH)
 
 
 @dataclass
@@ -585,6 +591,25 @@ def create_app():
             raise HTTPException(404, "Unknown run")
         return row
 
+    @app.put("/runs/{run_id}/steering/{message_id}", status_code=202)
+    async def steer_run(run_id: str, message_id: Annotated[str, Path(pattern=r"^[a-f0-9]{32}$")], body: SteeringInput):
+        store = app.state.store
+        if store is None:
+            raise HTTPException(503, "Steering requires DATABASE_URL.")
+        if not valid_clarification_text(body.prompt, MAX_STEER_LENGTH):
+            raise HTTPException(422, "Enter a valid steering message.")
+        status = await store.add_steer(run_id, message_id, body.prompt.strip())
+        if status == "missing":
+            raise HTTPException(404, "Run not found.")
+        if status != "accepted":
+            raise HTTPException(409, {
+                "ended": "This run has ended. Your message is still in the composer.",
+                "conflict": "This steering message ID is already in use.",
+                "limit": "This run has reached its steering limit.",
+            }[status])
+        wake_run(run_id)
+        return {"status": status}
+
     @app.get("/runs/{run_id}/events")
     async def run_events(run_id: str):
         await get_run(run_id)  # Return an HTTP error before starting the stream.
@@ -598,13 +623,15 @@ def create_app():
                     if watcher.state_changed:
                         watcher.state_changed = False
                         state = await store.get(run_id)
-                        sent_preview = store.answer_previews.get(run_id, "") if state["status"] == "running" else ""
+                        can_preview = state["status"] == "running" and not any(
+                            message["model_step"] is None for message in state.get("steering", ()))
+                        sent_preview = store.answer_previews.get(run_id, "") if can_preview else ""
                         if sent_preview:
                             state["answer_preview"] = sent_preview
                         yield "data: " + json.dumps(jsonable_encoder(state)) + "\n\n"
                         if state["status"] in {"completed", "failed", "interrupted", "canceled"}:
                             return
-                    if not watcher.state_changed and state["status"] == "running":
+                    if not watcher.state_changed and can_preview:
                         preview = store.answer_previews.get(run_id, "")
                         if preview != sent_preview:
                             update = {"append": preview[len(sent_preview):]} if preview.startswith(sent_preview) else {"text": preview}

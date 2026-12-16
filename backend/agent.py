@@ -43,6 +43,7 @@ from .provider_trace import tracing_step
 from .physical_properties import PhysicalPropertiesResult
 from .selection import valid_selection
 from .sketches import SKETCH_FILTERS, valid_sketch_entity_page, valid_sketch_page
+from .store import MAX_STEERS, RunSteered
 from .tool_results import fits_result_budget, model_json, valid_preview_id
 
 log = logging.getLogger("uvicorn.error.juscad")
@@ -1011,6 +1012,11 @@ async def execute(store, session, run, name, args, target_name=None, assistant_t
     try:
         while True:
             socket = session.socket if session.snapshot is not None else None
+            if socket is None and last_socket is None and await store.steering_pending(run):
+                await store.call_state(call, "failed", error="superseded_by_steering")
+                if waiting:
+                    await store.run_state(run, "running")
+                raise RunSteered()
             if socket is None and not waiting:
                 if last_socket is not None:
                     await store.call_state(call, "unknown")
@@ -1306,6 +1312,16 @@ async def execute(store, session, run, name, args, target_name=None, assistant_t
             session.pending = None
 
 
+async def finish_model_run(store, run, step, *, answer=None, error=None):
+    if await store.run_state(run, "failed" if error else "completed", answer=answer, error=error, check_steering=True):
+        if error:
+            event("run.failed", run_id=run, error_type=error)
+        return True
+    store.set_answer_preview(run, "")
+    event("model.superseded", run_id=run, step=step)
+    return False
+
+
 async def run_agent(store, client, model, session, run, prompt, starting_document=None, *,
                     reasoning_effort=None, allow_activation=False, images=(), mode: RunMode = "default", start_check=None):
     reasoning = {"reasoning": {"effort": reasoning_effort}} if reasoning_effort is not None else {}
@@ -1335,7 +1351,16 @@ async def run_agent(store, client, model, session, run, prompt, starting_documen
         failures = 0
         work_steps = plan_attempts = 0
         has_plan = False
-        max_steps = MAX_WORK_STEPS + MAX_PLAN_UPDATES
+
+        def discard_proposal(step, progress_step):
+            nonlocal plan_attempts, work_steps
+            plan_attempts -= int(progress_step)
+            work_steps -= int(not progress_step)
+            store.set_answer_preview(run, "")
+            event("model.superseded", run_id=run, step=step)
+
+        # Superseded samples do not consume the tool allowance. Each is backed by a new steer.
+        max_steps = MAX_WORK_STEPS + MAX_PLAN_UPDATES + MAX_STEERS
         for step in range(max_steps + 1):
             allow_work = work_steps < MAX_WORK_STEPS
             allow_progress = mode == "default" and plan_attempts < MAX_PLAN_UPDATES and (allow_work or has_plan)
@@ -1347,9 +1372,14 @@ async def run_agent(store, client, model, session, run, prompt, starting_documen
                 elif not allow_work:
                     available_tools = PROGRESS_TOOLS
             model_inputs, image_refs = await prepare_image_inputs(inputs, store.image_payloads, image_cache)
-            if not await store.model_started(run, step, model_evidence(model_inputs)):
+            steers = await store.model_started(run, step, model_evidence(model_inputs))
+            if steers is None:
                 await store.finish_cancellation(run)
                 return
+            if steers:
+                messages = [{"role": "user", "content": steer["prompt"]} for steer in steers]
+                model_inputs = [*model_inputs, *messages]
+                inputs.extend(messages)
             event("model.request", run_id=run, step=step, model=model)
             try:
                 with tracing_step(store, run, step, image_refs=image_refs, start_check=start_check if step == 0 else None):
@@ -1365,6 +1395,14 @@ async def run_agent(store, client, model, session, run, prompt, starting_documen
                            "request_id": getattr(exc, "request_id", None)}
                 event("model.error", run_id=run, step=step, **outcome)
                 await store.model_finished(run, step, outcome)
+                if isinstance(exc, (APIError, RunError, json.JSONDecodeError)):
+                    if isinstance(exc, APIError):
+                        error = "model_provider_error"
+                    else:
+                        error = "incomplete_model_response"
+                    if await finish_model_run(store, run, step, error=error):
+                        return
+                    continue
                 raise
             usage = response.usage
             outcome = {"response_id": response.id, "request_id": request_id,
@@ -1377,15 +1415,21 @@ async def run_agent(store, client, model, session, run, prompt, starting_documen
                        "reasoning_tokens": getattr(usage.output_tokens_details, "reasoning_tokens", None) if usage else None}
             await store.model_finished(run, step, outcome)
             event("model.response", run_id=run, step=step, **outcome)
+            if await store.steering_pending(run):
+                store.set_answer_preview(run, "")
+                event("model.superseded", run_id=run, step=step)
+                continue
             if response.status != "completed":
-                raise RunError("incomplete_model_response")
+                if await finish_model_run(store, run, step, error="incomplete_model_response"):
+                    return
+                continue
             calls = [item for item in response.output if item.type == "function_call"]
             if not calls:
                 answer = final_answer(response)
-                if not answer:
-                    raise RunError("empty_model_answer")
-                await store.run_state(run, "completed", answer=answer)
-                return
+                if await finish_model_run(store, run, step, answer=answer or None,
+                                          error=None if answer else "empty_model_answer"):
+                    return
+                continue
             # Keep the original arguments for validation. Replay must be UTF-8 encodable by the SDK.
             replay_output = [
                 item.model_copy(update={"arguments": item.arguments.encode("utf-8", "backslashreplace").decode("utf-8")})
@@ -1404,10 +1448,17 @@ async def run_agent(store, client, model, session, run, prompt, starting_documen
                     reason = "Parallel tool calls are disabled."
                 else:
                     reason = "The work tool limit was reached. Update the checklist or give the final answer."
-                for call in calls:
-                    await store.reject_call(run, call.name, call.arguments, reason, response.output_text or None, call.call_id)
+                try:
+                    for call in calls:
+                        await store.reject_call(run, call.name, call.arguments, reason, response.output_text or None, call.call_id)
+                except RunSteered:
+                    discard_proposal(step, progress_step)
+                    continue
                 if answer_required:
-                    raise RunError("tool_recovery_limit" if failures >= 3 else "model_turn_limit")
+                    error = "tool_recovery_limit" if failures >= 3 else "model_turn_limit"
+                    if await finish_model_run(store, run, step, error=error):
+                        return
+                    continue
                 inputs.extend(replay_output)
                 for call in calls:
                     inputs.append({"type": "function_call_output", "call_id": call.call_id,
@@ -1440,10 +1491,19 @@ async def run_agent(store, client, model, session, run, prompt, starting_documen
                 result = await execute(store, session, run, proposed.name, args, target_names.get(target),
                                        response.output_text or None, joint_read, proposed.call_id,
                                        configuration_continuation=continuation, allow_activation=allow_activation, mode=mode)
+            except RunSteered:
+                discard_proposal(step, progress_step)
+                continue
             except ToolError as exc:
                 event("tool.failure", run_id=run, tool=proposed.name, execution=exc.output["execution"])
                 if exc.output["execution"] == "rejected_before_execution":
-                    if not await store.reject_call(run, proposed.name, proposed.arguments, str(exc), response.output_text or None, proposed.call_id):
+                    try:
+                        recorded = await store.reject_call(
+                            run, proposed.name, proposed.arguments, str(exc), response.output_text or None, proposed.call_id)
+                    except RunSteered:
+                        discard_proposal(step, progress_step)
+                        continue
+                    if not recorded:
                         return
                 if await store.finish_cancellation(run):
                     return

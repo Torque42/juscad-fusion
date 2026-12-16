@@ -149,6 +149,7 @@ def trace_spans(snapshot, redact):
                 outgoing={"answer": record["answer"], "error": record["error"], "status": status},
                 metadata={**diagnostics, "status": status, "starting_document_id": record["starting_document_id"],
                           "cancel_requested": record["cancel_requested"],
+                          "steering": record.get("steering") or None,
                           "adapter_session_id": record["adapter_session_id"]}, failed=status in ("failed", "interrupted"))
     yield root
     root_id = root["spanId"]

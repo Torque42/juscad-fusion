@@ -48,7 +48,7 @@ async def inspect(args):
                 raise SystemExit("Run ID does not exist in the configured database.")
             run = dict(row)
             if not args.full:
-                for key in ("prompt", "answer", "error", "starting_document_id"):
+                for key in ("prompt", "answer", "error", "starting_document_id", "steering"):
                     run.pop(key, None)
             calls = []
             for row in await conn.fetch("""

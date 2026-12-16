@@ -40,6 +40,7 @@ CREATE TABLE IF NOT EXISTS runs (
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS conversation_id text;
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS diagnostics jsonb;
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS archived_at timestamptz;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS steering jsonb NOT NULL DEFAULT '[]';
 CREATE TABLE IF NOT EXISTS run_images (
     image_id text PRIMARY KEY,
     run_id text NOT NULL REFERENCES runs ON DELETE CASCADE,
@@ -167,6 +168,14 @@ class ConversationBusy(Exception):
     pass
 
 
+MAX_STEERS = 8
+PENDING_STEER = """steering @> '[{"model_step":null}]'::jsonb"""
+
+
+class RunSteered(Exception):
+    """A steering message superseded a tool before dispatch."""
+
+
 class RunStore:
     def __init__(self, pool):
         self.pool = pool
@@ -201,15 +210,54 @@ class RunStore:
             watcher.changed.set()
 
     async def model_started(self, run, step, evidence):
-        return await self.pool.fetchval("""
-            WITH live AS (
-                SELECT run_id FROM runs WHERE run_id=$1 AND NOT cancel_requested
+        async with self.pool.acquire() as conn, conn.transaction():
+            steering = await conn.fetchval("""
+                SELECT steering FROM runs WHERE run_id=$1 AND NOT cancel_requested
                     AND status IN ('running','waiting_for_fusion') FOR UPDATE
-            ), started AS (
-                INSERT INTO model_steps(run_id, step, evidence) SELECT run_id,$2,$3 FROM live RETURNING run_id
-            )
-            SELECT EXISTS (SELECT FROM started)
-        """, run, step, evidence)
+            """, run)
+            if steering is None:
+                return None
+            await conn.execute("INSERT INTO model_steps(run_id,step,evidence) VALUES($1,$2,$3)", run, step, evidence)
+            received = []
+            for message in steering:
+                if message["model_step"] is None:
+                    # This records assignment to the sampled input, even if the provider is unreachable.
+                    message["model_step"] = step
+                    received.append(message)
+            if received:
+                await conn.execute("UPDATE runs SET steering=$2,updated_at=now() WHERE run_id=$1", run, steering)
+        if received:
+            self.set_answer_preview(run, "")
+            self.notify(run)
+            event("run.steer_included", run_id=run, step=step, count=len(received))
+        return received
+
+    async def add_steer(self, run, message_id, prompt):
+        async with self.pool.acquire() as conn, conn.transaction():
+            state = await conn.fetchrow("""
+                SELECT steering, status, cancel_requested FROM runs WHERE run_id=$1 FOR UPDATE
+            """, run)
+            if state is None:
+                return "missing"
+            messages = state["steering"]
+            for message in messages:
+                if message["id"] == message_id:
+                    return "accepted" if message["prompt"] == prompt else "conflict"
+            if state["cancel_requested"] or state["status"] not in ("running", "waiting_for_fusion"):
+                return "ended"
+            if len(messages) >= MAX_STEERS:
+                return "limit"
+            messages.append({"id": message_id, "prompt": prompt, "model_step": None})
+            await conn.execute("UPDATE runs SET steering=$2,updated_at=now() WHERE run_id=$1", run, messages)
+        self.notify(run)
+        event("run.steer_accepted", run_id=run, request_id=message_id)
+        return "accepted"
+
+    async def steering_pending(self, run):
+        return await self.pool.fetchval(f"""
+            SELECT {PENDING_STEER} AND NOT cancel_requested AND status IN ('running','waiting_for_fusion')
+            FROM runs WHERE run_id=$1
+        """, run)
 
     async def model_finished(self, run, step, outcome):
         await self.pool.execute("""
@@ -752,15 +800,25 @@ class RunStore:
         return "canceled"
 
     async def dispatch(self, run, call):
-        # The same row lock orders Cancel against permission to send the CAD command.
+        # The run lock orders Stop and steering against the dispatch decision.
         async with self.pool.acquire() as conn, conn.transaction():
-            allowed = await conn.fetchval("""
-                SELECT NOT cancel_requested AND status IN ('running','waiting_for_fusion')
+            state = await conn.fetchrow(f"""
+                SELECT NOT cancel_requested AND status IN ('running','waiting_for_fusion') AS allowed,
+                       {PENDING_STEER} AS steered
                 FROM runs WHERE run_id=$1 FOR UPDATE
             """, run)
-            if allowed:
+            allowed = state is not None and state["allowed"]
+            steered = allowed and state["steered"]
+            if steered:
+                await conn.execute("""
+                    UPDATE tool_calls SET status='failed',error='superseded_by_steering',updated_at=now()
+                    WHERE tool_call_id=$1
+                """, call)
+            elif allowed:
                 await conn.execute("UPDATE tool_calls SET status='dispatched', dispatched_at=COALESCE(dispatched_at,now()), updated_at=now() WHERE tool_call_id=$1", call)
         self.notify(run)
+        if steered:
+            raise RunSteered()
         return allowed
 
     async def finish_cancellation(self, run):
@@ -772,39 +830,57 @@ class RunStore:
             self.notify(run)
         return finished
 
-    async def run_state(self, run, status, *, answer=None, error=None):
-        await self.pool.execute("""
+    async def run_state(self, run, status, *, answer=None, error=None, check_steering=False):
+        updated = await self.pool.fetchval(f"""
             UPDATE runs SET status=CASE WHEN cancel_requested AND $2 IN ('failed','completed')
                                     THEN 'canceled' ELSE $2 END,
                             answer=CASE WHEN NOT cancel_requested THEN $3 END,
                             error=CASE WHEN NOT cancel_requested THEN $4 END, updated_at=now()
             WHERE run_id=$1 AND status IN ('running','waiting_for_fusion')
-        """, run, status, answer, error)
+                AND (NOT $5 OR cancel_requested OR NOT ({PENDING_STEER})) RETURNING true
+        """, run, status, answer, error, check_steering)
+        if check_steering and not updated:
+            return False
         event("run.transition", run_id=run, requested_status=status)
         self.notify(run)
+        return bool(updated)
 
     async def add_call(self, run, name, args, assistant_text=None, document_name=None, model_call_id=None, *,
                        completed_result=None):
-        call = await self.pool.fetchval("""
-            INSERT INTO tool_calls(tool_call_id,run_id,name,arguments,status,assistant_text,document_name,model_call_id,result)
-            SELECT $1,run_id,$3,$4,CASE WHEN $8::jsonb IS NULL THEN 'pending' ELSE 'completed' END,$5,$6,$7,$8
-            FROM runs WHERE run_id=$2 AND NOT cancel_requested
-                AND status IN ('running','waiting_for_fusion') FOR UPDATE RETURNING tool_call_id
+        state = await self.pool.fetchrow(f"""
+            WITH live AS (
+                SELECT run_id,{PENDING_STEER} AS steered FROM runs WHERE run_id=$2 AND NOT cancel_requested
+                    AND status IN ('running','waiting_for_fusion') FOR UPDATE
+            ), saved AS (
+                INSERT INTO tool_calls(tool_call_id,run_id,name,arguments,status,assistant_text,document_name,model_call_id,result)
+                SELECT $1,run_id,$3,$4,CASE WHEN $8::jsonb IS NULL THEN 'pending' ELSE 'completed' END,$5,$6,$7,$8
+                FROM live WHERE NOT steered RETURNING tool_call_id
+            )
+            SELECT steered,(SELECT tool_call_id FROM saved) AS call FROM live
         """, uuid4().hex, run, name, args, assistant_text, document_name, model_call_id, completed_result)
+        if state and state["steered"]:
+            raise RunSteered()
         self.notify(run)
-        return call
+        return state["call"] if state else None
 
     async def reject_call(self, run, name, raw, reason, assistant_text, model_call_id=None):
         # PostgreSQL jsonb cannot represent NUL or unpaired surrogates.
         diagnostic_args = raw.encode("utf-8", "backslashreplace").decode("utf-8").replace("\x00", r"\u0000")
-        recorded = await self.pool.fetchval("""
-            INSERT INTO tool_calls(tool_call_id,run_id,name,arguments,status,error,assistant_text,model_call_id)
-            SELECT $1,run_id,$3,$4,'failed',$5,$6,$7 FROM runs WHERE run_id=$2 AND NOT cancel_requested
-                AND status IN ('running','waiting_for_fusion') FOR UPDATE RETURNING true
+        state = await self.pool.fetchrow(f"""
+            WITH live AS (
+                SELECT run_id,{PENDING_STEER} AS steered FROM runs WHERE run_id=$2 AND NOT cancel_requested
+                    AND status IN ('running','waiting_for_fusion') FOR UPDATE
+            ), saved AS (
+                INSERT INTO tool_calls(tool_call_id,run_id,name,arguments,status,error,assistant_text,model_call_id)
+                SELECT $1,run_id,$3,$4,'failed',$5,$6,$7 FROM live WHERE NOT steered RETURNING tool_call_id
+            )
+            SELECT steered,EXISTS (SELECT FROM saved) AS recorded FROM live
         """, uuid4().hex, run, name, {"submitted_arguments": diagnostic_args},
             "Rejected before execution: " + reason, assistant_text, model_call_id)
+        if state and state["steered"]:
+            raise RunSteered()
         self.notify(run)
-        return bool(recorded)
+        return bool(state and state["recorded"])
 
     async def finish_edit(self, run, call, result, answer, error, *, uncertain=False):
         # Settle the reservation and its CAD outcome together, even if Stop is racing us.
@@ -918,9 +994,13 @@ class RunStore:
             await conn.execute("""
                 WITH ids AS (SELECT * FROM unnest($1::text[], $2::text[]) AS i(old_id,new_id))
                 INSERT INTO runs(run_id, conversation_id, adapter_session_id, starting_document_id, prompt, status,
-                                 answer, error, created_at, updated_at, diagnostics)
+                                 answer, error, created_at, updated_at, steering, diagnostics)
                 SELECT i.new_id,$3,r.adapter_session_id,r.starting_document_id,r.prompt,r.status,r.answer,r.error,
                        r.created_at,CASE WHEN r.run_id=$4 THEN clock_timestamp() ELSE r.updated_at END,
+                       COALESCE((
+                           SELECT jsonb_agg(jsonb_set(item,'{id}',to_jsonb(replace(gen_random_uuid()::text,'-',''))) ORDER BY ord)
+                           FROM jsonb_array_elements(r.steering) WITH ORDINALITY AS entries(item,ord)
+                       ),'[]'::jsonb),
                        jsonb_strip_nulls(jsonb_build_object(
                            'model',r.diagnostics->>'model','reasoning_effort',r.diagnostics->>'reasoning_effort',
                            'mode',r.diagnostics->>'mode',
@@ -969,7 +1049,7 @@ class RunStore:
             ), selected AS (
                 SELECT * FROM numbered WHERE $2::bigint IS NULL OR turn=$2 ORDER BY turn DESC LIMIT 32
             )
-            SELECT run_id,turn,prompt,answer,status,error,starting_document_id,
+            SELECT run_id,turn,prompt,answer,status,error,starting_document_id,steering,
                 COALESCE((SELECT jsonb_agg(jsonb_build_object(
                     'assistant_text',assistant_text,'document_name',document_name,'name',name,'arguments',arguments,'status',status,'result',result,
                     'error',error,'warning',warning,'decision',decision,'events',events
@@ -1014,6 +1094,9 @@ class RunStore:
         for row in rows:
             details = {"turn": row["turn"], "status": row["status"], "error": row["error"],
                        "starting_document_id": row["starting_document_id"], "calls": row["calls"]}
+            if row["steering"]:
+                details["steering"] = [{key: item[key] for key in ("prompt", "model_step")}
+                                       for item in row["steering"]]
             images = images_by_run.get(row["run_id"], ())
             if images:
                 details["images"] = [image["position"] for image in images]
@@ -1043,6 +1126,8 @@ class RunStore:
                                 "change_id", "material_name", "library_name", "body_name")}
                     summaries.append(summary)
                 details["calls"] = summaries
+                if row["steering"]:
+                    details["steering"] = [{**item, "prompt": item["prompt"][:2000]} for item in details["steering"]]
                 details["compacted"] = True
                 trace = model_json(details)
                 prompt, answer = prompt[:2000], answer[:2000] if answer else answer
@@ -1083,7 +1168,7 @@ class RunStore:
                     archived_at,
                     CASE WHEN cancel_requested AND status IN ('running','waiting_for_fusion')
                          THEN 'canceling' ELSE status END AS status,
-                    answer, error, created_at, updated_at, diagnostics->>'model' AS requested_model,
+                    answer, error, created_at, updated_at, steering, diagnostics->>'model' AS requested_model,
                     diagnostics->>'reasoning_effort' AS requested_reasoning_effort,
                     COALESCE(diagnostics->>'mode', 'default') AS requested_mode,
                     CASE WHEN answer IS NOT NULL THEN COALESCE(diagnostics->>'forked_response_model', (
@@ -1098,6 +1183,8 @@ class RunStore:
             for run_id, images in (await self._image_metadata(conn, list(turns))).items():
                 turns[run_id]["images"] = images
             for turn in turns.values():
+                if not turn["steering"]:
+                    del turn["steering"]
                 if turn.pop("archived_at") is not None and whole_chat:
                     turn["conversation_archived"] = True
             if whole_chat and rows:

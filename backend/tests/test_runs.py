@@ -100,6 +100,130 @@ class RunTests(BackendServerCase):
                     self.fail(record)
                 await asyncio.sleep(0.02)
 
+    async def test_steering_prevents_a_proposed_save_from_dispatching(self):
+        ws, _, adapter = await self.connect_design()
+        store = self.app.state.store
+        ready, release = asyncio.Event(), asyncio.Event()
+        dispatch = store.dispatch
+
+        async def pause_dispatch(*args):
+            ready.set()
+            await release.wait()
+            return await dispatch(*args)
+
+        async with httpx2.AsyncClient(base_url="http://" + self.address, timeout=5) as client:
+            with patch.object(store, "dispatch", pause_dispatch):
+                _, receipt = await self.submit(adapter, "save this design")
+                run = receipt["run_id"]
+                path = f"/runs/{run}/steering/" + "a" * 32
+                try:
+                    await asyncio.wait_for(ready.wait(), 4)
+                    instruction = {"prompt": "steering fixture: skip the save"}
+                    self.assertEqual((await client.put(path, json=instruction)).status_code, 202)
+                    pending = await self.get(f"/runs/{run}")
+                    self.assertIsNone(pending["steering"][0]["model_step"])
+                finally:
+                    release.set()
+                completed = await self.state(run, "completed")
+                self.assertEqual(completed["answer"], "Followed: skip the save")
+                self.assertEqual(completed["steering"][0]["model_step"], 1)
+                self.assertEqual(completed["tool_calls"][0]["error"], "superseded_by_steering")
+                with self.assertRaises(TimeoutError):
+                    await asyncio.wait_for(ws.recv(), 0.05)
+                self.assertEqual((await client.put(path, json=instruction)).status_code, 202)
+                self.assertEqual((await client.put(path, json={"prompt": "duplicate ID"})).status_code, 409)
+                late = await client.put(f"/runs/{run}/steering/" + "b" * 32, json=instruction)
+                self.assertEqual(late.status_code, 409)
+                self.assertEqual(len((await self.get(f"/runs/{run}"))["steering"]), 1)
+                fork = await client.post(f"/conversations/{run}/fork/{run}")
+                self.assertEqual(fork.status_code, 201)
+                branch_id = fork.json()["conversation_id"]
+                branch = await self.get("/runs/" + branch_id)
+                copied, = branch["steering"]
+                self.assertEqual((copied["prompt"], copied["model_step"]), (instruction["prompt"], 1))
+                self.assertNotEqual(copied["id"], completed["steering"][0]["id"])
+                self.assertEqual((await client.put(path.replace(run, branch_id), json=instruction)).status_code, 409)
+
+    async def test_multiple_steers_follow_the_inflight_result_in_submission_order(self):
+        ws, _, adapter = await self.connect_design()
+        _, receipt = await self.submit(adapter)
+        run = receipt["run_id"]
+        command = json.loads(await asyncio.wait_for(ws.recv(), 4))
+        async with httpx2.AsyncClient(base_url="http://" + self.address, timeout=5) as client:
+            for message_id, prompt in (("b", "Keep the original design in view."), ("a", "steering fixture: report only")):
+                ack = await client.put(f"/runs/{run}/steering/" + message_id * 32, json={"prompt": prompt})
+                self.assertEqual(ack.status_code, 202)
+            pending = await self.get(f"/runs/{run}")
+            self.assertEqual([item["model_step"] for item in pending["steering"]], [None, None])
+            queue = await client.post("/runs", json={"adapter_session_id": adapter, "conversation_id": run,
+                "queue_after_run_id": run, "prompt": "untagged stream fixture"})
+            self.assertEqual(queue.status_code, 202)
+        await self.send(ws, "tool_result", run_id=run, tool_call_id=command["tool_call_id"], result={"name": "Original"})
+        final = await self.state(run, "completed")
+        self.assertEqual(final["answer"], "Followed: report only")
+        self.assertEqual(final["tool_calls"][0]["status"], "completed")
+        self.assertEqual([item["model_step"] for item in final["steering"]], [1, 1])
+        async with asyncio.timeout(5):
+            while len(turns := await self.get("/conversations/" + run)) < 2 or turns[-1]["status"] != "completed":
+                await asyncio.sleep(0.02)
+        self.assertNotIn("steering", turns[1])
+        self.assertEqual(turns[1]["answer"], "Untagged answer.")
+
+    async def test_steering_supersedes_a_rejection_before_it_uses_the_recovery_allowance(self):
+        ws, _, adapter = await self.connect_design()
+        store = self.app.state.store
+        reject_call = store.reject_call
+        ready, release = asyncio.Event(), asyncio.Event()
+        attempted = 0
+
+        async def pause_rejection(*args):
+            nonlocal attempted
+            attempted += 1
+            if attempted == 3:
+                ready.set()
+                await release.wait()
+            return await reject_call(*args)
+
+        with patch.object(store, "reject_call", pause_rejection):
+            _, receipt = await self.submit(adapter, "repeated invalid call")
+            run = receipt["run_id"]
+            try:
+                await asyncio.wait_for(ready.wait(), 4)
+                async with httpx2.AsyncClient(base_url="http://" + self.address, timeout=5) as client:
+                    ack = await client.put(f"/runs/{run}/steering/" + "a" * 32,
+                                           json={"prompt": "steering fixture: preserve tool recovery"})
+                    self.assertEqual(ack.status_code, 202)
+            finally:
+                release.set()
+            command = json.loads(await asyncio.wait_for(ws.recv(), 4))
+            self.assertEqual(command["tool"], "get_active_document_name")
+            await self.send(ws, "tool_result", run_id=run, tool_call_id=command["tool_call_id"], result={"name": "Housing"})
+            final = await self.state(run, "completed")
+            self.assertEqual([call["status"] for call in final["tool_calls"]], ["failed", "failed", "completed"])
+
+    async def test_steering_suppresses_and_replaces_an_inflight_answer_preview(self):
+        _, _, adapter = await self.connect_design()
+        for prompt in ("stream final fixture", "stream truncated fixture"):
+            with self.subTest(prompt=prompt):
+                gate = stream_gates[prompt] = asyncio.Event()
+                try:
+                    _, receipt = await self.submit(adapter, prompt)
+                    run = receipt["run_id"]
+                    await self.wait_for(lambda: self.app.state.store.answer_previews.get(run) == "Actual")
+                    async with httpx2.AsyncClient(base_url="http://" + self.address, timeout=5) as client:
+                        ack = await client.put(f"/runs/{run}/steering/" + "a" * 32,
+                                               json={"prompt": "steering fixture: use this instead"})
+                        self.assertEqual(ack.status_code, 202)
+                        async with client.stream("GET", f"/runs/{run}/events") as stream:
+                            snapshot = json.loads((await anext(stream.aiter_lines())).removeprefix("data: "))
+                            self.assertIsNone(snapshot["steering"][0]["model_step"])
+                            self.assertNotIn("answer_preview", snapshot)
+                    gate.set()
+                    self.assertEqual((await self.state(run, "completed"))["answer"], "Followed: use this instead")
+                finally:
+                    gate.set()
+                    stream_gates.pop(prompt, None)
+
     async def test_progress_reloads_and_stays_attached_to_its_run(self):
         ws, _, adapter = await self.connect_design()
         code, receipt = await self.submit(adapter, "progress fixture")

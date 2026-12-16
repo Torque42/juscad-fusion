@@ -31,7 +31,7 @@ export async function encodeImages(images: readonly DraftImage[]) {
   })));
 }
 
-export function createImageComposer(root: HTMLElement, prompt: HTMLTextAreaElement) {
+export function createImageComposer(root: HTMLElement, prompt: HTMLTextAreaElement, onChange: () => void) {
   const picker = root.querySelector<HTMLInputElement>("#image-picker")!;
   const attach = root.querySelector<HTMLButtonElement>("#attach-image")!;
   const strip = root.querySelector<HTMLElement>("#draft-images")!;
@@ -77,6 +77,7 @@ export function createImageComposer(root: HTMLElement, prompt: HTMLTextAreaEleme
       return item;
     }));
     setEnabled(enabled);
+    onChange();
   }
 
   function add(files: FileList | File[]) {
